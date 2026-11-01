@@ -69,3 +69,90 @@ fn document_fixtures_execute_their_declared_routes() {
         assert_eq!(wrapper.wrapper_params().state.current(), expected);
     }
 }
+
+/// Published port keys retain their types independently of labels, enumeration order, and added ports.
+#[test]
+fn published_node_ports_keep_their_saved_identities_and_types() {
+    use audio_graph_engine::{NodeData, NodeTypeId, Port, PortKey, PortType};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Signature {
+        key: PortKey,
+        ty: PortType,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NodePorts {
+        type_uuid: NodeTypeId,
+        data_version: u32,
+        inputs: Vec<Signature>,
+        outputs: Vec<Signature>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Baseline {
+        nodes: Vec<NodePorts>,
+    }
+
+    let baseline: Baseline = serde_json::from_str(include_str!(
+        "../../../compatibility/fixtures/ports/v1.json"
+    ))
+    .unwrap();
+    assert_eq!(baseline.nodes.len(), 29);
+    let mut seen = BTreeSet::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compatibility/fixtures/nodes");
+    for saved in baseline.nodes {
+        assert!(
+            seen.insert(saved.type_uuid),
+            "duplicate type in port baseline"
+        );
+        let path = root
+            .join(saved.type_uuid.to_string())
+            .join(format!("v{}.json", saved.data_version));
+        let data: NodeData = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(data.type_uuid, saved.type_uuid);
+        assert_eq!(data.data_version, saved.data_version);
+        let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
+        state.graph.nodes = vec![NodeRecord {
+            id: 0,
+            pos: [0.0, 0.0],
+            always_on: false,
+            type_uuid: data.type_uuid,
+            data_version: data.data_version,
+            data: data.data,
+        }];
+        state.graph.links.clear();
+        state.graph.next_node_id = 1;
+        let document = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
+        let kind = &document.graph().node(0).unwrap().kind;
+        let check = |direction: &str, expected: &[Signature], actual: Vec<Port>| {
+            let count = actual.len();
+            let actual: BTreeMap<_, _> =
+                actual.into_iter().map(|port| (port.key, port.ty)).collect();
+            assert_eq!(
+                actual.len(),
+                count,
+                "{} has duplicate {direction} keys",
+                saved.type_uuid
+            );
+            let mut keys = BTreeSet::new();
+            for port in expected {
+                assert!(keys.insert(port.key), "duplicate key in port baseline");
+                assert_eq!(
+                    actual.get(&port.key),
+                    Some(&port.ty),
+                    "{} {direction} {:?} changed or disappeared",
+                    saved.type_uuid,
+                    port.key
+                );
+            }
+        };
+        check("input", &saved.inputs, kind.input_ports());
+        check("output", &saved.outputs, kind.output_ports());
+    }
+}
