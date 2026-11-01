@@ -150,11 +150,11 @@ fn a_key_parameter_preset_starts_a_new_instance_on_its_first_value() {
     strike(&mut daw, 61);
     heard(&mut wrapper, &mut daw, param, -6.0);
     wrapper.store_state();
-    let saved = wrapper.shared().params().state.0.read().unwrap().clone();
+    let saved = wrapper.shared().params().state.current();
     wrapper.deactivate();
 
     let mut restored = Wrapper::default();
-    *restored.shared().params().state.0.write().unwrap() = saved;
+    restored.shared().params().state.replace(saved);
     restored
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();

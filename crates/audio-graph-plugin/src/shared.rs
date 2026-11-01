@@ -165,10 +165,6 @@ pub struct Shared {
     /// controls a wired socket stands in for.
     sockets: LiveSockets,
     params: Arc<WrapperParams>,
-    /// The last document this instance saved or retained without interpreting.
-    ///
-    /// Distinguishes reactivation from a new project or preset supplied by the DAW.
-    last_written: Mutex<Option<String>>,
     /// Bumped whenever something the editor displays has changed shape — a
     /// different sub-plugin, a different set of bindings.
     ///
@@ -225,7 +221,7 @@ impl Shared {
         params: Arc<WrapperParams>,
         touched: Arc<Touched>,
     ) -> Arc<Shared> {
-        Arc::new(Shared {
+        let shared = Arc::new(Shared {
             processing_error: AtomicU64::new(0),
             touched,
             note_losses: array::from_fn(|_| AtomicU64::new(0)),
@@ -262,13 +258,18 @@ impl Shared {
             live: array::from_fn(|_| AtomicU32::new(0)),
             sockets: LiveSockets::default(),
             params,
-            last_written: Mutex::new(None),
             generation: AtomicU64::new(0),
             view: Mutex::new(View::default()),
             posted: Mutex::new(Vec::new()),
             editor_open: AtomicBool::new(false),
             reset_wanted: AtomicBool::new(false),
-        })
+        });
+        let weak = Arc::downgrade(&shared);
+        shared
+            .params
+            .state
+            .install_capture(move || weak.upgrade()?.capture_state());
+        shared
     }
 
     /// # Panics
@@ -1125,7 +1126,7 @@ impl Shared {
         self.changed();
     }
 
-    pub(crate) fn retain_state(&self, json: &str, error: String) {
+    pub(crate) fn retain_state(&self, _json: &str, error: String) {
         self.main().host.unload_all();
         let mut notifications = Notifications::default();
         notifications.report(ErrorSource::State, &error);
@@ -1137,8 +1138,6 @@ impl Shared {
             restore_error: Some(error),
             notifications,
         };
-        // Re-activation of the same input must not replace or repeatedly load it.
-        *self.last_written.lock() = Some(json.to_owned());
         self.changed();
     }
 
@@ -1154,34 +1153,35 @@ impl Shared {
     /// Called after every edit made from the editor, so whenever the DAW
     /// decides to save the project there is something current waiting for it.
     pub fn store_state(&self) {
-        if self.restore_error().is_some() {
-            return;
+        self.params.state.capture_now();
+    }
+
+    fn capture_state(&self) -> Option<String> {
+        if !self.on_main_thread() {
+            return None;
         }
-        let graph = serde_json::to_value(&self.patch().graph).ok();
-        let mut state = self.main();
+        let (document, graph) = {
+            let patch = self.patch.try_lock()?;
+            if patch.restore_error.is_some() {
+                return None;
+            }
+            (patch.document, serde_json::to_value(&patch.graph).ok()?)
+        };
+        let mut state = self.try_main()?;
         let mut blob = WrapperState::default();
         blob.set_sub_host_state(state.host.save_state());
         blob.version = crate::state::STATE_VERSION;
         blob.written_by = Some(crate::state::THIS_RELEASE.into());
-        blob.graph = graph;
+        blob.graph = Some(graph);
         blob.sub_block = self.quantum();
         blob.param_resolution = self.resolution();
         drop(state);
-        self.write_state(&blob);
-    }
-
-    fn write_state(&self, state: &WrapperState) {
-        match serde_json::to_string(state) {
-            Ok(json) => {
-                // Two stores rather than one lock held across both:
-                // `state_is_unseen` takes the same pair in the other order,
-                // and the editor stores state from whichever thread its
-                // button was pressed on.
-                *self.params.state.0.write().unwrap() = json.clone();
-                *self.last_written.lock() = Some(json);
-            }
-            Err(e) => log::warn!("audio-graph: wrapper state unwritable: {e}"),
+        if self.document_generation() != document {
+            return None;
         }
+        serde_json::to_string(&blob)
+            .map_err(|error| log::warn!("audio-graph: wrapper state unwritable: {error}"))
+            .ok()
     }
 
     /// Whether the persisted blob differs from the last saved or retained document.
@@ -1193,8 +1193,7 @@ impl Shared {
     /// Saved and unreadable documents are both recorded, so reactivation alone
     /// does not reload either. A different input must be interpreted again.
     pub(crate) fn state_is_unseen(&self) -> bool {
-        let json = self.params.state.0.read().unwrap().clone();
-        self.last_written.lock().as_deref() != Some(json.as_str())
+        self.params.state.is_unseen()
     }
 }
 
@@ -1248,7 +1247,7 @@ mod tests {
             Some("worker error")
         );
         shared.store_state();
-        assert!(!shared.params().state.0.read().unwrap().is_empty());
+        assert!(!shared.params().state.current().is_empty());
         shared.report_error(document, ErrorSource::Graph, "updated error");
         assert_eq!(shared.patch().notifications.messages().count(), 1);
         shared.start_new_graph().unwrap();
@@ -1404,7 +1403,7 @@ mod tests {
              sub-plugin for nothing"
         );
 
-        *shared.params().state.0.write().expect("not poisoned") = String::from("{}");
+        shared.params().state.replace(String::from("{}"));
         assert!(
             shared.state_is_unseen(),
             "a blob written from outside is the user's project and has to be read"

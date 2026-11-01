@@ -97,11 +97,7 @@ fn a_project_loaded_over_a_running_patch_is_read_in() {
     let saved = wrapper
         .shared()
         .params()
-        .state
-        .0
-        .read()
-        .expect("not poisoned")
-        .clone();
+        .state.current();
     let wired = wires(&wrapper);
     assert!(
         wired > 0,
@@ -119,13 +115,10 @@ fn a_project_loaded_over_a_running_patch_is_read_in() {
 
     // The DAW opens the earlier project: it writes the blob and activates,
     // with the wrapper still running and the sub-plugin still loaded.
-    *wrapper
+    wrapper
         .shared()
         .params()
-        .state
-        .0
-        .write()
-        .expect("not poisoned") = saved;
+        .state.replace(saved);
     wrapper
         .activate(WrapperKind::Effect, &layout, &LIVE)
         .expect("the activation that follows a state load");
@@ -189,7 +182,7 @@ fn unavailable_plugins_keep_their_wiring_through_save_and_recovery() {
     wrapper.shared().publish_graph();
     wrapper.store_state();
     let original: WrapperState =
-        serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+        serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
     let original_graph: Graph = serde_json::from_value(original.graph.clone().unwrap()).unwrap();
     assert_eq!(original_graph.links.len(), 4);
 
@@ -200,8 +193,7 @@ fn unavailable_plugins_keep_their_wiring_through_save_and_recovery() {
         } else {
             missing.sub_plugins[0].state = Some("AQID".into());
         }
-        *wrapper.wrapper_params().state.0.write().unwrap() =
-            serde_json::to_string(&missing).unwrap();
+        wrapper.wrapper_params().state.replace(serde_json::to_string(&missing).unwrap());
         wrapper
             .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
             .unwrap();
@@ -211,12 +203,11 @@ fn unavailable_plugins_keep_their_wiring_through_save_and_recovery() {
         assert_eq!(block.peak(), 0.0);
         wrapper.store_state();
         let retained: WrapperState =
-            serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+            serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
         assert_eq!(retained.sub_plugins, missing.sub_plugins);
         assert_eq!(retained.graph, original.graph);
 
-        *wrapper.wrapper_params().state.0.write().unwrap() =
-            serde_json::to_string(&original).unwrap();
+        wrapper.wrapper_params().state.replace(serde_json::to_string(&original).unwrap());
         wrapper
             .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
             .unwrap();
@@ -251,9 +242,9 @@ fn a_moved_plugin_comes_back_after_a_scan() {
     std::fs::create_dir_all(&moved_dir).unwrap();
     std::fs::copy(&path, moved_dir.join("moved-plugin.clap")).unwrap();
     let mut saved: WrapperState =
-        serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+        serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
     saved.sub_plugins[0].reference.path_hint = path.with_extension("gone").display().to_string();
-    *wrapper.wrapper_params().state.0.write().unwrap() = serde_json::to_string(&saved).unwrap();
+    wrapper.wrapper_params().state.replace(serde_json::to_string(&saved).unwrap());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
@@ -285,7 +276,7 @@ fn a_project_with_an_unreadable_node_opens_with_a_warning() {
     wrapper.store_state();
 
     let mut saved: WrapperState =
-        serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+        serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
     let future_node = serde_json::json!({"Granular": {"grains": 8}});
     let graph = saved.graph.as_mut().unwrap();
     graph["nodes"]
@@ -295,7 +286,7 @@ fn a_project_with_an_unreadable_node_opens_with_a_warning() {
             "id": 99, "pos": [0.0, 0.0], "kind": future_node.clone()
         }));
     saved.written_by = Some("999.0.0".into());
-    *wrapper.wrapper_params().state.0.write().unwrap() = serde_json::to_string(&saved).unwrap();
+    wrapper.wrapper_params().state.replace(serde_json::to_string(&saved).unwrap());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
@@ -317,7 +308,7 @@ fn a_project_with_an_unreadable_node_opens_with_a_warning() {
 
     wrapper.store_state();
     let written: WrapperState =
-        serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+        serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
     let nodes = written.graph.unwrap()["nodes"].clone();
     assert!(
         nodes
@@ -348,7 +339,7 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
         .unwrap();
     wrapper.shared().adopt_default_patch();
     wrapper.store_state();
-    let valid = wrapper.wrapper_params().state.0.read().unwrap().clone();
+    let valid = wrapper.wrapper_params().state.current();
     let mut future: WrapperState = serde_json::from_str(&valid).unwrap();
     future.version = STATE_VERSION + 1;
 
@@ -358,7 +349,7 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
         " { not valid JSON\n".to_owned(),
         serde_json::to_string_pretty(&future).unwrap(),
     ] {
-        *wrapper.wrapper_params().state.0.write().unwrap() = unreadable.clone();
+        wrapper.wrapper_params().state.replace(unreadable.clone());
         wrapper
             .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
             .unwrap();
@@ -377,7 +368,7 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
         assert_eq!(block.peak(), 0.0);
         wrapper.store_state();
         assert_eq!(
-            *wrapper.wrapper_params().state.0.read().unwrap(),
+            wrapper.wrapper_params().state.current(),
             unreadable
         );
         wrapper
@@ -386,11 +377,11 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
         wrapper.store_state();
         assert!(wrapper.shared().restore_error().is_some());
         assert_eq!(
-            *wrapper.wrapper_params().state.0.read().unwrap(),
+            wrapper.wrapper_params().state.current(),
             unreadable
         );
 
-        *wrapper.wrapper_params().state.0.write().unwrap() = valid.clone();
+        wrapper.wrapper_params().state.replace(valid.clone());
         wrapper
             .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
             .unwrap();
@@ -406,14 +397,14 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
         assert_eq!(block.peak(), 0.25);
     }
 
-    *wrapper.wrapper_params().state.0.write().unwrap() = "unreadable".into();
+    wrapper.wrapper_params().state.replace("unreadable".into());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
     wrapper.shared().start_new_graph().unwrap();
     assert!(wrapper.shared().restore_error().is_none());
     let fresh: WrapperState =
-        serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap();
+        serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap();
     assert!(fresh.sub_plugins.is_empty());
     assert_eq!(
         fresh.graph,

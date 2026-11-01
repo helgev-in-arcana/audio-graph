@@ -5,7 +5,7 @@ use audio_graph_plugin::{GraphEdit, Wrapper, WrapperKind, WrapperState};
 use harness::{Block, Daw, LIVE, fixture_as_clap, fx_layout};
 
 fn saved(wrapper: &Wrapper) -> WrapperState {
-    serde_json::from_str(&wrapper.wrapper_params().state.0.read().unwrap()).unwrap()
+    serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap()
 }
 
 fn add(path: &std::path::Path) -> GraphEdit {
@@ -75,7 +75,7 @@ fn editing_child_nodes_releases_instances_and_preserves_explicit_empty_graphs() 
     assert!(!shared.main().host.any_loaded());
     assert!(!shared.has_processors());
     assert!(saved(&wrapper).sub_plugins.is_empty());
-    let clear = wrapper.wrapper_params().state.0.read().unwrap().clone();
+    let clear = wrapper.wrapper_params().state.current();
     let mut block = Block::silent(128);
     block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
     assert_eq!(block.peak(), 0.0);
@@ -89,14 +89,14 @@ fn editing_child_nodes_releases_instances_and_preserves_explicit_empty_graphs() 
     block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
     assert_eq!(block.peak(), 0.25);
 
-    *wrapper.wrapper_params().state.0.write().unwrap() = clear;
+    wrapper.wrapper_params().state.replace(clear);
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
     assert!(shared.patch().graph.is_empty());
     block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
     assert_eq!(block.peak(), 0.0);
-    *wrapper.wrapper_params().state.0.write().unwrap() = serde_json::to_string(&orphaned).unwrap();
+    wrapper.wrapper_params().state.replace(serde_json::to_string(&orphaned).unwrap());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
@@ -118,7 +118,7 @@ fn stale_edits_cannot_affect_a_replacement_or_loaded_document() {
     let old = shared.document_generation();
     let path = fixture_as_clap("graph-stale-edits");
     shared.edit_graph(old, add(&path)).unwrap();
-    let preset = wrapper.wrapper_params().state.0.read().unwrap().clone();
+    let preset = wrapper.wrapper_params().state.current();
     let queued_path = path.clone();
     shared.post_main(move |shared| {
         assert!(!shared.edit_graph(old, add(&queued_path)).unwrap());
@@ -136,7 +136,7 @@ fn stale_edits_cannot_affect_a_replacement_or_loaded_document() {
         assert!(!shared.main().host.any_loaded());
     }
     let empty = shared.document_generation();
-    *wrapper.wrapper_params().state.0.write().unwrap() = preset;
+    wrapper.wrapper_params().state.replace(preset);
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
@@ -182,7 +182,7 @@ fn failed_and_missing_children_share_the_same_ownership_rules() {
 
     let mut state = saved(&wrapper);
     state.sub_plugins[0].reference.format = "unavailable-format".into();
-    *wrapper.wrapper_params().state.0.write().unwrap() = serde_json::to_string(&state).unwrap();
+    wrapper.wrapper_params().state.replace(serde_json::to_string(&state).unwrap());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();

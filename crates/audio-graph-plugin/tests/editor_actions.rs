@@ -128,7 +128,7 @@ fn the_editors_actions_work_against_an_installed_plugin() {
     // Every edit writes the state back, so the DAW always has something current
     // to save.
     shared.store_state();
-    let saved = shared.params().state.0.read().unwrap().clone();
+    let saved = shared.params().state.current();
     assert!(
         saved.contains(&first.name),
         "the binding is missing from the saved state"
@@ -361,7 +361,7 @@ fn a_graph_survives_the_state_round_trip() {
     }
     shared.store_state();
 
-    let json = params.state.0.read().unwrap().clone();
+    let json = params.state.current();
     let saved: audio_graph_plugin::WrapperState = serde_json::from_str(&json).unwrap();
     assert_eq!(saved.sub_block, 64);
     assert_eq!(saved.param_resolution, 4);

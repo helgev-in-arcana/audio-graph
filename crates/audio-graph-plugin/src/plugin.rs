@@ -175,9 +175,14 @@ impl Wrapper {
     /// persisted fields before activate and the sub-plugin has to be loaded
     /// with the sample rate the DAW is about to give us.
     fn restore_state(&mut self) -> bool {
-        let json = self.params.state.0.read().unwrap().clone();
+        let received = self.params.state.received();
+        let json = received.json;
         if json.is_empty() {
-            return self.shared.start_new_graph().is_ok();
+            let restored = self.shared.start_new_graph().is_ok();
+            if self.params.state.acknowledge(received.generation) {
+                self.shared.store_state();
+            }
+            return restored;
         }
         let decoded = serde_json::from_str::<WrapperState>(&json)
             .map_err(|error| format!("wrapper state unreadable: {error}"))
@@ -187,6 +192,7 @@ impl Wrapper {
             Err(error) => {
                 log::warn!("audio-graph: {error}; saved data is retained");
                 self.shared.retain_state(&json, error);
+                self.params.state.acknowledge(received.generation);
                 return false;
             }
         };
@@ -233,7 +239,9 @@ impl Wrapper {
         // without the editor ever being opened would otherwise store the empty
         // string, and then the defaults it was running under — the sub-block
         // size among them — would not be in the file at all.
-        self.shared.store_state();
+        if self.params.state.acknowledge(received.generation) {
+            self.shared.store_state();
+        }
         true
     }
 
