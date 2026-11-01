@@ -303,4 +303,3 @@ alphaの全fixtureを将来の保証対象にする必要はない。最初のBe
 この案は、[現行の所有者整理](https://github.com/helgev-in-arcana/audio-graph/blob/68a8fe1/crates/audio-graph-plugin/src/shared.rs#L668)、[再保存処理](https://github.com/helgev-in-arcana/audio-graph/blob/68a8fe1/crates/audio-graph-plugin/src/shared.rs#L1157)、[Linkと動的port更新](https://github.com/helgev-in-arcana/audio-graph/blob/68a8fe1/crates/audio-graph-engine/src/graph.rs#L45)、[SwitchWire](https://github.com/helgev-in-arcana/audio-graph/blob/68a8fe1/crates/audio-graph-engine/src/nodes/switch.rs#L43)、[golden fixture](https://github.com/helgev-in-arcana/audio-graph/blob/68a8fe1/crates/audio-graph-engine/tests/golden.rs#L519)と、その履歴・再現結果から導いた。
 
 alpha互換が不要という条件以外の設計案は、まだ採用決定ではない。特に「1ノードが1子を所有する範囲が続く」「第三者ノードの独立配布を当面予定しない」という現行構造に沿った前提が変われば、所有IDや版の分割も再検討する。性能や実装量の比較は未計測であり、ここでは責務と必要な保証を比較した。
-

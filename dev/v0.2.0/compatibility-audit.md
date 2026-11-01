@@ -687,4 +687,3 @@ Switchの旧形変換は、新しいvaluesが非空なら新形を優先する�
 [nice-hash]: https://docs.rs/crate/nice-plug/0.4.2/source/src/wrapper/util.rs#34
 [nice-clap]: https://docs.rs/crate/nice-plug/0.4.2/source/src/wrapper/clap/wrapper.rs#3100
 [nice-old-state]: https://docs.rs/crate/nice-plug/0.3.0/source/src/wrapper/state.rs#85
-
