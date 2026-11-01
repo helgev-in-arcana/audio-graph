@@ -7,7 +7,7 @@ use crate::ir::{AudioKernel, AudioOp, KernelState, ResetReason, TremoloSpec};
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
 use crate::nodes::{Node, TremoloKeys};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// How long the gain takes to cross between cut and sounding, in
 /// milliseconds: an Audio Gate's fade, for an Audio Gate's reason. At 120 bpm
@@ -24,13 +24,17 @@ const FADE_MS: f64 = 5.0;
 /// Tremolo runs, so the two, set alike and fed the same stream, cut on the
 /// same samples — a part and a recording of it can be cut together.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioTremolo {
+    #[serde(rename = "channels")]
     pub channels: u16,
-    #[serde(flatten)]
+    #[serde(rename = "keys")]
     pub keys: TremoloKeys,
     /// Milliseconds the gain takes to rise from cut to sounding, and to fall.
     /// Zero cuts hard, which clicks on anything loud.
+    #[serde(rename = "fade_in_ms")]
     pub fade_in_ms: f64,
+    #[serde(rename = "fade_out_ms")]
     pub fade_out_ms: f64,
 }
 
@@ -133,6 +137,17 @@ impl TremoloKernel {
     }
 }
 
+crate::nodes::persistence::impl_codec!(AudioTremolo);
+
+impl AudioTremolo {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xe4e3f755164c4f6f9274b69efdce77e0);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for AudioTremolo {
     fn title(&self) -> String {
         "Audio Tremolo".into()
@@ -141,17 +156,19 @@ impl Node for AudioTremolo {
     fn input_ports(&self) -> Vec<Port> {
         vec![
             Port::new(
+                PortKey::Fixed(0),
                 "in",
                 PortType::Audio {
                     channels: self.channels,
                 },
             ),
-            Port::new("keys", PortType::Note),
+            Port::new(PortKey::Fixed(1), "keys", PortType::Note),
         ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
         vec![Port::new(
+            PortKey::Fixed(0),
             "out",
             PortType::Audio {
                 channels: self.channels,

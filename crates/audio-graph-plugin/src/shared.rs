@@ -36,14 +36,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::children::Children;
 use crate::config::SLOT_COUNT;
+use crate::document::{Document, DocumentState};
 use crate::notification::{ErrorSource, Notifications, note_loss_message};
 use crate::sockets::{LiveSockets, Socket};
-use crate::state::WrapperState;
+use crate::state::{PluginReference, SavedBinding};
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, ProgramPublisher, compile};
-use audio_graph_engine::{NodeKind, Plugin, PluginPorts};
+use audio_graph_engine::{NodeKind, PluginPorts};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
 use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubHostProcessors};
@@ -51,9 +53,41 @@ use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubH
 use crate::params::WrapperParams;
 use crate::view::View;
 
+thread_local! {
+    static PATCH_THREAD: u64 = {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|next|next.checked_add(1)).expect("patch thread identities exhausted")
+    };
+}
+
+pub struct PatchGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, Patch>,
+    owner: &'a AtomicU64,
+}
+
+impl std::ops::Deref for PatchGuard<'_> {
+    type Target = Patch;
+    fn deref(&self) -> &Patch {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PatchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Patch {
+        &mut self.guard
+    }
+}
+
+impl Drop for PatchGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.store(0, Ordering::Release);
+    }
+}
+
 /// Everything reached from the main thread, and from nowhere else.
 pub struct MainState {
     pub host: SubHost,
+    children: Children,
     /// Remembered so the editor can activate a newly loaded sub-plugin without
     /// waiting for the DAW to call `activate` again.
     pub config: Option<AudioConfig>,
@@ -72,9 +106,9 @@ pub struct MainState {
 
 /// The graph being edited, reachable from whichever thread the editor is on.
 pub struct Patch {
-    pub graph: Graph,
+    content: DocumentState,
     pub(crate) document: u64,
-    pub(crate) restore_error: Option<String>,
+
     pub(crate) notifications: Notifications,
     /// Why the graph on screen is not the graph being heard.
     ///
@@ -82,6 +116,24 @@ pub struct Patch {
     /// through an edit; the last program that compiled keeps running and the
     /// editor says why.
     pub compile_error: Option<String>,
+}
+
+impl Patch {
+    pub fn graph(&self) -> Option<&Graph> {
+        self.content.editable().map(Document::graph)
+    }
+    pub fn edit_graph<R>(&mut self, edit: impl FnOnce(&mut Graph) -> R) -> Result<R, String> {
+        self.content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .edit_graph(edit)
+    }
+    pub(crate) fn restore_error(&self) -> Option<&str> {
+        match &self.content {
+            DocumentState::Retained { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 /// Edits whose publication must agree with the lifetime of hosted children.
@@ -132,6 +184,7 @@ pub struct Shared {
     note_losses_shown: [AtomicU64; 2],
     main: MainThread<RefCell<MainState>>,
     patch: Mutex<Patch>,
+    patch_owner: AtomicU64,
     audio: Mutex<AudioState>,
     programs: ProgramPublisher,
     /// Sub-block size in samples: how often a stage caught in an audio loop
@@ -228,18 +281,19 @@ impl Shared {
             note_losses_shown: array::from_fn(|_| AtomicU64::new(0)),
             main: MainThread::new(RefCell::new(MainState {
                 host,
+                children: Children::default(),
                 config: None,
                 instance_io: Vec::new(),
                 graph_params: Vec::new(),
                 rebind_required: false,
             })),
             patch: Mutex::new(Patch {
-                graph: Graph::default_patch(),
+                content: DocumentState::Editable(Document::new()),
                 document: 0,
                 compile_error: None,
-                restore_error: None,
                 notifications: Notifications::default(),
             }),
+            patch_owner: AtomicU64::new(0),
             audio: Mutex::new(AudioState {
                 document: 0,
                 processor: None,
@@ -313,8 +367,21 @@ impl Shared {
     /// sequence, and several say so at the point where it would have been
     /// easier not to. That is a stronger property than a lock order and a
     /// cheaper one to check, so it is the one to keep.
-    pub fn patch(&self) -> parking_lot::MutexGuard<'_, Patch> {
-        self.patch.lock()
+    pub fn patch(&self) -> PatchGuard<'_> {
+        let guard = self.patch.lock();
+        self.patch_owner
+            .store(PATCH_THREAD.with(|thread| *thread), Ordering::Release);
+        PatchGuard {
+            guard,
+            owner: &self.patch_owner,
+        }
+    }
+
+    fn capture_patch(&self) -> Option<PatchGuard<'_>> {
+        if self.patch_owner.load(Ordering::Acquire) == PATCH_THREAD.with(|thread| *thread) {
+            return None;
+        }
+        Some(self.patch())
     }
 
     /// What the editor should draw.
@@ -336,12 +403,40 @@ impl Shared {
     /// anything and a turn that cannot have them is simply skipped; the tick
     /// comes round again.
     pub(crate) fn publish_view(&self) {
+        let (names, slots) = {
+            let patch = self.patch();
+            let Some(document) = patch.content.editable() else {
+                return;
+            };
+            (
+                document
+                    .children()
+                    .map(|(node, child)| (node, child.reference.display_name.clone()))
+                    .collect::<Vec<_>>(),
+                document.slots().to_vec(),
+            )
+        };
         let Some(state) = self.try_main() else { return };
         let Some(mut view) = self.view.try_lock() else {
             return;
         };
         view.rebuild(&state.host, self.generation());
-        view.free_instance = Self::free_graph_instance(&state.host, &self.patch().graph);
+        view.instances_by_node = state.children.list();
+        view.plugin_names = names;
+        view.slots = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                slot.binding.as_ref().map(|binding| {
+                    (
+                        index,
+                        binding.param_name.clone(),
+                        state.host.slots().resolved(index).is_some(),
+                    )
+                })
+            })
+            .collect();
+        view.free_instance = state.children.free_index(&state.host);
     }
 
     /// Hand `task` to the main thread, to run on its next tick.
@@ -433,6 +528,16 @@ impl Shared {
     }
 
     pub fn set_quantum(&self, quantum: u32) {
+        if !audio_graph_engine::QUANTUM_CHOICES.contains(&quantum) {
+            return;
+        }
+        let mut patch = self.patch();
+        let Some(document) = patch.content.editable_mut() else {
+            return;
+        };
+        let mut settings = document.settings();
+        settings.sub_block = quantum;
+        document.set_settings(settings);
         self.quantum.store(quantum, Ordering::Relaxed);
     }
 
@@ -441,6 +546,16 @@ impl Shared {
     }
 
     pub fn set_resolution(&self, resolution: u32) {
+        if !subhost_adapter::RESOLUTION_CHOICES.contains(&resolution) {
+            return;
+        }
+        let mut patch = self.patch();
+        let Some(document) = patch.content.editable_mut() else {
+            return;
+        };
+        let mut settings = document.settings();
+        settings.param_resolution = resolution;
+        document.set_settings(settings);
         self.resolution.store(resolution, Ordering::Relaxed);
     }
 
@@ -508,8 +623,8 @@ impl Shared {
     }
 
     /// What each param output socket carried at the end of the last block.
-    pub fn live_sockets(&self) -> Vec<(Socket, f64)> {
-        self.sockets.read()
+    pub fn live_sockets(&self, document: u64) -> Vec<(Socket, f64)> {
+        self.sockets.read(document)
     }
 
     pub fn generation(&self) -> u64 {
@@ -589,17 +704,73 @@ impl Shared {
         }
     }
 
-    fn free_graph_instance(host: &SubHost, graph: &Graph) -> Option<usize> {
-        (0..host.config().max_instances).find(|&instance| {
-            host.reference(instance).is_none()
-                && !graph.nodes.iter().any(|node| {
-                    matches!(&node.kind, NodeKind::Plugin(plugin) if plugin.instance == instance)
-                })
-        })
+    pub fn child_instances(&self) -> Vec<(NodeId, subhost_adapter::InstanceId)> {
+        self.main().children.list()
+    }
+    pub fn graph(&self) -> Graph {
+        self.patch().graph().cloned().unwrap_or_default()
+    }
+    pub fn edit_graph_data<R>(&self, edit: impl FnOnce(&mut Graph) -> R) -> Result<R, String> {
+        self.patch().edit_graph(edit)
+    }
+    pub fn add_plugin(&self, path: &Path, pos: [f32; 2]) -> Result<NodeId, String> {
+        {
+            let patch = self.patch();
+            let document = patch.content.editable().ok_or("document is retained")?;
+            if document.graph().remaining_node_ids() == 0 {
+                return Err("node identities exhausted".into());
+            }
+            if pos.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err("non-finite node position".into());
+            }
+        }
+        self.suspend();
+        let result = (|| {
+            let (source, reference) = {
+                let mut main = self.main();
+                let MainState { host, children, .. } = &mut *main;
+                children.load_new(host, path)?
+            };
+            let added = {
+                let mut patch = self.patch();
+                patch
+                    .content
+                    .editable_mut()
+                    .ok_or_else(|| "document is retained".to_string())
+                    .and_then(|document| {
+                        document.add_plugin(reference, PluginPorts::default(), pos)
+                    })
+            };
+            let node = match added {
+                Ok(node) => node,
+                Err(error) => {
+                    self.main().host.unload(source.index as usize);
+                    return Err(error);
+                }
+            };
+            self.main().children.associate(node, source);
+            self.prepare_host_metadata()?;
+            Ok(node)
+        })();
+        self.finish_child_edit(result)
+    }
+    fn finish_child_edit<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        self.configure_slots();
+        let resumed = self.resume();
+        self.changed();
+        self.store_state();
+        match result {
+            Ok(value) => resumed.map(|_| value),
+            Err(error) => {
+                if let Err(problem) = resumed {
+                    self.report_error(self.document_generation(), ErrorSource::Graph, &problem);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Main-thread edit boundary. A stale request cannot modify a newer document.
-    /// A failed load reserves its node's instance until that node is deleted.
     /// Returns `false` when the request no longer applies.
     pub fn edit_graph(&self, document: u64, edit: GraphEdit) -> Result<bool, String> {
         assert!(
@@ -609,80 +780,41 @@ impl Shared {
         {
             let patch = self.patch();
             if patch.document != document
-                || (patch.restore_error.is_some()
+                || (patch.content.editable().is_none()
                     && !matches!(edit, GraphEdit::Clear | GraphEdit::Reset))
             {
                 return Ok(false);
             }
         }
-        let result = match edit {
+        match edit {
             GraphEdit::AddPlugin { path, pos } => {
-                let instance = Self::free_graph_instance(&self.main().host, &self.patch().graph)
-                    .ok_or("no free plugin instance")?;
-                self.suspend();
-                self.patch().graph.add(
-                    NodeKind::Plugin(Plugin {
-                        instance,
-                        ports: PluginPorts::default(),
-                    }),
-                    pos,
-                );
-                let loaded = self.main().host.load(instance, &path, None);
-                loaded.and_then(|_| self.prepare_host_metadata())
+                self.add_plugin(&path, pos)?;
             }
-            GraphEdit::RemoveNode(id) => {
-                let instance = match self.patch().graph.node(id) {
-                    Some(node) => match &node.kind {
-                        NodeKind::Plugin(plugin) => Some(plugin.instance),
-                        _ => None,
-                    },
-                    None => return Ok(false),
-                };
-                if instance.is_some() {
-                    self.suspend();
-                }
-                self.patch().graph.remove(id);
-                if instance.is_some() {
-                    self.remove_unowned_children();
-                }
-                Ok(())
+            GraphEdit::RemoveNode(node) => {
+                self.suspend();
+                self.patch()
+                    .content
+                    .editable_mut()
+                    .ok_or("document is retained")?
+                    .remove_node(node);
+                let mut main = self.main();
+                let MainState { host, children, .. } = &mut *main;
+                children.remove(node, host);
             }
             GraphEdit::Clear | GraphEdit::Reset => {
-                self.suspend();
-                self.main().host.unload_all();
-                self.restore_graph(if matches!(edit, GraphEdit::Clear) {
-                    Graph::new()
-                } else {
-                    Graph::default_patch()
-                });
-                Ok(())
+                let mut next = Document::new();
+                if matches!(edit, GraphEdit::Clear) {
+                    next.clear();
+                }
+                self.restore_document(next);
             }
-            GraphEdit::Publish => Ok(()),
-        };
-        let published = self.publish(false);
+            GraphEdit::Publish => {}
+        }
+        self.configure_slots();
+        let result = self.publish(false);
         self.changed();
         self.store_state();
-        result.and(published).map(|_| true)
-    }
-
-    /// Requires stopped processors: document restoration also owns native child cleanup.
-    pub(crate) fn remove_unowned_children(&self) {
-        let owned: Vec<_> = self
-            .patch()
-            .graph
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.kind {
-                NodeKind::Plugin(plugin) => Some(plugin.instance),
-                _ => None,
-            })
-            .collect();
-        let mut main = self.main();
-        for instance in 0..main.host.config().max_instances {
-            if !owned.contains(&instance) {
-                main.host.unload(instance);
-            }
-        }
+        result.map(|_| true)
     }
 
     /// Tell the editor its cached view of the sub-plugin is out of date.
@@ -714,27 +846,43 @@ impl Shared {
     }
 
     fn compile_program(&self) -> Result<audio_graph_engine::Program, String> {
-        let graph = {
+        let (epoch, graph) = {
             let patch = self.patch();
-            if patch.restore_error.is_some() {
+            let Some(document) = patch.content.editable() else {
                 return Ok(audio_graph_engine::Program::empty());
-            }
-            patch.graph.clone()
+            };
+            (patch.document, document.graph().clone())
         };
-        let compiled = compile(&graph, SLOT_COUNT).map_err(|error| error.to_string());
+        let instances: Vec<_> = self
+            .child_instances()
+            .into_iter()
+            .map(|(node, source)| (node, source.index))
+            .collect();
+        let compiled = compile(
+            &graph,
+            audio_graph_engine::CompileEnv {
+                slot_count: SLOT_COUNT,
+                instances: &instances,
+            },
+        )
+        .map_err(|e| e.to_string());
         let mut patch = self.patch();
+        if patch.document != epoch {
+            return Err("document changed during compilation".into());
+        }
         patch.compile_error = compiled.as_ref().err().cloned();
         match &compiled {
             Ok(_) => patch.notifications.clear(ErrorSource::Graph),
             Err(error) => patch.notifications.report(ErrorSource::Graph, error),
-        }
+        };
         compiled
     }
 
     /// Hands `program` to the audio thread, and tells the editor which of its
     /// registers is which socket.
     fn hand_over(&self, program: audio_graph_engine::Program) -> u64 {
-        self.sockets.publishing(program.output_registers());
+        self.sockets
+            .publishing(self.document_generation(), program.output_registers());
         let publication = self
             .programs
             .publish(program, f64::from(self.sample_rate()));
@@ -809,20 +957,53 @@ impl Shared {
         self.programs.reclaim();
     }
 
-    /// Swap in a different sub-plugin while the DAW is running.
-    pub fn load(&self, path: &Path) -> Result<(), String> {
-        self.load_into(0, path)
+    /// Adds one document-owned child.
+    pub fn load(&self, path: &Path) -> Result<NodeId, String> {
+        self.add_plugin(path, [210.0, 80.0])
     }
 
-    /// Load a plugin into one instance slot and configure the node with its ports.
-    ///
-    /// The node is added first and the plugin arrives afterwards, which is why
-    /// this takes a node id: a plugin takes hundreds of milliseconds to load,
-    /// and a canvas that froze until it had finished would be worse than one
-    /// where the sockets appear a moment later. A node whose plugin fails to
-    /// load simply keeps no sockets, and says so.
-    pub fn load_into(&self, instance: usize, path: &Path) -> Result<(), String> {
-        self.with_stopped_host(|host| host.load(instance, path, None))
+    /// Replaces the native child owned by an existing node.
+    pub fn load_into(&self, node: NodeId, path: &Path) -> Result<(), String> {
+        if self
+            .patch()
+            .content
+            .editable()
+            .and_then(|document| document.child(node))
+            .is_none()
+        {
+            return Err("no plugin node".into());
+        }
+        self.suspend();
+        let result = (|| {
+            let (source, reference) = {
+                let mut main = self.main();
+                let index = main
+                    .children
+                    .source(node)
+                    .map(|source| source.index as usize)
+                    .or_else(|| main.children.free_index(&main.host))
+                    .ok_or("no free plugin instance")?;
+                main.host.load(index, path, None)?;
+                (
+                    main.host
+                        .source(index)
+                        .ok_or("loaded child has no identity")?,
+                    PluginReference::from_native(
+                        main.host
+                            .reference(index)
+                            .ok_or("loaded child has no reference")?,
+                    ),
+                )
+            };
+            self.patch()
+                .content
+                .editable_mut()
+                .ok_or("document is retained")?
+                .replace_plugin(node, reference)?;
+            self.main().children.associate(node, source);
+            self.prepare_host_metadata()
+        })();
+        self.finish_child_edit(result)
     }
 
     /// Loads every sub-plugin the project names but could not load, looking for
@@ -835,41 +1016,222 @@ impl Shared {
         &self,
         known: &[plugin_scan::catalogue::Module],
     ) -> Result<usize, String> {
-        let waiting = {
+        let records: Vec<_> = self
+            .patch()
+            .content
+            .editable()
+            .map(|document| {
+                document
+                    .children()
+                    .map(|(node, record)| (node, record.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<_> = {
             let main = self.main();
-            (0..main.host.config().max_instances)
-                .any(|i| main.host.reference(i).is_some() && !main.host.is_loaded(i))
+            records
+                .into_iter()
+                .filter(|(node, _)| main.children.source(*node).is_none())
+                .collect()
         };
-        if !waiting {
+        if missing.is_empty() {
             return Ok(0);
         }
-        let restored =
-            self.with_stopped_host(|host| {
-                Ok(host.retry_unloaded(|reference| {
-                    plugin_scan::reference_candidates(reference, known)
-                }))
-            })?;
-        if restored > 0 {
-            self.changed();
-            self.store_state();
+        self.suspend();
+        let mut restored = 0;
+        let mut problems = Vec::new();
+        {
+            let mut main = self.main();
+            let MainState { host, children, .. } = &mut *main;
+            for (node, record) in missing {
+                match children.restore(host, node, &record, known) {
+                    Ok(()) => restored += 1,
+                    Err(error) => {
+                        problems.push(format!("{}: {error}", record.reference.display_name))
+                    }
+                }
+            }
         }
+        if !problems.is_empty() {
+            self.report_error(
+                self.document_generation(),
+                ErrorSource::State,
+                &problems.join("; "),
+            );
+        }
+        self.prepare_host_metadata()?;
+        self.configure_slots();
+        self.resume()?;
+        self.changed();
+        self.store_state();
         Ok(restored)
     }
 
     /// Restores a sub-plugin's state with no processor concurrently using its configuration.
-    pub fn load_sub_state(&self, instance: usize, data: &[u8]) -> Result<(), String> {
-        self.with_stopped_host(|host| host.load_sub_state(instance, data))
+    pub fn load_sub_state(&self, node: NodeId, data: &[u8]) -> Result<(), String> {
+        let original = self
+            .patch()
+            .content
+            .editable()
+            .and_then(|document| document.child(node))
+            .cloned()
+            .ok_or("no plugin node")?;
+        let source = self
+            .main()
+            .children
+            .source(node)
+            .ok_or("plugin is unavailable")?;
+        self.suspend();
+        let result = self.main().host.load_sub_state(source.index as usize, data);
+        let result = match result {
+            Ok(()) => {
+                let updated = {
+                    let mut patch = self.patch();
+                    patch
+                        .content
+                        .editable_mut()
+                        .ok_or("document is retained")
+                        .and_then(|document| {
+                            document
+                                .set_child_state(node, data)
+                                .map_err(|_| "no plugin node")
+                        })
+                };
+                updated
+                    .map_err(str::to_owned)
+                    .and_then(|_| self.prepare_host_metadata())
+            }
+            Err(error) => {
+                {
+                    let mut main = self.main();
+                    let MainState { host, children, .. } = &mut *main;
+                    children.remove(node, host);
+                    let _ = children.restore(host, node, &original, &[]);
+                }
+                let _ = self.prepare_host_metadata();
+                self.report_error(self.document_generation(), ErrorSource::State, &error);
+                Err(error)
+            }
+        };
+        self.finish_child_edit(result)
     }
 
-    fn with_stopped_host<T>(
+    pub fn bind_slot(
         &self,
-        edit: impl FnOnce(&mut SubHost) -> Result<T, String>,
-    ) -> Result<T, String> {
-        self.suspend();
-        let value = edit(&mut self.main().host)?;
-        self.prepare_host_metadata()?;
-        self.resume()?;
-        Ok(value)
+        node: NodeId,
+        slot: usize,
+        id: plugin_host::ParamId,
+    ) -> Result<(), String> {
+        let (identity, name) = {
+            let main = self.main();
+            let source = main.children.source(node).ok_or("plugin is unavailable")?;
+            let reference = main
+                .host
+                .reference(source.index as usize)
+                .ok_or("plugin is unavailable")?;
+            let param = main
+                .host
+                .params(source.index as usize)
+                .iter()
+                .find(|param| param.id == id)
+                .ok_or("parameter is unavailable")?;
+            (
+                PluginReference::from_native(reference).identity(),
+                param.name.clone(),
+            )
+        };
+        self.patch()
+            .content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .bind_slot(
+                slot,
+                Some(SavedBinding {
+                    node_id: node,
+                    identity,
+                    param_id: id.0,
+                    param_name: name,
+                }),
+            )?;
+        self.configure_slots();
+        self.rebind()?;
+        self.changed();
+        self.store_state();
+        Ok(())
+    }
+    pub fn clear_slot(&self, slot: usize) -> Result<(), String> {
+        self.patch()
+            .content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .bind_slot(slot, None)?;
+        self.configure_slots();
+        self.rebind()?;
+        self.changed();
+        self.store_state();
+        Ok(())
+    }
+    pub fn rename_slot(&self, slot: usize, name: Option<String>) -> Result<(), String> {
+        self.patch()
+            .content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .rename_slot(slot, name)?;
+        self.changed();
+        self.store_state();
+        Ok(())
+    }
+    fn configure_slots(&self) {
+        let slots = self
+            .patch()
+            .content
+            .editable()
+            .map(|document| document.slots().to_vec())
+            .unwrap_or_default();
+        let mut main = self.main();
+        let projected = slots
+            .into_iter()
+            .map(|slot| subhost_adapter::Slot {
+                name: slot.name,
+                binding: slot.binding.and_then(|binding| {
+                    let source = main.children.source(binding.node_id)?;
+                    let reference = main.host.reference(source.index as usize)?;
+                    if PluginReference::from_native(reference).identity() != binding.identity {
+                        return None;
+                    }
+                    Some(subhost_adapter::Binding {
+                        instance: source.index,
+                        plugin_id: binding.identity.plugin_id,
+                        param_id: binding.param_id,
+                        param_name: binding.param_name,
+                    })
+                }),
+            })
+            .collect();
+        main.host.configure_slots(projected);
+    }
+    pub(crate) fn open_child_editor(
+        &self,
+        epoch: u64,
+        node: NodeId,
+        owner: usize,
+    ) -> Result<(), String> {
+        if self.document_generation() != epoch {
+            return Ok(());
+        }
+        let mut main = self.main();
+        let source = main.children.source(node).ok_or("plugin is unavailable")?;
+        main.host
+            .open_editor(source.index as usize, owner as *mut std::ffi::c_void)
+    }
+    pub(crate) fn close_child_editor(&self, epoch: u64, node: NodeId) {
+        if self.document_generation() != epoch {
+            return;
+        }
+        let mut main = self.main();
+        if let Some(source) = main.children.source(node) {
+            main.host.close_editor(source.index as usize);
+        }
     }
 
     pub(crate) fn prepare_host_metadata(&self) -> Result<(), String> {
@@ -919,8 +1281,7 @@ impl Shared {
 
     fn update_all_ports(&self) {
         let nodes: Vec<_> = self
-            .patch()
-            .graph
+            .graph()
             .nodes
             .iter()
             .filter(|node| matches!(node.kind, NodeKind::Plugin(_)))
@@ -931,52 +1292,40 @@ impl Shared {
         }
     }
 
-    /// Give a patch that has no graph the one it was implicitly running.
-    ///
-    /// Patches saved when the wrapper passed audio through by itself relied on
-    /// "no graph" meaning "input to output", and one sub-plugin with no graph
-    /// meaning "through that plugin". Those implicit paths are gone, so such a
-    /// project would reopen silent unless the routing it was already getting is
-    /// drawn for it.
-    ///
-    /// Ensure patches without an explicit graph configuration receive a default
-    /// audio pass-through patch.
+    /// A single newly added child replaces the untouched default through-connection.
+    /// Other layouts retain exactly the routing the document owns.
     pub fn adopt_default_patch(&self) {
-        {
-            let mut patch = self.patch();
-            // Empty, or still untouched: `restore_state` adopts before the
-            // development override has had a chance to load anything, so the
-            // patch this finds the second time round is the one it just drew.
-            if !patch.graph.is_empty() && patch.graph != Graph::default_patch() {
+        let mut patch = self.patch();
+        let _ = patch.edit_graph(|graph| {
+            if graph.nodes.len() != 3 || graph.links.len() != 1 {
                 return;
             }
-            patch.graph = Graph::default_patch();
-        }
-        // Read out rather than tested in place, so that the borrow is plainly
-        // over before the patch lock below is taken.
-        let loaded = self.main().host.is_loaded(0);
-        // If a sub-plugin is already loaded, wire it inline between audio in and out.
-        if loaded {
-            let node = self.patch().graph.add(
-                NodeKind::Plugin(Plugin {
-                    instance: 0,
-                    ports: PluginPorts::default(),
-                }),
-                [210.0, 80.0],
-            );
-            // Sockets before links: `discover_ports` prunes, and a link into a
-            // socket the node does not have yet is exactly what it prunes.
-            self.discover_ports(node);
-            let mut patch = self.patch();
-            let graph = &mut patch.graph;
+            let Some(plugin) = graph
+                .nodes
+                .iter()
+                .find(|node| matches!(node.kind, NodeKind::Plugin(_)))
+                .map(|node| node.id)
+            else {
+                return;
+            };
             let (input, output) = (graph.nodes[0].id, graph.nodes[1].id);
             graph.links.clear();
-            graph.connect(input, 0, node, 0);
-            graph.connect(node, 0, output, 0);
-            // Out of the way of the plugin we just slid in.
-            graph.node_mut(output).unwrap().pos = [520.0, 80.0];
-            drop(patch);
-        }
+            let Some(port) = graph
+                .node(plugin)
+                .and_then(|node| node.kind.input_ports().first().map(|port| port.key))
+            else {
+                return;
+            };
+            graph.connect(input, audio_graph_engine::PortKey::Fixed(0), plugin, port);
+            let Some(port) = graph
+                .node(plugin)
+                .and_then(|node| node.kind.output_ports().first().map(|port| port.key))
+            else {
+                return;
+            };
+            graph.connect(plugin, port, output, audio_graph_engine::PortKey::Fixed(0));
+        });
+        drop(patch);
         self.publish_graph();
     }
 
@@ -988,81 +1337,80 @@ impl Shared {
     /// could have been asked — and a plugin is free to change its mind
     /// afterwards, which is why the plugins are asked again rather than the
     /// cache being trusted. Only the latency is re-read; the sockets are
-    /// [`Shared::discover_ports`]' business, and re-reading those would prune
-    /// links against a layout the user has not asked about.
+    /// [`Shared::discover_ports`]' business.
     pub fn refresh_latencies(&self) -> bool {
-        // Read out and copied, so the host and the patch are never locked at
-        // once for a question that needs one of them at a time. At most
-        // `max_instances` numbers.
-        let latencies: Vec<u32> = {
-            let mut state = self.main();
-            state.host.reread_latencies();
-            state.host.latencies().to_vec()
+        let values: Vec<_> = {
+            let mut main = self.main();
+            main.host.reread_latencies();
+            main.children
+                .list()
+                .into_iter()
+                .map(|(node, source)| (node, main.host.sub_latency(source.index as usize)))
+                .collect()
         };
-        let mut patch = self.patch();
-        let mut moved = false;
-        for node in &mut patch.graph.nodes {
-            if let NodeKind::Plugin(Plugin { instance, ports }) = &mut node.kind {
-                let latency = latencies.get(*instance).copied().unwrap_or(0);
-                if ports.latency != latency {
-                    ports.latency = latency;
-                    moved = true;
+        self.patch()
+            .edit_graph(|graph| {
+                let mut moved = false;
+                for (node, latency) in values {
+                    if let Some(audio_graph_engine::Node {
+                        kind: NodeKind::Plugin(plugin),
+                        ..
+                    }) = graph.node_mut(node)
+                        && plugin.ports.latency != latency
+                    {
+                        plugin.ports.latency = latency;
+                        moved = true;
+                    }
                 }
-            }
-        }
-        moved
+                moved
+            })
+            .unwrap_or(false)
     }
 
-    /// Re-read one plugin node's sockets from the plugin itself.
-    ///
-    /// Called after a load, and after the plugin says its I/O changed. Links to
-    /// sockets that no longer exist are dropped by `prune`, which is the same
-    /// rule a patch reopened against a newer plugin follows.
+    /// Native metadata refresh preserves saved endpoints even while a port is unavailable.
     pub fn discover_ports(&self, node: NodeId) {
         self.update_ports(node);
         self.publish_graph();
     }
 
     fn update_ports(&self, node: NodeId) {
-        let instance = {
-            let mut patch = self.patch();
-            // Before anything is read off the node: a patch older than
-            // `audio_out_shown` has no picks to preserve, and settling what it
-            // meant is what turns "every bus" into the handful it wired.
-            patch.graph.migrate_plugin_outputs();
-            match patch.graph.node(node).map(|n| &n.kind) {
-                Some(NodeKind::Plugin(Plugin { instance, .. })) => *instance,
-                _ => return,
-            }
+        let data = {
+            let main = self.main();
+            main.children.source(node).map(|source| {
+                (
+                    main.host.io_layout(source.index as usize),
+                    main.host.sub_latency(source.index as usize),
+                )
+            })
         };
-
-        // Asked of the host before the patch is taken again, so the two locks
-        // are never held at once for a question that needs only one of them.
-        let (layout, latency) = {
-            let state = self.main();
-            // An unavailable instance still owns its saved sockets and wiring.
-            if !state.host.is_loaded(instance) {
-                return;
-            }
-            (
-                state.host.io_layout(instance),
-                state.host.sub_latency(instance),
-            )
+        let Some((layout, latency)) = data else {
+            return;
         };
-        self.patch()
-            .graph
-            .update_plugin_ports(node, PluginPorts::from_layout(&layout, latency));
+        let _ = self.patch().edit_graph(|graph| {
+            graph.update_plugin_ports(node, PluginPorts::from_layout(&layout, latency))
+        });
     }
 
     pub fn unload(&self) {
-        self.unload_instance(0);
+        let nodes: Vec<_> = self
+            .child_instances()
+            .iter()
+            .map(|(node, _)| *node)
+            .collect();
+        for node in nodes {
+            self.unload_instance(node);
+        }
     }
 
-    pub fn unload_instance(&self, instance: usize) {
-        let _ = self.with_stopped_host(|host| {
-            host.unload(instance);
-            Ok(())
-        });
+    pub fn unload_instance(&self, node: NodeId) {
+        self.suspend();
+        {
+            let mut main = self.main();
+            let MainState { host, children, .. } = &mut *main;
+            children.remove(node, host);
+        }
+        let _ = self.resume();
+        self.changed();
     }
 
     /// Re-activate after something the processor caches has changed — the slot
@@ -1110,34 +1458,64 @@ impl Shared {
     }
 
     pub fn restore_error(&self) -> Option<String> {
-        self.patch().restore_error.clone()
+        match &self.patch().content {
+            DocumentState::Retained { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }
     }
 
-    pub(crate) fn restore_graph(&self, mut graph: Graph) {
-        graph.prune();
+    pub(crate) fn restore_document(&self, document: Document) {
+        self.request_reset();
+        self.suspend();
+        {
+            let mut main = self.main();
+            let MainState { host, children, .. } = &mut *main;
+            children.clear(host);
+        }
+        let settings = document.settings();
+        self.quantum.store(settings.sub_block, Ordering::Relaxed);
+        self.resolution
+            .store(settings.param_resolution, Ordering::Relaxed);
         let mut patch = self.patch();
+        let epoch = patch
+            .document
+            .checked_add(1)
+            .expect("document epoch exhausted");
         *patch = Patch {
-            graph,
-            document: patch.document + 1,
+            content: DocumentState::Editable(document),
+            document: epoch,
             compile_error: None,
-            restore_error: None,
             notifications: Notifications::default(),
         };
+        drop(patch);
         self.changed();
     }
 
-    pub(crate) fn retain_state(&self, _json: &str, error: String) {
-        self.main().host.unload_all();
+    pub(crate) fn retain_state(&self, json: &str, error: String) {
+        self.request_reset();
+        self.suspend();
+        {
+            let mut main = self.main();
+            let MainState { host, children, .. } = &mut *main;
+            children.clear(host);
+        }
         let mut notifications = Notifications::default();
         notifications.report(ErrorSource::State, &error);
         let mut patch = self.patch();
+        let epoch = patch
+            .document
+            .checked_add(1)
+            .expect("document epoch exhausted");
         *patch = Patch {
-            graph: Graph::new(),
-            document: patch.document + 1,
+            content: DocumentState::Retained {
+                original: json.into(),
+                reason: error,
+            },
+            document: epoch,
             compile_error: None,
-            restore_error: Some(error),
             notifications,
         };
+        drop(patch);
         self.changed();
     }
 
@@ -1160,38 +1538,76 @@ impl Shared {
         if !self.on_main_thread() {
             return None;
         }
-        let (document, graph) = {
-            let patch = self.patch.try_lock()?;
-            if patch.restore_error.is_some() {
+        let (epoch, revision, mut snapshot) = {
+            let patch = self.capture_patch()?;
+            match &patch.content {
+                DocumentState::Retained { original, .. } => return Some(original.clone()),
+                DocumentState::Editable(document) => {
+                    (patch.document, document.revision(), document.clone())
+                }
+            }
+        };
+        let mut updates = Vec::new();
+        let mut errors = Vec::new();
+        {
+            let mut main = self.try_main()?;
+            for (node, source) in main.children.list() {
+                if main.host.source(source.index as usize) != Some(source) {
+                    continue;
+                }
+                match main.host.save_instance_state(source.index as usize) {
+                    Ok(bytes) => updates.push((node, source, bytes)),
+                    Err(error) => errors.push(error),
+                }
+            }
+        }
+        {
+            let main = self.try_main()?;
+            if updates.iter().any(|(node, source, _)| {
+                main.children.source(*node) != Some(*source)
+                    || main.host.source(source.index as usize) != Some(*source)
+            }) {
                 return None;
             }
-            (patch.document, serde_json::to_value(&patch.graph).ok()?)
-        };
-        let mut state = self.try_main()?;
-        let mut blob = WrapperState::default();
-        blob.set_sub_host_state(state.host.save_state());
-        blob.version = crate::state::STATE_VERSION;
-        blob.written_by = Some(crate::state::THIS_RELEASE.into());
-        blob.graph = Some(graph);
-        blob.sub_block = self.quantum();
-        blob.param_resolution = self.resolution();
-        drop(state);
-        if self.document_generation() != document {
+        }
+        if !snapshot.apply_snapshots(
+            revision,
+            updates
+                .iter()
+                .map(|(node, _, bytes)| (*node, bytes.clone()))
+                .collect(),
+        ) {
             return None;
         }
-        serde_json::to_string(&blob)
-            .map_err(|error| log::warn!("audio-graph: wrapper state unwritable: {error}"))
-            .ok()
+        let result = snapshot.encode();
+        let mut patch = self.capture_patch()?;
+        if patch.document != epoch {
+            return None;
+        }
+        let document = patch.content.editable_mut()?;
+        document.apply_snapshots(
+            revision,
+            updates
+                .into_iter()
+                .map(|(node, _, bytes)| (node, bytes))
+                .collect(),
+        );
+        if !errors.is_empty() {
+            patch
+                .notifications
+                .report(ErrorSource::State, &errors.join("; "));
+        }
+        match result {
+            Ok(json) => Some(json),
+            Err(error) => {
+                patch.notifications.report(ErrorSource::State, &error);
+                log::warn!("audio-graph: state capture failed: {error}");
+                None
+            }
+        }
     }
 
-    /// Whether the persisted blob differs from the last saved or retained document.
-    ///
-    /// A DAW hands a project or a preset over by writing that field, which it
-    /// may do before the first activation or in the middle of a session —
-    /// nice-plug answers the second by activating again rather than
-    /// deactivating first, so an activation is where both of them arrive.
-    /// Saved and unreadable documents are both recorded, so reactivation alone
-    /// does not reload either. A different input must be interpreted again.
+    /// A host delivery requests restoration even when its bytes equal an earlier save.
     pub(crate) fn state_is_unseen(&self) -> bool {
         self.params.state.is_unseen()
     }
@@ -1202,6 +1618,36 @@ mod tests {
     use super::*;
     use crate::config::SUB_HOST;
     use plugin_host::RestartReason;
+
+    /// An owner-thread save waits for a concurrent UI edit instead of returning an older cache.
+    #[test]
+    fn owner_save_waits_for_the_ui_document_guard() {
+        use nice_plug::params::persist::PersistentField;
+        let shared = shared();
+        shared.store_state();
+        let worker = shared.clone();
+        let (held, received) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut patch = worker.patch();
+            held.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !worker.params().state.capture_in_progress() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "save never entered capture"
+                );
+                std::thread::yield_now();
+            }
+            patch
+                .edit_graph(|graph| graph.nodes[0].pos = [123.0, 456.0])
+                .unwrap();
+        });
+        received.recv().unwrap();
+        let saved = shared.params().state.map(Clone::clone);
+        thread.join().unwrap();
+        let document = Document::decode(&saved).unwrap();
+        assert_eq!(document.graph().nodes[0].pos, [123.0, 456.0]);
+    }
 
     struct SilentHost;
 

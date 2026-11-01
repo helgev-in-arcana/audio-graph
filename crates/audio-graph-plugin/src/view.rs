@@ -31,6 +31,8 @@ pub(crate) struct View {
     pub(crate) slots: Vec<(usize, String, bool)>,
     /// One entry per instance slot, used by plugin nodes for rendering.
     pub(crate) instances: Vec<InstanceView>,
+    pub(crate) instances_by_node: Vec<(audio_graph_engine::NodeId, subhost_adapter::InstanceId)>,
+    pub(crate) plugin_names: Vec<(audio_graph_engine::NodeId, String)>,
     pub(crate) free_instance: Option<usize>,
     /// Whether the sub-plugin supports per-voice modulation.
     pub(crate) poly_modulation: bool,

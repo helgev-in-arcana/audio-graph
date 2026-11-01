@@ -60,7 +60,7 @@ impl SubHostContext for WrapperHostContext {
         // Recorded for learning a socket from it, and not forwarded upstream:
         // the graph is the authority on parameter values, and the DAW hears
         // about none of them.
-        self.touched.record(source.index, id.0);
+        self.touched.record(source, id.0);
         log::trace!("sub-plugin {source:?} edited param {} to {plain}", id.0);
     }
 }

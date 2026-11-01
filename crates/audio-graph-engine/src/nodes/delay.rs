@@ -12,15 +12,18 @@ use crate::ir::{AudioOp, Op};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, decimals, fallback, line_control};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// The write endpoint of a delay line.
 ///
 /// Receives an input signal and writes it to the designated delay buffer.
 /// It has no graph output ports, breaking feedback cycles during compilation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DelayWrite {
+    #[serde(rename = "line")]
     pub line: LineId,
+    #[serde(rename = "ty")]
     pub ty: PortType,
 }
 
@@ -32,8 +35,11 @@ pub struct DelayWrite {
 /// `time` is in seconds and is clamped at runtime to a minimum floor: one
 /// sub-block for an audio line, one parameter row for a parameter line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DelayRead {
+    #[serde(rename = "line")]
     pub line: LineId,
+    #[serde(rename = "ty")]
     pub ty: PortType,
     /// The maximum delay time in seconds.
     ///
@@ -43,8 +49,21 @@ pub struct DelayRead {
     ///
     /// Delay lines start with zero accumulated latency because a line is a cut,
     /// not an edge.
+    #[serde(rename = "max_time")]
     pub max_time: f64,
+    #[serde(rename = "time")]
     pub time: f64,
+}
+
+crate::nodes::persistence::impl_codec!(DelayWrite);
+
+impl DelayWrite {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xcf14e52935a04460b5a2a5d074076090);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for DelayWrite {
@@ -53,7 +72,7 @@ impl Node for DelayWrite {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("in", self.ty)]
+        vec![Port::new(PortKey::Fixed(0), "in", self.ty)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
@@ -104,6 +123,17 @@ impl DelayWrite {
     }
 }
 
+crate::nodes::persistence::impl_codec!(DelayRead);
+
+impl DelayRead {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x78c62cf77c4d4a84bbae8d46bdd0778d);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for DelayRead {
     fn title(&self) -> String {
         format!("Delay {} read", self.line + 1)
@@ -111,11 +141,11 @@ impl Node for DelayRead {
 
     /// The single input port controls the delay time via a parameter signal.
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::param("time")]
+        vec![Port::param(PortKey::Fixed(0), "time")]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", self.ty)]
+        vec![Port::new(PortKey::Fixed(0), "out", self.ty)]
     }
 
     fn declare(&self, cx: &mut DeclareCx) -> Result<(), CompileError> {

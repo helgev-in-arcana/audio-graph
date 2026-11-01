@@ -1,269 +1,448 @@
-//! Serialized state representation stored in DAW project files and presets.
-//!
-//! Sub-plugin state chunks are nested opaquely. Wrapper-owned data structures
-//! (slot table, parameter bindings, node graph) are serialized independently
-//! so that sub-plugins can be reloaded or swapped without losing graph configuration.
-
-use serde::{Deserialize, Serialize};
-use subhost_adapter::{
-    InstanceState, Slot, SubHostState, SubPluginRef, base64_decode, base64_encode,
+mod base64;
+use crate::document::Document;
+use audio_graph_engine::{
+    Graph, Link, Node, NodeData, NodeId, NodeKind, NodeTypeId, Plugin, PluginPorts,
+    decode_node_data, encode_node_data,
 };
-
-/// Everything the wrapper writes into the DAW's project file.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct WrapperState {
-    /// Incremented on breaking schema changes.
-    pub version: u32,
-    /// The AudioGraph release that wrote this, as its package version.
-    ///
-    /// Not a schema version — [`version`][Self::version] is that — but what
-    /// lets a build say it is reading something newer than itself, which is
-    /// the one case where settings it has no field for are lost on the next
-    /// save. Absent from states written before it was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub written_by: Option<String>,
-    pub slots: Vec<Slot>,
-    /// Legacy single-sub-plugin reference for backwards compatibility with earlier state formats.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub_plugin: Option<SubPluginRef>,
-    /// Legacy single-sub-plugin state chunk for backwards compatibility.
-    ///
-    /// Base64 encoded inside the JSON string persisted by the host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub_state: Option<String>,
-    /// Hosted sub-plugin instances.
-    ///
-    /// In legacy project files where `sub_plugin` is set, [`instances`][WrapperState::instances]
-    /// transparently maps the single sub-plugin to instance 0.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sub_plugins: Vec<InstanceState>,
-    /// The node graph, stored as a generic JSON value.
-    ///
-    /// Preserved as an opaque value so forward and backward schema versions survive round trips.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graph: Option<serde_json::Value>,
-    /// Sub-block size in samples, for a stage caught in an audio loop.
-    #[serde(default = "default_sub_block")]
-    pub sub_block: u32,
-    /// Parameter resolution in samples.
-    #[serde(default = "default_param_resolution")]
-    pub param_resolution: u32,
-}
-
-fn default_sub_block() -> u32 {
-    audio_graph_engine::DEFAULT_QUANTUM
-}
-
-fn default_param_resolution() -> u32 {
-    subhost_adapter::DEFAULT_RESOLUTION
-}
-
-/// Current layout version.
-pub const STATE_VERSION: u32 = 1;
-
-/// This build's release, as [`WrapperState::written_by`] records it.
+pub use base64::{base64_decode, base64_encode};
+use plugin_host::Format;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub const STATE_VERSION: u32 = 2;
+pub const PLUGIN_DATA_VERSION: u32 = 1;
 pub const THIS_RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-/// `major.minor.patch` as numbers, ignoring any pre-release or build suffix.
-/// `None` for anything not shaped like a release number.
-fn release(version: &str) -> Option<[u64; 3]> {
-    let core = version.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let release = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(release)
+struct DocumentMigration {
+    from_version: u32,
+    migrate: fn(serde_json::Value) -> Result<serde_json::Value, String>,
 }
 
+fn migrate_document(
+    mut value: serde_json::Value,
+    current: u32,
+    steps: &[DocumentMigration],
+) -> Result<serde_json::Value, String> {
+    let saved = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or("missing or invalid document version")?;
+    if saved < 2 || saved > current {
+        return Err(format!("unsupported document version {saved}"));
+    }
+    for version in saved..current {
+        let mut matches = steps.iter().filter(|step| step.from_version == version);
+        let step = matches
+            .next()
+            .ok_or_else(|| format!("missing document migration from {version}"))?;
+        if matches.next().is_some() {
+            return Err(format!("duplicate document migration from {version}"));
+        }
+        value = (step.migrate)(value)?;
+        if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(version) + 1)
+        {
+            return Err("document migration did not advance exactly one version".into());
+        }
+    }
+    Ok(value)
+}
+fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIdentity {
+    pub format: Format,
+    pub plugin_id: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginReference {
+    pub format: Format,
+    pub plugin_id: String,
+    pub path_hint: String,
+    pub display_name: String,
+}
+impl PluginReference {
+    pub fn identity(&self) -> PluginIdentity {
+        PluginIdentity {
+            format: self.format,
+            plugin_id: self.plugin_id.clone(),
+        }
+    }
+    pub fn native(&self) -> plugin_host::PluginRef {
+        plugin_host::PluginRef {
+            format: self.format,
+            id: self.plugin_id.clone(),
+            path_hint: self.path_hint.clone().into(),
+            display_name: self.display_name.clone(),
+        }
+    }
+    pub fn from_native(reference: &plugin_host::PluginRef) -> Self {
+        Self {
+            format: reference.format,
+            plugin_id: reference.id.clone(),
+            path_hint: reference.path_hint.to_string_lossy().into_owned(),
+            display_name: reference.display_name.clone(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedBinding {
+    pub node_id: NodeId,
+    pub identity: PluginIdentity,
+    pub param_id: u32,
+    pub param_name: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedSlot {
+    #[serde(deserialize_with = "required_option")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pub binding: Option<SavedBinding>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub sub_block: u32,
+    pub param_resolution: u32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sub_block: audio_graph_engine::DEFAULT_QUANTUM,
+            param_resolution: subhost_adapter::DEFAULT_RESOLUTION,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginData {
+    pub reference: PluginReference,
+    #[serde(deserialize_with = "required_option")]
+    pub state: Option<String>,
+    pub ports: PluginPorts,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginRecord {
+    pub reference: PluginReference,
+    pub state: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRecord {
+    pub id: NodeId,
+    pub pos: [f32; 2],
+    pub always_on: bool,
+    pub type_uuid: NodeTypeId,
+    pub data_version: u32,
+    pub data: serde_json::Value,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphState {
+    pub nodes: Vec<NodeRecord>,
+    pub links: Vec<Link>,
+    pub next_node_id: NodeId,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrapperState {
+    pub version: u32,
+    pub written_by: String,
+    pub settings: Settings,
+    pub slots: Vec<SavedSlot>,
+    pub graph: GraphState,
+}
 impl WrapperState {
-    pub(crate) fn decode_graph(&self) -> Result<Option<audio_graph_engine::Graph>, String> {
-        if self.version > STATE_VERSION {
-            return Err(format!("unsupported document version {}", self.version));
+    pub(crate) fn decode(json: &str) -> Result<Document, String> {
+        let value = migrate_document(unique_json(json)?, STATE_VERSION, &[])?;
+        let state: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if state.slots.len() != crate::SLOT_COUNT {
+            return Err("invalid slot count".into());
         }
-        self.graph
-            .as_ref()
-            .map(|graph| serde_json::from_value(graph.clone()))
-            .transpose()
-            .map_err(|error| format!("node graph unreadable: {error}"))
+        if !audio_graph_engine::QUANTUM_CHOICES.contains(&state.settings.sub_block)
+            || !subhost_adapter::RESOLUTION_CHOICES.contains(&state.settings.param_resolution)
+        {
+            return Err("unsupported execution settings".into());
+        }
+        let mut nodes = Vec::with_capacity(state.graph.nodes.len());
+        let mut children = BTreeMap::new();
+        for record in state.graph.nodes {
+            if record.pos.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err("non-finite node position".into());
+            }
+            let data = NodeData {
+                type_uuid: record.type_uuid,
+                data_version: record.data_version,
+                data: record.data,
+            };
+            let kind = if data.type_uuid == Plugin::TYPE_ID {
+                let payload = audio_graph_engine::migrate_node_data(data, PLUGIN_DATA_VERSION, &[])
+                    .map_err(|e| e.to_string())?;
+                let payload: PluginData =
+                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                payload.ports.validate()?;
+                if payload
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| base64_decode(state).is_none())
+                {
+                    return Err("invalid plugin state encoding".into());
+                }
+                children.insert(
+                    record.id,
+                    PluginRecord {
+                        reference: payload.reference,
+                        state: payload.state,
+                    },
+                );
+                NodeKind::Plugin(Plugin {
+                    ports: payload.ports,
+                })
+            } else {
+                decode_node_data(data).map_err(|e| e.to_string())?
+            };
+            nodes.push(Node {
+                id: record.id,
+                pos: record.pos,
+                always_on: record.always_on,
+                kind,
+            });
+        }
+        let graph = Graph::from_parts(nodes, state.graph.links, state.graph.next_node_id)?;
+        Document::from_parts(graph, state.slots, children, state.settings)
     }
-
-    /// The release that wrote this, when it is newer than this build.
-    ///
-    /// A suffix is not compared: `0.2.0-alpha` and `0.2.0` are the same
-    /// release as far as which fields exist.
-    pub fn written_by_newer(&self) -> Option<&str> {
-        let saved = self.written_by.as_deref()?;
-        (release(saved)? > release(THIS_RELEASE)?).then_some(saved)
-    }
-
-    pub fn new(slots: Vec<Slot>) -> WrapperState {
-        WrapperState {
+    pub(crate) fn from_document(document: &Document) -> Result<Self, String> {
+        let mut nodes = Vec::new();
+        for node in &document.graph().nodes {
+            if node.pos.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err("non-finite node position".into());
+            }
+            let data = if let NodeKind::Plugin(plugin) = &node.kind {
+                plugin.ports.validate()?;
+                let child = document
+                    .child(node.id)
+                    .ok_or("plugin node has no document-owned state")?;
+                NodeData {
+                    type_uuid: Plugin::TYPE_ID,
+                    data_version: PLUGIN_DATA_VERSION,
+                    data: serde_json::to_value(PluginData {
+                        reference: child.reference.clone(),
+                        state: child.state.clone(),
+                        ports: plugin.ports.clone(),
+                    })
+                    .map_err(|e| e.to_string())?,
+                }
+            } else {
+                encode_node_data(&node.kind).map_err(|e| e.to_string())?
+            };
+            nodes.push(NodeRecord {
+                id: node.id,
+                pos: node.pos,
+                always_on: node.always_on,
+                type_uuid: data.type_uuid,
+                data_version: data.data_version,
+                data: data.data,
+            });
+        }
+        Ok(Self {
             version: STATE_VERSION,
-            written_by: Some(THIS_RELEASE.into()),
-            slots,
-            sub_plugin: None,
-            sub_state: None,
-            sub_plugins: Vec::new(),
-            graph: None,
-            sub_block: default_sub_block(),
-            param_resolution: default_param_resolution(),
+            written_by: THIS_RELEASE.into(),
+            settings: document.settings(),
+            slots: document.slots().to_vec(),
+            graph: GraphState {
+                nodes,
+                links: document.graph().links.clone(),
+                next_node_id: document.graph().next_node_id(),
+            },
+        })
+    }
+}
+fn unique_json(json: &str) -> Result<serde_json::Value, String> {
+    struct Unique(serde_json::Value);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON without duplicate keys")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Unique, E> {
+                    Ok(Unique(v.into()))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Unique, E> {
+                    Ok(Unique(v.into()))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Unique, E> {
+                    Ok(Unique(v.into()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Unique, E> {
+                    Ok(Unique(
+                        serde_json::Number::from_f64(v)
+                            .ok_or_else(|| E::custom("non-finite number"))?
+                            .into(),
+                    ))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Unique, E> {
+                    Ok(Unique(v.into()))
+                }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Unique, E> {
+                    Ok(Unique(v.into()))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Unique, E> {
+                    Ok(Unique(serde_json::Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Unique, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some(Unique(value)) = seq.next_element()? {
+                        values.push(value);
+                    }
+                    Ok(Unique(values.into()))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Unique, A::Error> {
+                    let mut values = serde_json::Map::new();
+                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+                        if values.insert(key.clone(), value).is_some() {
+                            return Err(serde::de::Error::custom(format!("duplicate key {key}")));
+                        }
+                    }
+                    Ok(Unique(values.into()))
+                }
+            }
+            deserializer.deserialize_any(Visitor)
         }
     }
-
-    pub fn set_sub_state(&mut self, bytes: &[u8]) {
-        self.sub_state = Some(base64_encode(bytes));
-    }
-
-    pub fn sub_state_bytes(&self) -> Option<Vec<u8>> {
-        base64_decode(self.sub_state.as_deref()?)
-    }
-
-    /// Record one instance's plugin and settings.
-    pub fn set_instance(&mut self, instance: usize, reference: SubPluginRef, state: Option<&[u8]>) {
-        let entry = InstanceState {
-            instance,
-            reference,
-            state: state.map(base64_encode),
-        };
-        match self.sub_plugins.iter_mut().find(|e| e.instance == instance) {
-            Some(existing) => *existing = entry,
-            None => self.sub_plugins.push(entry),
-        }
-    }
-
-    /// The hosted sub-plugins across all instances, supporting both multi-instance and legacy formats.
-    ///
-    /// For legacy project files containing a single `sub_plugin`, maps the entry to instance 0.
-    pub fn sub_host_state(&self) -> SubHostState {
-        SubHostState {
-            slots: self.slots.clone(),
-            instances: self.instances(),
-        }
-    }
-
-    /// Take back what `SubHost` saved, leaving everything else as it is.
-    pub fn set_sub_host_state(&mut self, state: SubHostState) {
-        self.slots = state.slots;
-        self.sub_plugins = state.instances;
-        // When updating state, clear legacy single-plugin fields now represented in `sub_plugins`.
-        self.sub_plugin = None;
-        self.sub_state = None;
-    }
-
-    pub fn instances(&self) -> Vec<InstanceState> {
-        if !self.sub_plugins.is_empty() {
-            return self.sub_plugins.clone();
-        }
-        match &self.sub_plugin {
-            Some(reference) => vec![InstanceState {
-                instance: 0,
-                reference: reference.clone(),
-                state: self.sub_state.clone(),
-            }],
-            None => Vec::new(),
-        }
-    }
+    serde_json::from_str::<Unique>(json)
+        .map(|value| value.0)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subhost_adapter::Binding;
 
+    /// Document migrations run once in adjacent order and refuse missing, future or invalid steps.
     #[test]
-    fn state_survives_a_json_round_trip() {
-        let mut state = WrapperState::new(vec![
-            Slot {
-                name: Some("Cutoff".into()),
-                binding: Some(Binding {
-                    instance: 0,
-                    plugin_id: "ABCD".repeat(8),
-                    param_id: 7,
-                    param_name: "Filter Cutoff".into(),
-                }),
+    fn document_migration_requires_a_complete_adjacent_chain() {
+        fn advance(mut value: serde_json::Value) -> Result<serde_json::Value, String> {
+            let version = value["version"].as_u64().unwrap();
+            value["steps"].as_array_mut().unwrap().push(version.into());
+            value["version"] = (version + 1).into();
+            Ok(value)
+        }
+        let raw = r#"{"version":2,"steps":[]}"#;
+        let input = unique_json(raw).unwrap();
+        let steps = [
+            DocumentMigration {
+                from_version: 2,
+                migrate: advance,
             },
-            Slot::default(),
-        ]);
-        state.set_sub_state(&[0, 1, 2, 253, 254, 255]);
-
-        let json = serde_json::to_string(&state).unwrap();
-        let back: WrapperState = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(back, state);
-        assert_eq!(
-            back.sub_state_bytes().unwrap(),
-            vec![0, 1, 2, 253, 254, 255]
+            DocumentMigration {
+                from_version: 3,
+                migrate: advance,
+            },
+        ];
+        let result = migrate_document(input.clone(), 4, &steps).unwrap();
+        assert_eq!(result["steps"], serde_json::json!([2, 3]));
+        assert_eq!(result["version"], 4);
+        assert!(migrate_document(input.clone(), 4, &steps[..1]).is_err());
+        assert!(migrate_document(result, 3, &steps).is_err());
+        assert!(
+            migrate_document(
+                input.clone(),
+                3,
+                &[DocumentMigration {
+                    from_version: 2,
+                    migrate: |_| Err("refused".into())
+                }]
+            )
+            .is_err()
         );
+        assert!(
+            migrate_document(
+                input,
+                3,
+                &[DocumentMigration {
+                    from_version: 2,
+                    migrate: Ok
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(raw, r#"{"version":2,"steps":[]}"#);
     }
 
+    /// The initial Beta document restores as concrete nodes and retains every required nullable field.
     #[test]
-    fn a_state_written_before_the_graph_existed_still_loads() {
-        // States saved without a `graph`, `sub_block` or `param_resolution`
-        // should deserialize successfully with defaults.
-        let json = r#"{"version":1,"slots":[],"sub_plugin":null,"sub_state":null}"#;
-        let state: WrapperState = serde_json::from_str(json).unwrap();
-        assert!(state.graph.is_none());
-        assert_eq!(state.sub_block, audio_graph_engine::DEFAULT_QUANTUM);
-        assert_eq!(state.param_resolution, subhost_adapter::DEFAULT_RESOLUTION);
+    fn the_initial_document_round_trips_without_schema_guessing() {
+        let document = Document::new();
+        let json = document.encode().unwrap();
+        let restored = Document::decode(&json).unwrap();
+        assert_eq!(restored.graph(), document.graph());
+        assert_eq!(restored.encode().unwrap(), json);
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["slots"][0].as_object_mut().unwrap().remove("binding");
+        assert!(Document::decode(&value.to_string()).is_err());
     }
 
+    /// Unsupported versions and unknown fields are refused before a document can become editable.
     #[test]
-    fn a_graph_saved_by_a_newer_version_survives_a_round_trip() {
-        // The field is opaque to `subhost-adapter` on purpose: nesting a plugin
-        // must not be the reason a patch is lost when versions disagree.
-        let json = r#"{"version":1,"slots":[],"sub_plugin":null,"sub_state":null,
-                       "graph":{"nodes":[{"kind":"SomethingFromTheFuture"}]},"sub_block":64,
-                       "param_resolution":4}"#;
-        let state: WrapperState = serde_json::from_str(json).unwrap();
-        let back: WrapperState =
-            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        assert_eq!(back.graph, state.graph);
-        assert_eq!(back.sub_block, 64);
-        assert_eq!(back.param_resolution, 4);
+    fn unsupported_or_extended_documents_are_not_silently_normalized() {
+        let original: serde_json::Value =
+            serde_json::from_str(&Document::new().encode().unwrap()).unwrap();
+        for version in [0, 1, 3] {
+            let mut value = original.clone();
+            value["version"] = version.into();
+            assert!(Document::decode(&value.to_string()).is_err());
+        }
+        for pointer in [
+            "/settings",
+            "/slots/0",
+            "/graph",
+            "/graph/nodes/0",
+            "/graph/nodes/0/data",
+        ] {
+            let mut value = original.clone();
+            value
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("future".into(), true.into());
+            assert!(Document::decode(&value.to_string()).is_err(), "{pointer}");
+        }
+        let json = original.to_string();
+        let duplicate = json.replace("\"channels\":2", "\"channels\":2,\"channels\":1");
+        assert_ne!(duplicate, json);
+        assert!(Document::decode(&duplicate).is_err());
+        let mut overflow = original;
+        overflow["graph"]["nodes"][0]["pos"][0] = serde_json::json!(1e100);
+        assert!(Document::decode(&overflow.to_string()).is_err());
     }
 
-    /// Only a release above this one counts as newer, whatever its suffix;
-    /// a state that does not say, or says something unreadable, does not.
+    /// Base64 accepts complete opaque bytes but rejects misplaced or noncanonical padding.
     #[test]
-    fn only_a_newer_release_is_reported_as_newer() {
-        let mut state = WrapperState::new(Vec::new());
-        let [major, minor, patch] = release(THIS_RELEASE).unwrap();
-        let written = |state: &mut WrapperState, by: Option<String>| {
-            state.written_by = by;
-            state.written_by_newer().map(str::to_owned)
-        };
-        assert_eq!(written(&mut state, Some(THIS_RELEASE.into())), None);
-        assert_eq!(written(&mut state, None), None);
-        assert_eq!(written(&mut state, Some("not a version".into())), None);
-        let older = format!("{major}.{minor}.{}", patch.saturating_sub(1));
-        assert_eq!(written(&mut state, Some(older)), None);
-        let newer = format!("{major}.{}.0-alpha", minor + 1);
-        assert_eq!(written(&mut state, Some(newer.clone())), Some(newer));
-    }
-
-    #[test]
-    fn a_state_with_no_sub_plugin_is_still_valid() {
-        // Parameter bindings and state remain valid even when no sub-plugin is loaded.
-        let state = WrapperState::new(vec![Slot::default(); 2]);
-        let json = serde_json::to_string(&state).unwrap();
-        let back: WrapperState = serde_json::from_str(&json).unwrap();
-        assert!(back.sub_plugin.is_none());
-        assert!(back.sub_state_bytes().is_none());
-    }
-
-    #[test]
-    fn a_pre_m8_project_comes_back_in_the_new_shape() {
-        // Legacy single-sub-plugin layouts are migrated to multi-instance format upon loading.
-        let json = r#"{"version":1,"slots":[],
-                       "sub_plugin":{"format":"vst3","plugin_id":"AAAA",
-                                      "path_hint":"","display_name":"Thing"},
-                       "sub_state":"AAEC"}"#;
-        let mut state: WrapperState = serde_json::from_str(json).unwrap();
-        let carried = state.sub_host_state();
-        assert_eq!(carried.instances.len(), 1);
-        assert_eq!(carried.instances[0].instance, 0);
-
-        state.set_sub_host_state(carried);
-        assert!(state.sub_plugin.is_none(), "the old field must not linger");
-        assert_eq!(state.sub_plugins.len(), 1);
-        assert_eq!(state.instances()[0].state_bytes().unwrap(), vec![0, 1, 2]);
+    fn plugin_chunks_have_unambiguous_base64() {
+        for n in 0..32 {
+            let bytes: Vec<_> = (0..n).collect();
+            assert_eq!(base64_decode(&base64_encode(&bytes)), Some(bytes));
+        }
+        for text in ["AA=A", "=AAA", "AAAA====", "AB==", "AAB=", "AA==AAAA"] {
+            assert!(base64_decode(text).is_none(), "{text}");
+        }
     }
 }

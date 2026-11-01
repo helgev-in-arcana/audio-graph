@@ -5,7 +5,9 @@
 //! wrapper declares both up front: an effect with a stereo input, and an instrument
 //! without one. Implementation is shared; only the bus layout and descriptor differ.
 
+mod children;
 mod config;
+mod document;
 mod editor;
 mod graph_ui;
 mod host_context;
@@ -24,12 +26,16 @@ use std::sync::Arc;
 use nice_plug::prelude::*;
 
 pub use config::{LANES, MAX_INSTANCES, SLOT_COUNT, SUB_HOST};
+pub use document::Document;
 pub use host_context::WrapperHostContext;
 pub use notification::ErrorSource;
 pub use params::{SlotParam, WrapperParams};
 pub use plugin::{Wrapper, WrapperKind};
 pub use shared::{GraphEdit, MainState, Shared};
-pub use state::{STATE_VERSION, WrapperState};
+pub use state::{
+    GraphState, NodeRecord, PluginData, PluginIdentity, PluginReference, STATE_VERSION,
+    SavedBinding, SavedSlot, Settings, WrapperState, base64_decode, base64_encode,
+};
 pub use touched::Touched;
 
 /// The effect form: audio in, audio out.

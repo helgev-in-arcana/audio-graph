@@ -6,8 +6,8 @@
 //! that already mention every other node.
 //!
 //! [`NodeKind`] stays an enum, and stays the only way a node reaches the rest of
-//! the crate. That is what keeps the exhaustiveness check, the derived
-//! `Serialize` / `Deserialize` / `PartialEq`, and static dispatch: a node is not
+//! the crate. That keeps exhaustive matching, derived equality, and static
+//! dispatch while each node owns its persistent payload: a node is not
 //! a `Box<dyn …>` here, it is a variant carrying its own struct. The delegating
 //! arms are the whole cost of that, and they are one line each.
 
@@ -38,13 +38,13 @@ mod note_in;
 mod note_merge;
 mod note_mute;
 mod param_to_cc;
+pub(crate) mod persistence;
 mod plugin;
 mod range_map;
 mod ratio;
 mod slot;
 mod switch;
 mod tremolo;
-mod unknown;
 
 pub use audio_io::{AudioIn, AudioOut};
 pub use audio_math::AudioMath;
@@ -76,9 +76,6 @@ pub use ratio::Ratio;
 pub use slot::SlotIn;
 pub use switch::Switch;
 pub use tremolo::{TremoloKeys, TremoloRow};
-pub use unknown::Unknown;
-
-use serde::{Deserialize, Serialize};
 
 /// What every node is, in one declaration.
 ///
@@ -92,12 +89,10 @@ use serde::{Deserialize, Serialize};
 /// makes them different from each other.
 ///
 /// **Why an enum and not `Box<dyn Node>`.** [`NodeKind`] keeps delegating
-/// through `for_kind!` on purpose: an enum keeps the exhaustiveness check, the
-/// derived `Serialize`/`Deserialize`/`PartialEq`, and static dispatch, at the
-/// cost of one line per node in that macro. Trait objects would buy third-party
-/// nodes and cost all four — plus a public contract for the patch format, a
-/// receptacle for unknown kinds, and a validation pass over `Program`, since an
-/// outside node could emit an instruction stream the engine indexes without
+/// through `for_kind!` on purpose: an enum keeps exhaustive matching, derived
+/// equality, and static dispatch at the cost of one arm per node. Trait objects
+/// would require a third-party extension contract and a validation pass over
+/// `Program`, since an outside node could emit instructions the engine indexes without
 /// checking.
 ///
 /// Not in this trait: `catalogue_defaults`, which returns `Self` and so would
@@ -300,11 +295,9 @@ pub(crate) trait Node {
 
     /// Give this node another output. Only called when
     /// [`Node::add_output_label`] offered one.
-    #[cfg(feature = "ui")]
     fn add_output(&mut self) {}
 
     /// Takes away output `port`, and says how many sockets went with it.
-    #[cfg(feature = "ui")]
     fn remove_output(&mut self, port: u8) -> u8 {
         let _ = port;
         0
@@ -323,13 +316,11 @@ pub(crate) trait Node {
 
     /// Give this node another input group. Only called when
     /// [`Node::add_input_label`] offered one.
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {}
 
     /// Takes away the input group beginning at `port`, and says how many
     /// sockets went with it — the canvas needs the count to slide the links in
     /// the sockets after it down by that much.
-    #[cfg(feature = "ui")]
     fn remove_input(&mut self, port: u8) -> u8 {
         let _ = port;
         0
@@ -349,14 +340,8 @@ pub(crate) struct NoteTremolo {
 }
 use crate::port::Port;
 
-/// One node's identity and settings.
-///
-/// Each variant is a newtype over the struct of the same name. That spelling is
-/// not cosmetic: `{"Lfo": {"waveform": …}}` is exactly what a struct variant
-/// wrote, so patches saved before the split reopen unchanged, and it is what
-/// lets a node's whole implementation move into its own file without the enum
-/// having to know any of it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Editable settings whose persistent identity belongs to each node's codec.
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
     Constant(Constant),
     SlotIn(SlotIn),
@@ -390,15 +375,6 @@ pub enum NodeKind {
     ParamToCc(ParamToCc),
     CcIn(CcIn),
     DelayRead(DelayRead),
-    /// Anything the variants above cannot read, as it was saved. See
-    /// [`Unknown`].
-    ///
-    /// Untagged and last: serde tries it only after every named variant has
-    /// failed, and writes it back as the bare JSON it holds, so the saved form
-    /// is exactly what was read. It must stay the last variant — serde
-    /// requires untagged variants to follow the tagged ones.
-    #[serde(untagged)]
-    Unknown(Unknown),
 }
 
 /// Runs `$body` against whichever node the kind is carrying.
@@ -445,7 +421,6 @@ macro_rules! for_kind {
             NodeKind::ParamToCc($node) => $body,
             NodeKind::CcIn($node) => $body,
             NodeKind::DelayRead($node) => $body,
-            NodeKind::Unknown($node) => $body,
         }
     };
 }
@@ -586,13 +561,11 @@ impl NodeKind {
     }
 
     /// Give this node another output.
-    #[cfg(feature = "ui")]
     pub fn add_output(&mut self) {
         for_kind!(self, node => node.add_output())
     }
 
     /// Take away output `port`, returning how many sockets went.
-    #[cfg(feature = "ui")]
     pub fn remove_output(&mut self, port: u8) -> u8 {
         for_kind!(self, node => node.remove_output(port))
     }
@@ -604,13 +577,11 @@ impl NodeKind {
     }
 
     /// Give this node another input group.
-    #[cfg(feature = "ui")]
     pub fn add_input(&mut self) {
         for_kind!(self, node => node.add_input())
     }
 
     /// Take away the input group at `port`, returning how many sockets went.
-    #[cfg(feature = "ui")]
     pub fn remove_input(&mut self, port: u8) -> u8 {
         for_kind!(self, node => node.remove_input(port))
     }
@@ -871,40 +842,28 @@ mod tests {
     /// used on it.
     #[test]
     fn a_group_at_its_floor_keeps_the_button_that_cannot_be_pressed() {
-        let mix = Mix {
-            channels: 2,
-            inputs: 1,
-            gains: vec![0.0],
-        };
+        let mix = Mix::new(2, vec![0.0]);
         assert_eq!(mix.input_ports()[0].remove, Remove::Held);
 
-        let switch = KeySwitch {
-            mode: KeySwitchMode::Select,
-            keys: vec![24],
-            mute_keys: true,
-        };
+        let switch = KeySwitch::new(KeySwitchMode::Select, vec![24], true);
         assert_eq!(switch.output_ports()[0].remove, Remove::Held);
 
-        let param = KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24],
-            values: vec![0.0],
-            mute_keys: true,
-        };
+        let param = KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24])
+                .into_iter()
+                .zip((vec![0.0]).into_iter().chain(std::iter::repeat(0.0))),
+            true,
+        );
         // Socket 0 is the notes input, which is not one of the group.
         assert_eq!(param.input_ports()[0].remove, Remove::None);
         assert_eq!(param.input_ports()[1].remove, Remove::Held);
 
-        let split = KeySplit { splits: Vec::new() };
+        let split = KeySplit::new(Vec::new());
         assert_eq!(split.output_ports()[0].remove, Remove::Held);
 
         let plugin = Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                ..PluginPorts::default()
-            },
+            ports: PluginPorts::new(&[], &[2], false, 0),
         };
         assert_eq!(plugin.output_ports()[0].remove, Remove::Held);
     }
@@ -913,18 +872,14 @@ mod tests {
     /// group rather than on the ones past the first.
     #[test]
     fn a_group_with_one_to_spare_offers_the_button_on_every_socket() {
-        let mix = Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, 0.0],
-        };
+        let mix = Mix::new(2, vec![0.0, 0.0]);
         let ports = mix.input_ports();
         // A mix input is a signal socket and the gain beside it; the button is
         // on the signal, which is the even one of each pair.
         assert_eq!(ports[0].remove, Remove::Offered);
         assert_eq!(ports[2].remove, Remove::Offered);
 
-        let split = KeySplit { splits: vec![60] };
+        let split = KeySplit::new(vec![60]);
         let ports = split.output_ports();
         assert_eq!(ports[0].remove, Remove::Offered);
         assert_eq!(ports[1].remove, Remove::Offered);

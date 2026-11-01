@@ -17,6 +17,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+mod support;
+use support::{connect, retain_children};
+
 use audio_graph_plugin::{SLOT_COUNT, SUB_HOST};
 use audio_graph_plugin::{Shared, WrapperParams};
 use plugin_host::{AudioConfig, RestartReason};
@@ -52,7 +55,8 @@ const CANDIDATES: usize = 6;
 ///
 /// Only a stereo effect qualifies: the tests activate it with a stereo input, which an
 /// instrument or a mono effect refuses.
-fn a_plugin_with_parameters() -> Option<(std::path::PathBuf, Arc<Shared>)> {
+fn a_plugin_with_parameters()
+-> Option<(std::path::PathBuf, Arc<Shared>, audio_graph_engine::NodeId)> {
     for path in candidate_paths().into_iter().take(CANDIDATES) {
         let name = path
             .file_name()
@@ -61,17 +65,27 @@ fn a_plugin_with_parameters() -> Option<(std::path::PathBuf, Arc<Shared>)> {
 
         let params = WrapperParams::new();
         let shared = Shared::new(SubHost::new(Arc::new(SilentHost), SUB_HOST), params);
-        if shared.load(&path).is_err() {
+        let Ok(node) = shared.load(&path) else {
             continue;
-        }
-        let layout = shared.main().host.io_layout(0);
+        };
+        let instance = runtime_instance(&shared, node);
+        let layout = shared.main().host.io_layout(instance);
         let stereo_effect = layout.main_input_channels() == 2
             && layout.outputs.first().is_some_and(|bus| bus.channels == 2);
-        if stereo_effect && !shared.main().host.params(0).is_empty() {
-            return Some((path, shared));
+        if stereo_effect && !shared.main().host.params(instance).is_empty() {
+            shared.adopt_default_patch();
+            return Some((path, shared, node));
         }
     }
     None
+}
+
+fn runtime_instance(shared: &Shared, node: audio_graph_engine::NodeId) -> usize {
+    shared
+        .child_instances()
+        .into_iter()
+        .find_map(|(id, source)| (id == node).then_some(source.index as usize))
+        .expect("the child is loaded")
 }
 
 /// The plugins named in `AUDIO_GRAPH_TEST_PLUGINS`, either format.
@@ -86,7 +100,7 @@ fn candidate_paths() -> Vec<std::path::PathBuf> {
 fn the_editors_actions_work_against_an_installed_plugin() {
     let _installed = installed();
     let _thread = plugin_host::init_thread().unwrap();
-    let Some((path, shared)) = a_plugin_with_parameters() else {
+    let Some((path, shared, node)) = a_plugin_with_parameters() else {
         eprintln!("no plugin with parameters in AUDIO_GRAPH_TEST_PLUGINS; skipping");
         return;
     };
@@ -106,8 +120,9 @@ fn the_editors_actions_work_against_an_installed_plugin() {
     });
 
     // Clicking an entry in the plugin list.
-    shared.load(&path).expect("reload from the list");
-    assert!(shared.main().host.is_loaded(0));
+    shared.load_into(node, &path).expect("reload from the list");
+    let instance = runtime_instance(&shared, node);
+    assert!(shared.main().host.is_loaded(instance));
     assert!(
         shared.has_processors(),
         "a load while the DAW is running has to leave the sub-plugin processing; \
@@ -116,8 +131,8 @@ fn the_editors_actions_work_against_an_installed_plugin() {
 
     // Clicking a parameter row: bind, then re-activate so the processor picks
     // the new target up.
-    let first = shared.main().host.params(0)[0].clone();
-    shared.main().host.bind_slot(0, 0, first.id).expect("bind");
+    let first = shared.main().host.params(instance)[0].clone();
+    shared.bind_slot(node, 0, first.id).expect("bind");
     shared.rebind().expect("rebind");
     assert!(
         shared.main().host.slots().resolved(0).is_some(),
@@ -141,13 +156,13 @@ fn the_editors_actions_work_against_an_installed_plugin() {
     // every installed plugin, in both teardown orders, one child process each.
 
     // "x" on a slot row.
-    shared.main().host.clear_slot(0);
+    shared.clear_slot(0).unwrap();
     shared.rebind().expect("rebind after clearing");
     assert!(shared.main().host.slots().resolved(0).is_none());
 
     // "Unload".
     shared.unload();
-    assert!(!shared.main().host.is_loaded(0));
+    assert!(!shared.main().host.is_loaded(instance));
     assert!(
         !shared.has_processors(),
         "unloading has to take the processor with it, or the audio thread keeps \
@@ -155,28 +170,38 @@ fn the_editors_actions_work_against_an_installed_plugin() {
     );
 }
 
-/// Somewhere for a parameter chain to go.
-///
-/// Helper to create a plugin node with a parameter port targeting `SINK_LANE`.
+/// An internal gain consumes the parameter without requiring a native child.
 fn param_sink(graph: &mut audio_graph_engine::Graph) -> audio_graph_engine::NodeId {
-    use audio_graph_engine::{ParamPort, Plugin, PluginPorts};
-    graph.add(
-        audio_graph_engine::NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 0,
-                    name: "p".into(),
-                }],
-                ..PluginPorts::default()
-            },
+    use audio_graph_engine::{AudioIn, AudioOut, Mix, NodeKind};
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Mix(_)))
+    {
+        return node.id;
+    }
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
         }),
-        [200.0, 0.0],
-    )
+        [0.0; 2],
+    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0])), [200.0, 0.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [400.0, 0.0],
+    );
+    connect(graph, input, 0, mix, 0);
+    connect(graph, mix, 0, output, 0);
+    mix
 }
 
 /// The lane `param_sink`'s parameter is driven through.
-const SINK_LANE: usize = SLOT_COUNT;
+const SINK_LANE: usize = SLOT_COUNT + audio_graph_engine::MAX_GRAPH_PARAMS;
 
 /// Verifies that an editor-constructed graph publishes and drives parameters in the engine.
 #[test]
@@ -187,29 +212,31 @@ fn a_graph_built_the_way_the_editor_builds_one_drives_a_parameter() {
     let shared = Shared::new(SubHost::new(Arc::new(SilentHost), SUB_HOST), params);
 
     // Dropping three nodes on the canvas and wiring them up.
-    {
-        let mut state = shared.patch();
-        let lfo = state.graph.add(
-            NodeKind::Lfo(Lfo {
-                waveform: Waveform::Saw,
-                rate: Rate::Hz(2.0),
-                phase: 0.0,
-                depth: 0.5,
-                offset: 0.5,
-            }),
-            [0.0, 0.0],
-        );
-        let half = state.graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Multiply,
-                b: 0.5,
-            }),
-            [200.0, 0.0],
-        );
-        let out = param_sink(&mut state.graph);
-        state.graph.connect(lfo, 0, half, 0);
-        state.graph.connect(half, 0, out, 0);
-    }
+    shared
+        .edit_graph_data(|graph| {
+            *graph = audio_graph_engine::Graph::new();
+            let lfo = graph.add(
+                NodeKind::Lfo(Lfo {
+                    waveform: Waveform::Saw,
+                    rate: Rate::Hz(2.0),
+                    phase: 0.0,
+                    depth: 0.5,
+                    offset: 0.5,
+                }),
+                [0.0, 0.0],
+            );
+            let half = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Multiply,
+                    b: 0.5,
+                }),
+                [200.0, 0.0],
+            );
+            let out = param_sink(graph);
+            connect(graph, lfo, 0, half, 0);
+            connect(graph, half, 0, out, 1);
+        })
+        .unwrap();
     shared.publish_graph();
     assert!(
         shared.patch().compile_error.is_none(),
@@ -257,27 +284,28 @@ fn a_graph_built_the_way_the_editor_builds_one_drives_a_parameter() {
     );
 
     // A graph the user has broken keeps the working program running.
-    {
-        let mut state = shared.patch();
-        let a = state.graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
-                b: 0.0,
-            }),
-            [0.0, 200.0],
-        );
-        let b = state.graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
-                b: 0.0,
-            }),
-            [0.0, 300.0],
-        );
-        let out = param_sink(&mut state.graph);
-        state.graph.connect(a, 0, b, 0);
-        state.graph.connect(b, 0, a, 0);
-        state.graph.connect(b, 0, out, 0);
-    }
+    shared
+        .edit_graph_data(|graph| {
+            let a = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0, 200.0],
+            );
+            let b = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0, 300.0],
+            );
+            let out = param_sink(graph);
+            connect(graph, a, 0, b, 0);
+            connect(graph, b, 0, a, 0);
+            connect(graph, b, 0, out, 1);
+        })
+        .unwrap();
     shared.publish_graph();
     assert!(
         shared.patch().compile_error.is_some(),
@@ -293,35 +321,29 @@ fn a_graph_built_the_way_the_editor_builds_one_drives_a_parameter() {
     );
 }
 
-/// A project saved before the canvas showed the through-connection has to keep
-/// making sound: what it was implicitly getting is drawn for it on open.
+/// A new document starts with the audio through-connection visible on its canvas.
 #[test]
-fn a_patch_saved_without_a_graph_gets_the_default_one() {
-    use audio_graph_engine::{AudioIn, AudioOut, Graph, NodeKind};
+fn a_new_document_has_a_default_graph() {
+    use audio_graph_engine::{AudioIn, AudioOut, NodeKind};
 
     let shared = Shared::new(
         SubHost::new(Arc::new(SilentHost), SUB_HOST),
         WrapperParams::new(),
     );
-    shared.patch().graph = Graph::new();
-    shared.adopt_default_patch();
-
-    let state = shared.patch();
-    assert_eq!(state.graph.nodes.len(), 2);
+    let graph = shared.graph();
+    assert_eq!(graph.nodes.len(), 2);
     assert!(matches!(
-        state.graph.nodes[0].kind,
+        graph.nodes[0].kind,
         NodeKind::AudioIn(AudioIn { bus: 0, .. })
     ));
     assert!(matches!(
-        state.graph.nodes[1].kind,
+        graph.nodes[1].kind,
         NodeKind::AudioOut(AudioOut { bus: 0, .. })
     ));
-    assert_eq!(state.graph.links.len(), 1, "and it is wired");
+    assert_eq!(graph.links.len(), 1, "and it is wired");
 }
 
-/// A patch that was deliberately emptied is not a patch that never had a graph,
-/// but nothing tells them apart in the file — so adoption only ever fires on a
-/// graph with no nodes at all, and never touches one the user built.
+/// Default routing leaves a user-built graph intact.
 #[test]
 fn adoption_leaves_an_existing_graph_alone() {
     use audio_graph_engine::{Constant, NodeKind};
@@ -330,15 +352,14 @@ fn adoption_leaves_an_existing_graph_alone() {
         SubHost::new(Arc::new(SilentHost), SUB_HOST),
         WrapperParams::new(),
     );
-    let before = {
-        let mut state = shared.patch();
-        state
-            .graph
-            .add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
-        state.graph.clone()
-    };
+    shared
+        .edit_graph_data(|graph| {
+            graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
+        })
+        .unwrap();
+    let before = shared.graph();
     shared.adopt_default_patch();
-    assert_eq!(shared.patch().graph, before);
+    assert_eq!(shared.graph(), before);
 }
 
 /// Verify that graph structure and parameters survive state serialization round trips.
@@ -350,24 +371,24 @@ fn a_graph_survives_the_state_round_trip() {
     let shared = Shared::new(SubHost::new(Arc::new(SilentHost), SUB_HOST), params.clone());
     shared.set_quantum(64);
     shared.set_resolution(4);
-    {
-        let mut state = shared.patch();
-        state.graph = Graph::default_patch();
-        let c = state
-            .graph
-            .add(NodeKind::Constant(Constant { value: 0.25 }), [10.0, 20.0]);
-        let out = param_sink(&mut state.graph);
-        state.graph.connect(c, 0, out, 0);
-    }
+    shared
+        .edit_graph_data(|graph| {
+            *graph = Graph::new();
+            let c = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [10.0, 20.0]);
+            let out = param_sink(graph);
+            connect(graph, c, 0, out, 1);
+        })
+        .unwrap();
     shared.store_state();
 
     let json = params.state.current();
     let saved: audio_graph_plugin::WrapperState = serde_json::from_str(&json).unwrap();
-    assert_eq!(saved.sub_block, 64);
-    assert_eq!(saved.param_resolution, 4);
+    assert_eq!(saved.settings.sub_block, 64);
+    assert_eq!(saved.settings.param_resolution, 4);
 
-    let restored: Graph = serde_json::from_value(saved.graph.expect("a graph was saved")).unwrap();
-    assert_eq!(restored, shared.patch().graph);
+    let document = audio_graph_plugin::Document::decode(&json).unwrap();
+    let restored = document.graph();
+    assert_eq!(restored, &shared.graph());
     let constant = restored
         .nodes
         .iter()
@@ -379,7 +400,10 @@ fn a_graph_survives_the_state_round_trip() {
         "positions are part of the patch"
     );
     assert!(
-        saved.sub_plugin.is_none(),
+        restored
+            .nodes
+            .iter()
+            .all(|node| !matches!(node.kind, NodeKind::Plugin(_))),
         "a graph does not need a sub-plugin to be saved"
     );
 }
@@ -390,14 +414,12 @@ fn a_graph_survives_the_state_round_trip() {
 fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something() {
     let _installed = installed();
     let _thread = plugin_host::init_thread().unwrap();
-    use audio_graph_engine::{AudioOut, Constant, NodeKind, Plugin, PluginPorts};
+    use audio_graph_engine::{AudioOut, Constant, NodeKind, Plugin, PortKey};
 
-    let Some((path, shared)) = a_plugin_with_parameters() else {
+    let Some((path, shared, _)) = a_plugin_with_parameters() else {
         eprintln!("no plugin with parameters in AUDIO_GRAPH_TEST_PLUGINS; skipping");
         return;
     };
-    eprintln!("building a plugin node for {}", path.display());
-
     shared.main().config = Some(AudioConfig {
         sample_rate: 48_000.0,
         max_block_size: 512,
@@ -409,74 +431,47 @@ fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something
         ..Default::default()
     });
 
-    // The canvas adds the node first and the plugin arrives afterwards, so the
-    // node starts with no sockets at all.
-    let node = {
-        let mut state = shared.patch();
-        state.graph.add(
-            NodeKind::Plugin(Plugin {
-                instance: 1,
-                ports: PluginPorts::default(),
-            }),
-            [0.0, 0.0],
-        )
-    };
-    assert!(
-        shared.main().host.free_instance().is_some(),
-        "a fresh wrapper has room"
-    );
-
-    shared.load_into(1, &path).expect("load into instance 1");
-    shared.discover_ports(node);
-
-    let ports = {
-        let state = shared.patch();
-        let Some(NodeKind::Plugin(Plugin { ports, .. })) =
-            state.graph.node(node).map(|n| n.kind.clone())
-        else {
-            panic!("the node should still be a plugin node");
-        };
-        ports
+    let node = shared
+        .add_plugin(&path, [0.0, 0.0])
+        .expect("add another plugin node");
+    let instance = runtime_instance(&shared, node);
+    let ports = match &shared.graph().node(node).unwrap().kind {
+        NodeKind::Plugin(plugin) => plugin.ports.clone(),
+        _ => panic!("the node should be a plugin"),
     };
     assert!(
         !ports.audio_out.is_empty(),
-        "discovery has to find at least an output bus"
+        "discovery finds the output bus"
     );
     assert!(
         ports.params.is_empty(),
-        "parameter sockets are user-configured, not created automatically by the plugin"
+        "parameter sockets are selected by the user"
     );
 
-    // "+ param" on the node, then a Constant wired into it. Port order is
-    // audio inputs, then notes, then parameters.
-    let first = shared.main().host.params(1)[0].clone();
-    let socket = ports.audio_in.len() as u8 + u8::from(ports.accepts_notes);
-    {
-        let mut state = shared.patch();
-        let Some(node_mut) = state.graph.nodes.iter_mut().find(|n| n.id == node) else {
-            panic!("node vanished")
-        };
-        if let NodeKind::Plugin(Plugin { ports, .. }) = &mut node_mut.kind {
-            ports.params.push(audio_graph_engine::ParamPort {
-                id: first.id.0,
-                name: first.name.clone(),
-            });
-        }
-        let constant = state
-            .graph
-            .add(NodeKind::Constant(Constant { value: 1.0 }), [-200.0, 0.0]);
-        state.graph.connect(constant, 0, node, socket);
-        // Something has to consume the plugin's audio or the node is not a
-        // sink and never reaches the compiler.
-        let out = state.graph.add(
-            NodeKind::AudioOut(AudioOut {
-                bus: 0,
-                channels: 2,
-            }),
-            [200.0, 0.0],
-        );
-        state.graph.connect(node, 0, out, 0);
-    }
+    let first = shared.main().host.params(instance)[0].clone();
+    shared
+        .edit_graph_data(|graph| {
+            retain_children(graph);
+            let parameter = {
+                let NodeKind::Plugin(Plugin { ports }) = &mut graph.node_mut(node).unwrap().kind
+                else {
+                    unreachable!()
+                };
+                assert!(ports.add_param(first.id.0, first.name.clone()));
+                PortKey::row(ports.params.last().unwrap().row_id, 0)
+            };
+            let constant = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [-200.0, 0.0]);
+            assert!(graph.connect(constant, PortKey::Fixed(0), node, parameter));
+            let out = graph.add(
+                NodeKind::AudioOut(AudioOut {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [200.0, 0.0],
+            );
+            connect(graph, node, 0, out, 0);
+        })
+        .unwrap();
     shared.publish_graph();
 
     assert!(
@@ -488,12 +483,15 @@ fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something
     assert_eq!(
         state.graph_params.len(),
         1,
-        "the wired socket should have become a parameter lane"
+        "the parameter socket becomes one lane"
     );
-    assert_eq!(state.graph_params[0].instance, 1);
+    assert_eq!(state.graph_params[0].instance, instance as u32);
     assert_eq!(state.graph_params[0].param, first.id.0);
     assert!(
-        state.instance_io.iter().any(|i| i.instance == 1),
-        "the plugin node should be activated with its discovered bus layout"
+        state
+            .instance_io
+            .iter()
+            .any(|io| io.instance == instance as u32),
+        "the owned node uses its runtime instance"
     );
 }

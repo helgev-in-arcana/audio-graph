@@ -1,17 +1,17 @@
 //! Sub-plugin lifecycle and hosting abstraction.
 //!
 //! Separates main-thread operations ([`SubHost`] for loading, parameter binding,
-//! state persistence, and editor management) from real-time audio-thread processing
+//! state transfer, and editor management) from real-time audio-thread processing
 //! ([`SubHostProcessor`] and [`SubHostProcessors`]).
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::schedule::ScheduleView;
 use plugin_host::{
-    AudioBuffers, AudioConfig, ClassInfo, Event, EventSink, Format, MainThread, ParamEvent,
-    ParamId, ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
+    AudioBuffers, AudioConfig, ClassInfo, Event, EventSink, MainThread, ParamEvent, ParamId,
+    ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
     SubPluginProcessor, Target, TimeContext,
 };
 
@@ -19,9 +19,8 @@ use crate::InstanceEventSink;
 use crate::context::{InstanceContext, InstanceId, SubHostContext};
 use crate::instances::{InstanceIo, ParamTarget};
 use crate::slots::{ResolvedTarget, SlotTable, TargetPriority};
-use crate::state::{InstanceState, SubHostState};
 
-pub use crate::state::SubPluginRef;
+pub use plugin_host::PluginRef as SubPluginRef;
 
 /// Main-thread manager for loaded sub-plugin instances and their parameter slot bindings.
 ///
@@ -33,7 +32,6 @@ pub struct SubHost {
     /// instance by index, so renumbering would repoint every one of them.
     instances: Vec<Option<MainThread<Loaded>>>,
     /// Document entries survive unavailable modules and failed native state operations.
-    saved: Vec<InstanceState>,
     slots: SlotTable,
     context: Arc<dyn SubHostContext>,
     /// Latency in samples for each instance, cached so the DAW can be answered
@@ -78,7 +76,6 @@ impl SubHost {
     pub fn new(context: Arc<dyn SubHostContext>, config: SubHostConfig) -> SubHost {
         SubHost {
             instances: Vec::new(),
-            saved: Vec::new(),
             slots: SlotTable::new(config.slot_count),
             config,
             context,
@@ -188,12 +185,8 @@ impl SubHost {
         self.latencies.get(instance).copied().unwrap_or(0)
     }
 
-    /// Returns the saved identity even when its native plugin is unavailable.
     pub fn reference(&self, instance: usize) -> Option<&SubPluginRef> {
-        self.saved
-            .iter()
-            .find(|e| e.instance == instance)
-            .map(|e| &e.reference)
+        self.at(instance).map(|loaded| &loaded.reference)
     }
 
     pub fn source(&self, instance: usize) -> Option<InstanceId> {
@@ -219,16 +212,14 @@ impl SubHost {
         loaded.plugin.load_state(blob).map_err(|e| e.to_string())?;
         // A plugin may finish taking the blob on a main-thread callback, and
         // until it runs it still reports its old values. Same rule as in
-        // `save_state`.
+        // `save_instance_state`.
         loaded.plugin.tick();
         loaded
             .plugin
             .refresh_metadata()
             .map_err(|e| e.to_string())?;
         self.resolve_instance_slots(instance);
-        if let Some(entry) = self.saved.iter_mut().find(|e| e.instance == instance) {
-            entry.state = Some(crate::state::base64_encode(blob));
-        }
+
         Ok(())
     }
 
@@ -296,27 +287,17 @@ impl SubHost {
         let mut plugin = Plugin::load(path, class_id, context).map_err(|e| e.to_string())?;
         plugin.refresh_metadata().map_err(|e| e.to_string())?;
 
-        let class = plugin.class();
-        let reference = SubPluginRef {
-            format: class.format.tag().into(),
-            plugin_id: class.id.clone(),
-            path_hint: path.to_string_lossy().into_owned(),
-            display_name: class.name.clone(),
-        };
+        let reference = plugin.reference();
 
         // Only after the new one is known good, so a failed load leaves the
         // user with what they had rather than with nothing.
         self.unload(instance);
         self.slots.resolve_against(
             instance as u32,
-            &reference.plugin_id,
+            &reference.id,
             SubPluginMain::params(&plugin),
         );
-        self.remember(InstanceState {
-            instance,
-            reference: reference.clone(),
-            state: None,
-        });
+
         self.instances[instance] = Some(MainThread::new(Loaded {
             source,
             plugin,
@@ -325,10 +306,9 @@ impl SubHost {
         Ok(())
     }
 
-    /// Removes both the native plugin and its saved document entry.
+    /// Releases native resources and clears their resolved parameter targets.
     pub fn unload(&mut self, instance: usize) {
         self.detach(instance);
-        self.saved.retain(|entry| entry.instance != instance);
     }
 
     fn detach(&mut self, instance: usize) {
@@ -347,7 +327,6 @@ impl SubHost {
 
     pub fn unload_all(&mut self) {
         self.instances.clear();
-        self.saved.clear();
         self.latencies.clear();
         self.slots.unresolve_all();
     }
@@ -398,7 +377,7 @@ impl SubHost {
     ///
     /// Call from the host's UI thread every frame, whether or not any editor
     /// is open: a plugin's main-thread callbacks and timers run through here
-    /// too, and one starved of them stalls. `save_state`, `load_state` and
+    /// too, and one starved of them stalls. `save_instance_state` and
     /// `load_sub_state` additionally tick around the plugin themselves, since
     /// a callback missed there costs data rather than responsiveness.
     ///
@@ -426,7 +405,7 @@ impl SubHost {
             if update == MetadataUpdate::Refreshed {
                 self.slots.resolve_against(
                     instance as u32,
-                    &loaded.reference.plugin_id,
+                    &loaded.reference.id,
                     loaded.plugin.params(),
                 );
             }
@@ -458,7 +437,7 @@ impl SubHost {
         let loaded = loaded.get();
         self.slots.resolve_against(
             instance as u32,
-            &loaded.reference.plugin_id,
+            &loaded.reference.id,
             loaded.plugin.params(),
         );
     }
@@ -475,7 +454,7 @@ impl SubHost {
             .iter()
             .find(|p| p.id == param_id)
             .ok_or_else(|| format!("no parameter {}", param_id.0))?;
-        let plugin_id = loaded.reference.plugin_id.clone();
+        let plugin_id = loaded.reference.id.clone();
         let param = param.clone();
         self.slots.bind(slot, instance as u32, &plugin_id, &param);
         Ok(())
@@ -672,156 +651,20 @@ impl SubHost {
         })
     }
 
-    /// Serializes sub-host state, including slot configuration and opaque
-    /// state from all loaded sub-plugins.
-    ///
-    /// Takes `&mut self` so it can tick first. A plugin is entitled to fold
-    /// recent edits into what it serialises on one of its own main-thread
-    /// callbacks rather than immediately; without the tick, such a plugin
-    /// saves the values it held before the last edit.
-    pub fn save_state(&mut self) -> SubHostState {
-        for index in 0..self.saved.len() {
-            let instance = self.saved[index].instance;
-            if let Some(loaded) = self.at_mut(instance) {
-                loaded.plugin.tick();
-            }
-            let Some(loaded) = self.at(instance) else {
-                continue;
-            };
-            match loaded.plugin.save_state() {
-                Ok(bytes) => self.saved[index].state = Some(crate::state::base64_encode(&bytes)),
-                Err(e) => {
-                    log::error!("sub-plugin {instance} state could not be saved: {e}");
-                }
-            }
-        }
-        SubHostState {
-            slots: self.slots.to_state(),
-            instances: self.saved.clone(),
-        }
+    pub fn save_instance_state(&mut self, instance: usize) -> Result<Vec<u8>, String> {
+        let loaded = self.at_mut(instance).ok_or("no sub-plugin loaded")?;
+        loaded.plugin.tick();
+        loaded
+            .plugin
+            .save_state()
+            .map_err(|error| error.to_string())
     }
 
-    fn remember(&mut self, entry: InstanceState) {
-        match self
-            .saved
-            .iter_mut()
-            .find(|old| old.instance == entry.instance)
-        {
-            Some(old) => *old = entry,
-            None => self.saved.push(entry),
+    pub fn configure_slots(&mut self, slots: Vec<crate::slots::Slot>) {
+        self.slots.configure(slots);
+        for instance in 0..self.instances.len() {
+            self.resolve_instance_slots(instance);
         }
-    }
-
-    /// Restores sub-host state, attempting to locate and reload each saved sub-plugin instance.
-    ///
-    /// The saved path is tried first while the file is there. After it,
-    /// `candidates` says where else the reference may be, most likely first.
-    /// Each is loaded in turn with the reference's id and the first that takes
-    /// is kept, which is also what checks a path: a file that no longer
-    /// exports the id fails to load. Where else to look is the caller's — a
-    /// scan catalogue, or nowhere at all — because finding plugins is not what
-    /// hosting one inside another needs to know about.
-    ///
-    /// Returns a list of diagnostic messages rather than an error: a missing
-    /// sub-plugin must not stop the rest of the patch from loading.
-    pub fn load_state(
-        &mut self,
-        state: &SubHostState,
-        candidates: impl Fn(&plugin_host::PluginRef) -> Vec<PathBuf>,
-    ) -> Vec<String> {
-        let mut problems = Vec::new();
-        self.slots.load_state(state.slots.clone());
-        self.unload_all();
-
-        for entry in &state.instances {
-            if let Err(error) = self.restore(entry, &candidates) {
-                self.detach(entry.instance);
-                self.remember(entry.clone());
-                problems.push(format!(
-                    "{}: {error}; saved settings are retained",
-                    entry.reference.display_name
-                ));
-            }
-        }
-
-        problems
-    }
-
-    /// Tries again to load every saved instance that is not loaded, with
-    /// candidates that may know more than those the project was opened with —
-    /// see [`load_state`][Self::load_state]. Returns how many came back.
-    ///
-    /// What a finished scan calls: a project opened before its plugins were
-    /// scanned, or after one moved, keeps each such instance's settings and
-    /// wiring, and this is where it gets its plugin back.
-    pub fn retry_unloaded(
-        &mut self,
-        candidates: impl Fn(&plugin_host::PluginRef) -> Vec<PathBuf>,
-    ) -> usize {
-        let waiting: Vec<InstanceState> = self
-            .saved
-            .iter()
-            .filter(|entry| self.at(entry.instance).is_none())
-            .cloned()
-            .collect();
-        let mut restored = 0;
-        for entry in &waiting {
-            match self.restore(entry, &candidates) {
-                Ok(()) => restored += 1,
-                Err(_) => {
-                    self.detach(entry.instance);
-                    self.remember(entry.clone());
-                }
-            }
-        }
-        restored
-    }
-
-    /// Loads one saved instance from the first of its candidate paths that
-    /// takes, then hands it its saved state.
-    fn restore(
-        &mut self,
-        entry: &InstanceState,
-        candidates: &dyn Fn(&plugin_host::PluginRef) -> Vec<PathBuf>,
-    ) -> Result<(), String> {
-        let reference = &entry.reference;
-        self.reserve(entry.instance)?;
-        // An unrecognised format tag is "not found" rather than an error: a
-        // reference saved before CLAP existed has no format tag worth
-        // trusting, and one saved by a newer build might name a format this
-        // build does not have.
-        let format =
-            Format::from_tag(&reference.format).ok_or("its plugin format is not available")?;
-        let hint = PathBuf::from(&reference.path_hint);
-        let others = candidates(&plugin_host::PluginRef {
-            format,
-            id: reference.plugin_id.clone(),
-            path_hint: hint.clone(),
-            display_name: reference.display_name.clone(),
-        });
-        let candidates: Vec<PathBuf> = hint
-            .exists()
-            .then(|| hint.clone())
-            .into_iter()
-            .chain(others.into_iter().filter(|path| *path != hint))
-            .collect();
-        if candidates.is_empty() {
-            return Err("plugin could not be found; a plugin rescan may find it".into());
-        }
-        let mut last = String::new();
-        let loaded = candidates.iter().any(|path| {
-            self.load(entry.instance, path, Some(&reference.plugin_id))
-                .map_err(|error| last = error)
-                .is_ok()
-        });
-        if !loaded {
-            return Err(format!("plugin could not be loaded: {last}"));
-        }
-        if entry.state.is_some() {
-            let bytes = entry.state_bytes().ok_or("invalid saved state encoding")?;
-            self.load_sub_state(entry.instance, &bytes)?;
-        }
-        Ok(())
     }
 }
 

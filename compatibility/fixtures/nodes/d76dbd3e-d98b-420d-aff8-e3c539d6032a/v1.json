@@ -1,0 +1,8 @@
+{
+  "type_uuid": "d76dbd3e-d98b-420d-aff8-e3c539d6032a",
+  "data_version": 1,
+  "data": {
+    "threshold": 0.25,
+    "invert": true
+  }
+}

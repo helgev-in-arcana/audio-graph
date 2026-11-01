@@ -6,13 +6,12 @@
 //! not take the patch with it.
 
 mod harness;
+mod support;
 
 use harness::{Block, Daw, LIVE, fx_layout};
 use nice_plug::midi::{Channel, Key, VoiceID};
 
-use audio_graph_engine::{
-    AudioIn, AudioOut, DelayRead, DelayWrite, Graph, NodeKind, Plugin, PluginPorts, PortType,
-};
+use audio_graph_engine::{AudioIn, AudioOut, DelayRead, DelayWrite, Graph, NodeKind, PortType};
 use audio_graph_plugin::{Wrapper, WrapperKind};
 
 /// One block, and the delay's length.
@@ -31,43 +30,45 @@ fn one_block_of_delay() -> Wrapper {
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .expect("the wrapper activates");
 
-    {
-        let mut patch = wrapper.shared().patch();
-        patch.graph = Graph::new();
-        let input = patch.graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let write = patch.graph.add(
-            NodeKind::DelayWrite(DelayWrite {
-                line: 0,
-                ty: PortType::STEREO,
-            }),
-            [200.0, 0.0],
-        );
-        let seconds = FRAMES as f64 / LIVE.sample_rate as f64;
-        let read = patch.graph.add(
-            NodeKind::DelayRead(DelayRead {
-                line: 0,
-                ty: PortType::STEREO,
-                max_time: seconds,
-                time: seconds,
-            }),
-            [400.0, 0.0],
-        );
-        let output = patch.graph.add(
-            NodeKind::AudioOut(AudioOut {
-                bus: 0,
-                channels: 2,
-            }),
-            [600.0, 0.0],
-        );
-        patch.graph.connect(input, 0, write, 0);
-        patch.graph.connect(read, 0, output, 0);
-    }
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            *graph = Graph::new();
+            let input = graph.add(
+                NodeKind::AudioIn(AudioIn {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [0.0, 0.0],
+            );
+            let write = graph.add(
+                NodeKind::DelayWrite(DelayWrite {
+                    line: 0,
+                    ty: PortType::STEREO,
+                }),
+                [200.0, 0.0],
+            );
+            let seconds = FRAMES as f64 / LIVE.sample_rate as f64;
+            let read = graph.add(
+                NodeKind::DelayRead(DelayRead {
+                    line: 0,
+                    ty: PortType::STEREO,
+                    max_time: seconds,
+                    time: seconds,
+                }),
+                [400.0, 0.0],
+            );
+            let output = graph.add(
+                NodeKind::AudioOut(AudioOut {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [600.0, 0.0],
+            );
+            support::connect(graph, input, 0, write, 0);
+            support::connect(graph, read, 0, output, 0);
+        })
+        .unwrap();
     wrapper.shared().publish_graph();
     assert!(
         wrapper.shared().patch().compile_error.is_none(),
@@ -158,40 +159,7 @@ fn an_all_notes_off_does_not_empty_the_patch() {
 #[test]
 fn a_reset_gives_the_daw_back_the_notes_the_graph_was_holding() {
     let _thread = plugin_host::init_thread().unwrap();
-    let mut wrapper = Wrapper::default();
-    wrapper
-        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
-        .expect("the wrapper activates");
-
-    // A plugin node with nothing loaded behind it is still where a note is
-    // handed over, and nothing hands it back: the note stays the graph's until
-    // something says otherwise, which is exactly the state a reset is for.
-    {
-        let mut patch = wrapper.shared().patch();
-        patch.graph = Graph::new();
-        let notes = patch.graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-        let synth = patch.graph.add(
-            NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_out: vec![2],
-                    accepts_notes: true,
-                    ..PluginPorts::default()
-                },
-            }),
-            [200.0, 0.0],
-        );
-        let output = patch.graph.add(
-            NodeKind::AudioOut(AudioOut {
-                bus: 0,
-                channels: 2,
-            }),
-            [400.0, 0.0],
-        );
-        patch.graph.connect(notes, 0, synth, 0);
-        patch.graph.connect(synth, 0, output, 0);
-    }
-    wrapper.shared().publish_graph();
+    let mut wrapper = playing_with_notes("reset-ledger-fixture");
 
     let mut daw = Daw::playing();
     daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
@@ -239,23 +207,24 @@ fn output_overflow_resets_the_native_plugin_and_the_note_ledger() {
             )))
             .unwrap();
         wrapper.shared().adopt_default_patch();
-        {
-            let mut patch = wrapper.shared().patch();
-            let (plugin, note_port) = patch
-                .graph
-                .nodes
-                .iter()
-                .find_map(|node| {
-                    if let NodeKind::Plugin(plugin) = &node.kind {
-                        Some((node.id, plugin.ports.audio_in.len() as u8))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap();
-            let input = patch.graph.add(NodeKind::NoteIn, [0.0, 200.0]);
-            patch.graph.connect(input, 0, plugin, note_port);
-        }
+        wrapper
+            .shared()
+            .edit_graph_data(|graph| {
+                let (plugin, note_port) = graph
+                    .nodes
+                    .iter()
+                    .find_map(|node| {
+                        if let NodeKind::Plugin(plugin) = &node.kind {
+                            Some((node.id, plugin.ports.input_count()))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                let input = graph.add(NodeKind::NoteIn, [0.0, 200.0]);
+                support::connect(graph, input, 0, plugin, note_port);
+            })
+            .unwrap();
         wrapper.shared().publish_graph();
         let mut daw = Daw::playing();
         daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
@@ -322,20 +291,21 @@ fn playing_with_notes(name: &str) -> Wrapper {
         .load(&harness::fixture_as_clap(name))
         .expect("the fixture loads");
     wrapper.shared().adopt_default_patch();
-    {
-        let mut patch = wrapper.shared().patch();
-        let (plugin, note_port) = patch
-            .graph
-            .nodes
-            .iter()
-            .find_map(|node| match &node.kind {
-                NodeKind::Plugin(plugin) => Some((node.id, plugin.ports.audio_in.len() as u8)),
-                _ => None,
-            })
-            .expect("the default patch holds the plugin");
-        let notes = patch.graph.add(NodeKind::NoteIn, [0.0; 2]);
-        patch.graph.connect(notes, 0, plugin, note_port);
-    }
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let (plugin, note_port) = graph
+                .nodes
+                .iter()
+                .find_map(|node| match &node.kind {
+                    NodeKind::Plugin(plugin) => Some((node.id, plugin.ports.input_count())),
+                    _ => None,
+                })
+                .expect("the default patch holds the plugin");
+            let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+            support::connect(graph, notes, 0, plugin, note_port);
+        })
+        .unwrap();
     wrapper
         .shared()
         .rebind()

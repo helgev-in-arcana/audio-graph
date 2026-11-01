@@ -1,10 +1,13 @@
+#[path = "../tests/support/mod.rs"]
+mod support;
 use std::hint::black_box;
 use std::time::Instant;
+use support::{ConnectByIndex, compile, ports as support_ports};
 
 use audio_graph_engine::{
     AudioIn, AudioOut, AudioTremolo, Beats, Chunking, DelayRead, DelayWrite, Engine, FilterMode,
     Granularity, Graph, KeySwitchMode, MidiDelay, Mix, NodeKind, NoteFilter, NoteMerge, Plugin,
-    PluginPorts, PortType, ProgramPublisher, Ratio, TremoloKeys, TremoloRow, compile,
+    PortType, ProgramPublisher, Ratio, TremoloKeys, TremoloRow,
 };
 use plugin_host::{Event, NoteEvent};
 use subhost_adapter::{AudioChunk, AudioInstances, ScheduleView, SlotSchedule};
@@ -32,15 +35,11 @@ fn audio_graph(name: &str, channels: u16, looped: bool) -> Graph {
         );
         let write = graph.add(NodeKind::DelayWrite(DelayWrite { line: 0, ty }), [0.0; 2]);
         let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels,
-                inputs: 2,
-                gains: vec![0.0, -18.0],
-            }),
+            NodeKind::Mix(Mix::new(channels, vec![0.0, -18.0])),
             [0.0; 2],
         );
-        graph.connect(input, 0, mix, 0);
-        graph.connect(read, 0, mix, 2);
+        graph.connect_at(input, 0, mix, 0);
+        graph.connect_at(read, 0, mix, 2);
         source = mix;
         Some(write)
     } else {
@@ -51,11 +50,7 @@ fn audio_graph(name: &str, channels: u16, looped: bool) -> Graph {
     let mut ends = Vec::new();
     for _ in 0..PATHS {
         let kind = if name == "audio_core" {
-            NodeKind::Mix(Mix {
-                channels,
-                inputs: 1,
-                gains: vec![-0.1],
-            })
+            NodeKind::Mix(Mix::new(channels, vec![-0.1]))
         } else {
             NodeKind::AudioTremolo(AudioTremolo {
                 channels,
@@ -73,30 +68,26 @@ fn audio_graph(name: &str, channels: u16, looped: bool) -> Graph {
             })
         };
         let node = graph.add(kind, [0.0; 2]);
-        graph.connect(if fanout { source } else { last }, 0, node, 0);
+        graph.connect_at(if fanout { source } else { last }, 0, node, 0);
         if name != "audio_core" {
-            graph.connect(notes, 0, node, 1);
+            graph.connect_at(notes, 0, node, 1);
         }
         last = node;
         ends.push(node);
     }
     if fanout {
         let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels,
-                inputs: PATHS,
-                gains: vec![-18.0; PATHS as usize],
-            }),
+            NodeKind::Mix(Mix::new(channels, vec![-18.0; PATHS as usize])),
             [0.0; 2],
         );
         for (i, node) in ends.into_iter().enumerate() {
-            graph.connect(node, 0, mix, i as u8 * 2);
+            graph.connect_at(node, 0, mix, i as u8 * 2);
         }
         last = mix;
     }
-    graph.connect(last, 0, output, 0);
+    graph.connect_at(last, 0, output, 0);
     if let Some(write) = writer {
-        graph.connect(last, 0, write, 0);
+        graph.connect_at(last, 0, write, 0);
     }
     graph
 }
@@ -104,7 +95,7 @@ fn audio_graph(name: &str, channels: u16, looped: bool) -> Graph {
 fn note_graph(name: &str) -> Graph {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
-    let merge = graph.add(NodeKind::NoteMerge(NoteMerge { inputs: PATHS }), [0.0; 2]);
+    let merge = graph.add(NodeKind::NoteMerge(NoteMerge::new(PATHS)), [0.0; 2]);
     for path in 0..PATHS {
         let node = match name {
             "note_route" => notes,
@@ -128,18 +119,13 @@ fn note_graph(name: &str) -> Graph {
             _ => unreachable!(),
         };
         if node != notes {
-            graph.connect(notes, 0, node, 0);
+            graph.connect_at(notes, 0, node, 0);
         }
-        graph.connect(node, 0, merge, path);
+        graph.connect_at(node, 0, merge, path);
     }
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0; 2],
     );
@@ -150,8 +136,8 @@ fn note_graph(name: &str) -> Graph {
         }),
         [0.0; 2],
     );
-    graph.connect(merge, 0, sink, 0);
-    graph.connect(sink, 0, output, 0);
+    graph.connect_at(merge, 0, sink, 0);
+    graph.connect_at(sink, 0, output, 0);
     graph
 }
 

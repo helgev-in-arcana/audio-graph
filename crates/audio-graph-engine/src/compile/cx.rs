@@ -17,8 +17,9 @@
 //! each node.
 
 use super::audio::Audio;
+use super::resolve::ResolvedGraph as Graph;
 use super::{CompileError, Line, NO_WRITER};
-use crate::graph::{Graph, LineId, NodeId};
+use crate::graph::{LineId, NodeId};
 use crate::ir::{
     AudioKernel, AudioOp, Buf, CustomAudio, CustomParam, MAX_AUDIO_DELAY_LINES, MAX_AUDIO_LANES,
     MAX_BUFFER_CHANNELS, MAX_BUFFERS, MAX_COMPENSATION, MAX_COMPENSATORS, MAX_DELAY_LINES,
@@ -42,7 +43,7 @@ use subhost_adapter::{InstanceIo, ParamTarget};
 
 /// What a node is handed while the parameter half is being compiled.
 pub(crate) struct ParamCx<'a> {
-    graph: &'a Graph,
+    graph: &'a Graph<'a>,
     lines: &'a [Line],
     slot_count: usize,
     /// The node currently being compiled. Set by [`ParamCx::begin`].
@@ -103,8 +104,12 @@ pub(crate) struct ParamHalf {
 }
 
 impl<'a> ParamCx<'a> {
+    pub(crate) fn instance(&self) -> u32 {
+        self.graph.instance(self.id)
+    }
+
     pub(crate) fn new(
-        graph: &'a Graph,
+        graph: &'a Graph<'a>,
         lines: &'a [Line],
         slot_count: usize,
         notes: &'a Notes,
@@ -422,7 +427,15 @@ impl<'a> ParamCx<'a> {
     /// applied and the two halves run at different rates.
     pub(crate) fn bind_note_gate(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
         self.note_gates.push(((self.id, port), reg));
-        self.drive_audio(OUTPUT_SOCKET + port, reg)
+        self.drive_audio(
+            OUTPUT_SOCKET
+                .checked_add(port)
+                .ok_or(CompileError::TooLarge {
+                    what: "gated output ports",
+                    limit: 128,
+                })?,
+            reg,
+        )
     }
 
     /// Carries the value in `reg` across to the audio half, as this node's
@@ -561,7 +574,7 @@ impl Pool {
 /// *not* be ([`AudioCx::alloc_avoiding`]); and what a node produces carries an
 /// accumulated latency, which is what a merge has to line up.
 pub(crate) struct AudioCx<'a> {
-    graph: &'a Graph,
+    graph: &'a Graph<'a>,
     lines: &'a [Line],
     /// The nodes the program runs, in order. A link is a read only when the
     /// node at its far end is one of these.
@@ -605,8 +618,12 @@ pub(crate) struct AudioCx<'a> {
 }
 
 impl<'a> AudioCx<'a> {
+    pub(crate) fn instance(&self) -> u32 {
+        self.graph.instance(self.id)
+    }
+
     pub(crate) fn new(
-        graph: &'a Graph,
+        graph: &'a Graph<'a>,
         lines: &'a [Line],
         order: &'a [NodeId],
         lanes: &'a [((NodeId, u8), u16)],

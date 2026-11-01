@@ -1,19 +1,64 @@
+mod support;
 use audio_graph_engine::{
-    AudioIn, AudioOut, Constant, Graph, NodeId, NodeKind, ParamPort, Plugin, PluginPorts,
+    AudioIn, AudioOut, Constant, Graph, NodeId, NodeKind, Plugin, PluginPorts,
 };
+use support::ConnectByIndex;
 
 fn plugin(graph: &mut Graph, ports: PluginPorts) -> NodeId {
-    graph.add(NodeKind::Plugin(Plugin { instance: 0, ports }), [0.0; 2])
+    graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2])
 }
 
 fn layout(inputs: usize, outputs: usize, notes: bool) -> PluginPorts {
-    PluginPorts {
-        audio_in: vec![2; inputs],
-        audio_out: vec![2; outputs],
-        audio_out_shown: vec![0],
-        accepts_notes: notes,
-        ..PluginPorts::default()
-    }
+    PluginPorts::new(&vec![2; inputs], &vec![2; outputs], notes, 0)
+}
+
+fn native_layout(inputs: &[u16], outputs: &[u16]) -> PluginPorts {
+    let buses = |widths: &[u16]| {
+        widths
+            .iter()
+            .enumerate()
+            .map(|(index, &channels)| plugin_host::BusInfo {
+                name: format!("bus {index}"),
+                channels,
+                is_aux: index != 0,
+            })
+            .collect()
+    };
+    PluginPorts::from_layout(
+        &plugin_host::IoLayout {
+            inputs: buses(inputs),
+            outputs: buses(outputs),
+            ..Default::default()
+        },
+        0,
+    )
+}
+
+fn round_trip(graph: Graph) -> Graph {
+    let nodes = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let kind = match &node.kind {
+                NodeKind::Plugin(plugin) => NodeKind::Plugin(Plugin {
+                    ports: serde_json::from_str(&serde_json::to_string(&plugin.ports).unwrap())
+                        .unwrap(),
+                }),
+                kind => audio_graph_engine::decode_node_data(
+                    audio_graph_engine::encode_node_data(kind).unwrap(),
+                )
+                .unwrap(),
+            };
+            audio_graph_engine::Node {
+                id: node.id,
+                pos: node.pos,
+                always_on: node.always_on,
+                kind,
+            }
+        })
+        .collect();
+    let links = serde_json::from_str(&serde_json::to_string(&graph.links).unwrap()).unwrap();
+    Graph::from_parts(nodes, links, graph.next_node_id()).unwrap()
 }
 
 /// Native bus and note changes cannot retarget a wire to a different parameter row.
@@ -21,16 +66,8 @@ fn layout(inputs: usize, outputs: usize, notes: bool) -> PluginPorts {
 fn inputs_follow_their_roles_through_layout_changes() {
     let mut graph = Graph::new();
     let mut ports = layout(1, 1, true);
-    ports.params = vec![
-        ParamPort {
-            id: 7,
-            name: "first".into(),
-        },
-        ParamPort {
-            id: 7,
-            name: "second".into(),
-        },
-    ];
+    ports.add_param(7, "first");
+    ports.add_param(7, "second");
     let child = plugin(&mut graph, ports);
     let audio = graph.add(
         NodeKind::AudioIn(AudioIn {
@@ -42,26 +79,25 @@ fn inputs_follow_their_roles_through_layout_changes() {
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
     let a = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0; 2]);
     let b = graph.add(NodeKind::Constant(Constant { value: 0.75 }), [0.0; 2]);
-    graph.connect(audio, 0, child, 0);
-    graph.connect(notes, 0, child, 1);
-    graph.connect(a, 0, child, 2);
-    graph.connect(b, 0, child, 3);
+    graph.connect_at(audio, 0, child, 0);
+    graph.connect_at(notes, 0, child, 1);
+    graph.connect_at(a, 0, child, 2);
+    graph.connect_at(b, 0, child, 3);
 
     graph.update_plugin_ports(child, layout(3, 1, false));
-    assert_eq!(graph.source_of(child, 0), Some((audio, 0)));
-    assert_eq!(graph.source_of(child, 3), Some((a, 0)));
-    assert_eq!(graph.source_of(child, 4), Some((b, 0)));
+    assert_eq!(graph.source_at(child, 0), Some((audio, 0)));
+    assert_eq!(graph.source_at(child, 3), Some((a, 0)));
+    assert_eq!(graph.source_at(child, 4), Some((b, 0)));
     assert_eq!(graph.pending_link_count(child), 1);
 
     graph.update_plugin_ports(child, layout(0, 1, false));
-    assert_eq!(graph.source_of(child, 0), Some((a, 0)));
-    assert_eq!(graph.source_of(child, 1), Some((b, 0)));
+    assert_eq!(graph.source_at(child, 0), Some((a, 0)));
+    assert_eq!(graph.source_at(child, 1), Some((b, 0)));
     assert_eq!(graph.pending_link_count(child), 2);
-    graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
-    graph.prune();
+    graph = round_trip(graph);
     graph.update_plugin_ports(child, layout(1, 1, true));
     for (port, source) in [audio, notes, a, b].into_iter().enumerate() {
-        assert_eq!(graph.source_of(child, port as u8), Some((source, 0)));
+        assert_eq!(graph.source_at(child, port as u8), Some((source, 0)));
     }
     assert_eq!(graph.pending_link_count(child), 0);
 }
@@ -72,7 +108,10 @@ fn missing_buses_recover_without_repointing_surviving_outputs() {
     for output_first in [false, true] {
         let mut graph = Graph::new();
         let mut ports = layout(0, 3, false);
-        ports.audio_out_shown = vec![2, 0];
+        ports.outputs.clear();
+        for bus in [2, 0] {
+            ports.show_output(bus);
+        }
         let source = plugin(&mut graph, ports);
         let sink = plugin(&mut graph, layout(2, 1, false));
         let out = graph.add(
@@ -82,19 +121,18 @@ fn missing_buses_recover_without_repointing_surviving_outputs() {
             }),
             [0.0; 2],
         );
-        graph.connect(source, 0, sink, 1);
-        graph.connect(source, 1, out, 0);
+        graph.connect_at(source, 0, sink, 1);
+        graph.connect_at(source, 1, out, 0);
         graph.update_plugin_ports(source, layout(0, 1, false));
-        assert_eq!(graph.source_of(out, 0), Some((source, 0)));
+        assert_eq!(graph.source_at(out, 0), Some((source, 0)));
         graph.update_plugin_ports(sink, layout(0, 1, false));
-        graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
-        graph.prune();
+        graph = round_trip(graph);
         let changes = [(source, layout(0, 3, false)), (sink, layout(2, 1, false))];
         for index in if output_first { [0, 1] } else { [1, 0] } {
             graph.update_plugin_ports(changes[index].0, changes[index].1.clone());
         }
-        assert_eq!(graph.source_of(sink, 1), Some((source, 0)));
-        assert_eq!(graph.source_of(out, 0), Some((source, 1)));
+        assert_eq!(graph.source_at(sink, 1), Some((source, 0)));
+        assert_eq!(graph.source_at(out, 0), Some((source, 1)));
         assert_eq!(graph.pending_link_count(source), 0);
     }
 }
@@ -106,92 +144,232 @@ fn user_edits_cancel_pending_connections() {
         let mut graph = Graph::new();
         let source = plugin(&mut graph, layout(0, 1, false));
         let sink = plugin(&mut graph, layout(1, 1, false));
-        graph.connect(source, 0, sink, 0);
+        graph.connect_at(source, 0, sink, 0);
         graph.update_plugin_ports(source, layout(0, 0, false));
         assert_eq!(graph.pending_link_count(source), 1);
         match action {
-            0 => graph.disconnect(sink, 0),
+            0 => graph.disconnect_at(sink, 0),
             1 => graph.discard_pending_links(sink),
             2 => graph.remove(sink),
             _ => {
                 let new = plugin(&mut graph, layout(0, 1, false));
-                graph.connect(new, 0, sink, 0);
+                graph.connect_at(new, 0, sink, 0);
             }
         }
         graph.update_plugin_ports(source, layout(0, 1, false));
         assert_eq!(graph.pending_link_count(source), 0);
-        assert!(graph.links.iter().all(|link| link.from != source));
+        assert!(graph.links.iter().all(|link| link.from.node != source));
     }
 }
 
 /// Removing visible sockets does not remove a different socket hidden by native metadata.
-#[cfg(feature = "ui")]
 #[test]
 fn removing_sockets_updates_pending_endpoints() {
     let mut graph = Graph::new();
     let source = graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0; 2]);
     let mut ports = layout(0, 1, false);
-    ports.params = (0..2)
-        .map(|id| ParamPort {
-            id,
-            name: String::new(),
-        })
-        .collect();
+    for id in 0..2 {
+        ports.add_param(id, String::new());
+    }
     let sink = plugin(&mut graph, ports);
-    graph.connect(source, 0, sink, 1);
+    graph.connect_at(source, 0, sink, 1);
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
     graph.update_plugin_ports(sink, layout(0, 1, true));
-    graph.connect(notes, 0, sink, 0);
+    graph.connect_at(notes, 0, sink, 0);
     graph.update_plugin_ports(sink, layout(0, 1, false));
-    assert_eq!(graph.node_mut(sink).unwrap().kind.remove_input(0), 1);
-    graph.drop_inputs(sink, 0, 1);
+    let key = graph.node(sink).unwrap().kind.input_ports()[0].key;
+    assert!(graph.remove_input(sink, key));
     graph.update_plugin_ports(sink, layout(0, 1, true));
-    assert_eq!(graph.source_of(sink, 0), Some((notes, 0)));
-    assert_eq!(graph.source_of(sink, 1), Some((source, 0)));
+    assert_eq!(graph.source_at(sink, 0), Some((notes, 0)));
+    assert_eq!(graph.source_at(sink, 1), Some((source, 0)));
 
     let mut ports = layout(0, 3, false);
-    ports.audio_out_shown = vec![2, 0, 1];
+    ports.outputs.clear();
+    for bus in [2, 0, 1] {
+        ports.show_output(bus);
+    }
     let child = plugin(&mut graph, ports);
     graph.update_plugin_ports(child, layout(0, 2, false));
-    assert_eq!(graph.node_mut(child).unwrap().kind.remove_output(0), 1);
-    graph.drop_outputs(child, 0, 1);
+    let key = graph.node(child).unwrap().kind.output_ports()[0].key;
+    assert!(graph.remove_output(child, key));
     let NodeKind::Plugin(plugin) = &graph.node(child).unwrap().kind else {
         unreachable!()
     };
-    assert_eq!(plugin.ports.audio_out_shown, vec![2, 1]);
+    assert_eq!(
+        plugin
+            .ports
+            .outputs
+            .iter()
+            .map(|row| row.bus)
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
 }
 
 /// A pending wire follows socket removal at its available end, just like an active wire.
-#[cfg(feature = "ui")]
 #[test]
 fn pending_wires_follow_socket_removal_at_either_end() {
     use audio_graph_engine::Mix;
     let mut graph = Graph::new();
     let source = plugin(&mut graph, layout(0, 1, false));
-    let sink = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0; 2],
-        }),
-        [0.0; 2],
-    );
-    graph.connect(source, 0, sink, 2);
+    let sink = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0; 2]);
+    graph.connect_at(source, 0, sink, 2);
     graph.update_plugin_ports(source, layout(0, 0, false));
     assert_eq!(graph.pending_link_count(source), 1);
-    assert_eq!(graph.node_mut(sink).unwrap().kind.remove_input(0), 2);
-    graph.drop_inputs(sink, 0, 2);
+    let key = graph.node(sink).unwrap().kind.input_ports()[0].key;
+    assert!(graph.remove_input(sink, key));
     graph.update_plugin_ports(source, layout(0, 1, false));
-    assert_eq!(graph.source_of(sink, 0), Some((source, 0)));
+    assert_eq!(graph.source_at(sink, 0), Some((source, 0)));
 
     let mut ports = layout(0, 2, false);
-    ports.audio_out_shown = vec![0, 1];
+    ports.outputs.clear();
+    for bus in [0, 1] {
+        ports.show_output(bus);
+    }
     let source = plugin(&mut graph, ports);
     let sink = plugin(&mut graph, layout(1, 1, false));
-    graph.connect(source, 1, sink, 0);
+    graph.connect_at(source, 1, sink, 0);
     graph.update_plugin_ports(sink, layout(0, 1, false));
-    assert_eq!(graph.node_mut(source).unwrap().kind.remove_output(0), 1);
-    graph.drop_outputs(source, 0, 1);
+    let key = graph.node(source).unwrap().kind.output_ports()[0].key;
+    assert!(graph.remove_output(source, key));
     graph.update_plugin_ports(sink, layout(1, 1, false));
-    assert_eq!(graph.source_of(sink, 0), Some((source, 0)));
+    assert_eq!(graph.source_at(sink, 0), Some((source, 0)));
+}
+
+/// A zero-width input preserves native bus ordinals and the later bus's saved wire.
+#[test]
+fn input_holes_never_become_a_different_native_bus() {
+    use audio_graph_engine::{CompileEnv, PortKey, compile};
+    let mut graph = Graph::default_patch();
+    let ports = native_layout(&[2, 0, 2], &[2]);
+    assert_eq!(
+        ports.audio_in.iter().map(|row| row.bus).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(ports.input_widths(), vec![2, 0, 2]);
+    let child = plugin(&mut graph, ports);
+    let key = graph.node(child).unwrap().kind.input_ports()[1].key;
+    assert_eq!(
+        graph.node(child).unwrap().kind.input_ports()[1].name,
+        "aux 2"
+    );
+    graph.connect(0, PortKey::Fixed(0), child, key);
+    graph.connect_at(child, 0, 1, 0);
+    let saved = graph.links.clone();
+    let instances = [(child, 0)];
+    let env = CompileEnv {
+        slot_count: 0,
+        instances: &instances,
+    };
+    let error = compile(&graph, env).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("zero-width auxiliary input bus 1")
+    );
+    assert_eq!(graph.links, saved);
+    graph = round_trip(graph);
+    graph.update_plugin_ports(child, native_layout(&[2, 1, 2], &[2]));
+    assert_eq!(graph.node(child).unwrap().kind.input_ports()[2].key, key);
+    assert_eq!(graph.links, saved);
+    let program = compile(&graph, env).unwrap();
+    assert_eq!(program.instances()[0].input_channels, 2);
+    assert_eq!(program.instances()[0].aux_inputs, vec![1, 2]);
+}
+
+/// Output selections remain native ordinals when an intervening bus returns.
+#[test]
+fn output_holes_preserve_the_selected_bus_and_row() {
+    use audio_graph_engine::{CompileEnv, compile};
+    let mut graph = Graph::default_patch();
+    let mut ports = native_layout(&[], &[2, 0, 2]);
+    assert_eq!(ports.audio_out, vec![2, 0, 2]);
+    assert!(!ports.show_output(1));
+    assert!(ports.show_output(2));
+    let child = plugin(&mut graph, ports);
+    let key = graph.node(child).unwrap().kind.output_ports()[1].key;
+    graph.connect_at(child, 1, 1, 0);
+    let saved = graph.links.clone();
+    let instances = [(child, 0)];
+    let env = CompileEnv {
+        slot_count: 0,
+        instances: &instances,
+    };
+    let error = compile(&graph, env).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("zero-width auxiliary output bus 1")
+    );
+    graph = round_trip(graph);
+    graph.update_plugin_ports(child, native_layout(&[], &[2, 1, 2]));
+    assert_eq!(graph.links, saved);
+    assert_eq!(graph.node(child).unwrap().kind.output_ports()[1].key, key);
+    let NodeKind::Plugin(node) = &graph.node(child).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(node.ports.shown_outputs(), vec![0, 2]);
+    let program = compile(&graph, env).unwrap();
+    assert_eq!(program.instances()[0].output_channels, 2);
+    assert_eq!(program.instances()[0].aux_outputs, vec![1, 2]);
+}
+
+/// A missing main bus does not promote native bus one into the main slot.
+#[test]
+fn a_zero_width_main_bus_keeps_auxiliary_channels_in_the_aux_slot() {
+    use audio_graph_engine::{CompileEnv, compile};
+    let mut graph = Graph::default_patch();
+    let ports = native_layout(&[0, 2], &[0, 2]);
+    assert_eq!(ports.shown_outputs(), vec![1]);
+    let child = plugin(&mut graph, ports);
+    let input = &graph.node(child).unwrap().kind.input_ports()[0];
+    assert!(input.aux);
+    assert_eq!(input.name, "sidechain");
+    graph.connect_at(0, 0, child, 0);
+    graph.connect_at(child, 0, 1, 0);
+    let program = compile(
+        &graph,
+        CompileEnv {
+            slot_count: 0,
+            instances: &[(child, 0)],
+        },
+    )
+    .unwrap();
+    let io = &program.instances()[0];
+    assert_eq!(io.input_channels, 0);
+    assert_eq!(io.aux_inputs, vec![2]);
+    assert_eq!(io.output_channels, 0);
+    assert_eq!(io.aux_outputs, vec![2]);
+}
+
+/// A selected output that becomes zero-width remains saved until its native bus returns.
+#[test]
+fn a_zero_width_output_is_unavailable_without_losing_its_row() {
+    let mut graph = Graph::default_patch();
+    let mut ports = native_layout(&[], &[2, 1, 2]);
+    ports.show_output(1);
+    let child = plugin(&mut graph, ports);
+    let selected = graph.node(child).unwrap().kind.output_ports()[1].key;
+    graph.connect_at(child, 1, 1, 0);
+    let links = graph.links.clone();
+    graph.update_plugin_ports(child, native_layout(&[], &[2, 0, 2]));
+    assert_eq!(graph.links, links);
+    assert_eq!(graph.pending_link_count(child), 1);
+    assert!(
+        !graph
+            .node(child)
+            .unwrap()
+            .kind
+            .output_ports()
+            .iter()
+            .any(|port| port.key == selected)
+    );
+    graph = round_trip(graph);
+    graph.update_plugin_ports(child, native_layout(&[], &[2, 1, 2]));
+    assert_eq!(
+        graph.node(child).unwrap().kind.output_ports()[1].key,
+        selected
+    );
+    assert_eq!(graph.pending_link_count(child), 0);
+    assert_eq!(graph.links, links);
 }

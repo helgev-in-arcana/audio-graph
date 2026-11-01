@@ -1,0 +1,9 @@
+{
+  "type_uuid": "1a66f39b-b42f-41f9-a56e-e2dcb49f9515",
+  "data_version": 1,
+  "data": {
+    "detect": "Rms",
+    "attack": 0.005,
+    "release": 0.1
+  }
+}

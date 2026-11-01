@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 ///
 /// [`Beats`]: crate::nodes::Beats
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ratio {
+    #[serde(rename = "first")]
     pub first: u32,
+    #[serde(rename = "second")]
     pub second: u32,
 }
 

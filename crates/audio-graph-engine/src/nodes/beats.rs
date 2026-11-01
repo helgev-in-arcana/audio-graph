@@ -8,13 +8,16 @@ use serde::{Deserialize, Serialize};
 /// control can neither show at a sensible width nor land on by dragging, and
 /// a triplet eighth is 1/3, which it cannot show at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Beats {
+    #[serde(rename = "num")]
     pub num: u32,
     /// One of [`Beats::DENOMINATORS`]. Anything else still has a value, since
     /// a saved patch can say anything, but the editor cannot offer it.
+    #[serde(rename = "den")]
     pub den: u32,
     /// Two thirds as long: three in the space of two.
-    #[serde(default)]
+    #[serde(rename = "triplet")]
     pub triplet: bool,
 }
 

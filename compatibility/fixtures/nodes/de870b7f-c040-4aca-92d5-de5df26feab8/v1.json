@@ -1,0 +1,21 @@
+{
+  "type_uuid": "de870b7f-c040-4aca-92d5-de5df26feab8",
+  "data_version": 1,
+  "data": {
+    "mode": "Select",
+    "rows": [
+      {
+        "id": 0,
+        "key": 24,
+        "value": -6.0
+      },
+      {
+        "id": 1,
+        "key": 25,
+        "value": 0.0
+      }
+    ],
+    "mute_keys": true,
+    "next_row_id": 2
+  }
+}

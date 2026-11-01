@@ -6,15 +6,29 @@ use crate::ir::{Op, Operand};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo, decimals, fallback};
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// Performs a mathematical operation on two parameter inputs.
 ///
 /// If the second input port `b` is unconnected, it falls back to the configured constant `b`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Math {
+    #[serde(rename = "op")]
     pub op: MathOp,
+    #[serde(rename = "b")]
     pub b: f64,
+}
+
+crate::nodes::persistence::impl_codec!(Math);
+
+impl Math {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x3228d33fc04440558985f125d9d2665b);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Math {
@@ -23,11 +37,14 @@ impl Node for Math {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::param("a"), Port::param("b")]
+        vec![
+            Port::param(PortKey::Fixed(0), "a"),
+            Port::param(PortKey::Fixed(1), "b"),
+        ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

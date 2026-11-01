@@ -8,7 +8,7 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// How loud what is wired into it is, as a parameter.
 ///
@@ -27,11 +27,15 @@ use crate::port::{Port, PortType};
 /// the audio, and that stage covered the whole block, so the window read for a
 /// row is that row's own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeFollower {
+    #[serde(rename = "detect")]
     pub detect: Detect,
     /// Seconds to rise. Zero follows the level exactly.
+    #[serde(rename = "attack")]
     pub attack: f64,
     /// Seconds to fall. Zero follows the level exactly.
+    #[serde(rename = "release")]
     pub release: f64,
 }
 
@@ -46,6 +50,17 @@ impl Default for EnvelopeFollower {
     }
 }
 
+crate::nodes::persistence::impl_codec!(EnvelopeFollower);
+
+impl EnvelopeFollower {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x1a66f39bb42f41f9a56ee2dcb49f9515);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for EnvelopeFollower {
     fn title(&self) -> String {
         match self.detect {
@@ -55,11 +70,11 @@ impl Node for EnvelopeFollower {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("in", PortType::STEREO)]
+        vec![Port::new(PortKey::Fixed(0), "in", PortType::STEREO)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("level")]
+        vec![Port::param(PortKey::Fixed(0), "level")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

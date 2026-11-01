@@ -314,7 +314,8 @@ pub struct Program {
     /// a socket is carrying: every register is written once per row and
     /// never reused, so after a block has run, the register named here still
     /// holds that socket's value from the last row.
-    pub(crate) output_registers: Vec<((NodeId, u8), Reg)>,
+    pub(crate) unresolved_links: Vec<crate::UnresolvedLink>,
+    pub(crate) output_registers: Vec<((NodeId, crate::PortKey), Reg)>,
 }
 
 /// A compiled program prepared for its publisher's receiving engine and sample
@@ -478,6 +479,7 @@ impl Program {
             dsp_nodes: Vec::new(),
             tremolo_nodes: Vec::new(),
             output_registers: Vec::new(),
+            unresolved_links: Vec::new(),
         }
     }
 
@@ -546,7 +548,11 @@ impl Program {
     /// Every param output socket this program computes, with the register
     /// holding its value. See [`Engine::registers`][crate::Engine::registers]
     /// for where to read it.
-    pub fn output_registers(&self) -> &[((NodeId, u8), Reg)] {
+    pub fn unresolved_links(&self) -> &[crate::UnresolvedLink] {
+        &self.unresolved_links
+    }
+
+    pub fn output_registers(&self) -> &[((NodeId, crate::PortKey), Reg)] {
         &self.output_registers
     }
 }

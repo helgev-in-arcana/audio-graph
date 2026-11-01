@@ -1,13 +1,15 @@
+mod support;
 use audio_graph_engine::{
     AudioIn, AudioOut, Engine, Granularity, Graph, MAX_AUDIO_LANES, MAX_GRAPH_PARAMS, NodeKind,
-    PortType, ProgramPublisher, compile,
+    PortType, ProgramPublisher,
 };
 use subhost_adapter::{NoInstances, SlotSchedule};
+use support::{ConnectByIndex, compile, ports as support_ports};
 
 /// An unrelated filter edit cannot reset held notes on a branch whose buffers moved.
 #[test]
 fn note_state_follows_stream_identity_across_coalesced_publications() {
-    use audio_graph_engine::{Follow, NoteFilter, NoteFollow, ParamPort, Plugin, PluginPorts};
+    use audio_graph_engine::{Follow, NoteFilter, NoteFollow, Plugin};
     use plugin_host::{Event, NoteEvent};
     let mut graph = Graph::new();
     let input = graph.add(NodeKind::NoteIn, [0.0; 2]);
@@ -23,16 +25,14 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
     ];
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: (0..2)
-                    .map(|id| ParamPort {
-                        id,
-                        name: String::new(),
-                    })
-                    .collect(),
-                ..Default::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                (0..2).map(|id| (id, String::new())).collect(),
+                0,
+            ),
         }),
         [0.0; 2],
     );
@@ -41,9 +41,9 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
             NodeKind::NoteFollow(NoteFollow { what: Follow::Gate }),
             [0.0; 2],
         );
-        graph.connect(input, 0, filter, 0);
-        graph.connect(filter, 0, follow, 0);
-        graph.connect(follow, 0, sink, port as u8);
+        graph.connect_at(input, 0, filter, 0);
+        graph.connect_at(filter, 0, follow, 0);
+        graph.connect_at(follow, 0, sink, port as u8);
     }
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();
@@ -97,11 +97,11 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
         assert_eq!(run(&mut engine, &mut schedule, &[]), expected);
     }
     let replacement_input = graph.add(NodeKind::NoteIn, [0.0; 2]);
-    graph.connect(replacement_input, 0, filters[1], 0);
+    graph.connect_at(replacement_input, 0, filters[1], 0);
     publisher.publish(compile(&graph, 0).unwrap(), 48_000.0);
     engine.adopt(&publisher);
     assert_eq!(run(&mut engine, &mut schedule, &[]), [1.0, 0.0]);
-    graph.connect(input, 0, filters[1], 0);
+    graph.connect_at(input, 0, filters[1], 0);
     publisher.publish(compile(&graph, 0).unwrap(), 48_000.0);
     engine.adopt(&publisher);
     run(&mut engine, &mut schedule, &[on]);
@@ -160,8 +160,8 @@ fn repeated_publications_keep_the_delay_audible() {
         [0.0, 0.0],
     );
     let (write, read) = graph.add_delay(PortType::STEREO, [0.0, 0.0]);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();
@@ -246,14 +246,7 @@ fn deleting_a_delay_line_keeps_the_others_audible() {
         }),
         [0.0, 0.0],
     );
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, 0.0],
-        }),
-        [0.0, 0.0],
-    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0, 0.0])), [0.0, 0.0]);
     // Two lines with rings of different lengths, so a length left behind at
     // the old index cannot pass for the right one.
     let mut lines = Vec::new();
@@ -264,11 +257,11 @@ fn deleting_a_delay_line_keeps_the_others_audible() {
         };
         delay.time = DELAY as f64 / RATE;
         delay.max_time = max_time;
-        graph.connect(input, 0, write, 0);
-        graph.connect(read, 0, mix, port);
+        graph.connect_at(input, 0, write, 0);
+        graph.connect_at(read, 0, mix, port);
         lines.push((write, read));
     }
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(mix, 0, output, 0);
 
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();

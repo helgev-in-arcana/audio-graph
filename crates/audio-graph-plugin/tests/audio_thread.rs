@@ -9,9 +9,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod support;
+use support::connect;
+
 use audio_graph_engine::{
-    BlockContext, Engine, Lfo, Math, MathOp, NodeKind, ParamPort, Plugin, PluginPorts, Rate,
-    Waveform,
+    AudioIn, AudioOut, BlockContext, Engine, Lfo, Math, MathOp, Mix, NodeKind, Rate, Waveform,
 };
 use audio_graph_plugin::{SLOT_COUNT, SUB_HOST};
 use audio_graph_plugin::{Shared, WrapperParams};
@@ -34,27 +36,37 @@ impl subhost_adapter::SubHostContext for SilentHost {
     }
 }
 
-/// Helper to add a plugin node with a parameter port to the graph.
-///
-/// Maps the target parameter to the first lane after the slot table (`SINK_LANE`).
+/// An internal gain consumes the parameter without requiring a native child.
 fn param_sink(graph: &mut audio_graph_engine::Graph) -> audio_graph_engine::NodeId {
-    graph.add(
-        NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 0,
-                    name: "p".into(),
-                }],
-                ..PluginPorts::default()
-            },
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Mix(_)))
+    {
+        return node.id;
+    }
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
         }),
-        [200.0, 0.0],
-    )
+        [0.0; 2],
+    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0])), [200.0, 0.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [400.0, 0.0],
+    );
+    connect(graph, input, 0, mix, 0);
+    connect(graph, mix, 0, output, 0);
+    mix
 }
 
 /// The lane `param_sink`'s parameter is driven through.
-const SINK_LANE: usize = SLOT_COUNT;
+const SINK_LANE: usize = SLOT_COUNT + audio_graph_engine::MAX_GRAPH_PARAMS;
 
 fn shared() -> Arc<Shared> {
     Shared::new(
@@ -65,20 +77,23 @@ fn shared() -> Arc<Shared> {
 
 /// Build the graph the editor builds when someone drops an LFO on the canvas.
 fn lfo_into(shared: &Arc<Shared>, rate: f64) {
-    let mut state = shared.patch();
-    state.graph = audio_graph_engine::Graph::new();
-    let lfo = state.graph.add(
-        NodeKind::Lfo(Lfo {
-            waveform: Waveform::Saw,
-            rate: Rate::Hz(rate),
-            phase: 0.0,
-            depth: 0.5,
-            offset: 0.5,
-        }),
-        [0.0, 0.0],
-    );
-    let out = param_sink(&mut state.graph);
-    state.graph.connect(lfo, 0, out, 0);
+    shared
+        .edit_graph_data(|graph| {
+            *graph = audio_graph_engine::Graph::new();
+            let lfo = graph.add(
+                NodeKind::Lfo(Lfo {
+                    waveform: Waveform::Saw,
+                    rate: Rate::Hz(rate),
+                    phase: 0.0,
+                    depth: 0.5,
+                    offset: 0.5,
+                }),
+                [0.0, 0.0],
+            );
+            let out = param_sink(graph);
+            connect(graph, lfo, 0, out, 1);
+        })
+        .unwrap();
 }
 
 #[test]
@@ -119,7 +134,7 @@ fn editing_the_graph_never_makes_the_audio_thread_miss_a_block() {
         let stop = stop.clone();
         std::thread::spawn(move || {
             let mut engine = Engine::new();
-            let mut slots = vec![0.0; SLOT_COUNT];
+            let mut slots = vec![0.0; audio_graph_plugin::LANES];
             let mut blocks = 0usize;
             let mut missed = 0usize;
             let mut adopted = 0usize;
@@ -202,7 +217,7 @@ fn drawing_the_editor_never_reaches_the_audio_lock() {
         let state = shared.main();
         let _ = state.host.is_loaded(0);
         let _ = state.host.class(0);
-        let _ = state.host.slots().slots().len();
+        let _ = state.host.slots().count();
         let _ = state.host.capabilities(0);
         drop(state);
         // And what its timer does.
@@ -283,27 +298,28 @@ fn a_graph_edit_that_does_not_compile_leaves_the_audio_running() {
 
     // Now the user closes a loop — halfway through rearranging something, and
     // not a state worth stopping the music for.
-    {
-        let mut state = shared.patch();
-        let a = state.graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
-                b: 0.0,
-            }),
-            [0.0, 100.0],
-        );
-        let b = state.graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
-                b: 0.0,
-            }),
-            [0.0, 200.0],
-        );
-        let sink = param_sink(&mut state.graph);
-        state.graph.connect(a, 0, b, 0);
-        state.graph.connect(b, 0, a, 0);
-        state.graph.connect(b, 0, sink, 0);
-    }
+    shared
+        .edit_graph_data(|graph| {
+            let a = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0, 100.0],
+            );
+            let b = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0, 200.0],
+            );
+            let sink = param_sink(graph);
+            connect(graph, a, 0, b, 0);
+            connect(graph, b, 0, a, 0);
+            connect(graph, b, 0, sink, 1);
+        })
+        .unwrap();
     shared.publish_graph();
 
     assert!(shared.patch().compile_error.is_some());

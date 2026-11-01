@@ -5,12 +5,25 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// A constant scalar parameter value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Constant {
+    #[serde(rename = "value")]
     pub value: f64,
+}
+
+crate::nodes::persistence::impl_codec!(Constant);
+
+impl Constant {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x5db6c8cbf6c94709b40149a435b2f8d5);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Constant {
@@ -23,7 +36,7 @@ impl Node for Constant {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

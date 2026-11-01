@@ -114,11 +114,14 @@ Program {
     ],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [
         (
             (
                 5,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             0,
         ),

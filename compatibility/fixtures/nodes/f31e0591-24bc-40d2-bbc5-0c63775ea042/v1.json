@@ -1,0 +1,58 @@
+{
+  "type_uuid": "f31e0591-24bc-40d2-bbc5-0c63775ea042",
+  "data_version": 1,
+  "data": {
+    "reference": {
+      "format": "clap",
+      "plugin_id": "dev.audio-graph.fixture.missing",
+      "path_hint": "",
+      "display_name": "Missing fixture"
+    },
+    "state": "AAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "ports": {
+      "audio_in": [
+        {
+          "id": 0,
+          "bus": 0,
+          "channels": 2,
+          "available": true
+        },
+        {
+          "id": 1,
+          "bus": 1,
+          "channels": 2,
+          "available": true
+        }
+      ],
+      "audio_out": [
+        2,
+        2
+      ],
+      "outputs": [
+        {
+          "id": 2,
+          "bus": 0
+        },
+        {
+          "id": 3,
+          "bus": 1
+        }
+      ],
+      "accepts_notes": true,
+      "params": [
+        {
+          "row_id": 4,
+          "id": 0,
+          "name": "Gain"
+        },
+        {
+          "row_id": 5,
+          "id": 99,
+          "name": "Unavailable parameter"
+        }
+      ],
+      "latency": 0,
+      "next_row_id": 6
+    }
+  }
+}

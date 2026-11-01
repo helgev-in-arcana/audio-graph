@@ -70,6 +70,11 @@ impl PersistedState {
         mailbox.applied != Some(mailbox.received)
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_in_progress(&self) -> bool {
+        self.mailbox.lock().capturing
+    }
+
     pub(crate) fn install_capture(
         &self,
         capture: impl Fn() -> Option<String> + Send + Sync + 'static,

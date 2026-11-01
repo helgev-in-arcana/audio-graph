@@ -19,8 +19,9 @@
 //! is what lets a sidechain be drawn on the canvas rather than wired behind
 //! it.
 
+use super::resolve::ResolvedGraph as Graph;
 use crate::compile::{Line, NO_WRITER};
-use crate::graph::{Graph, NodeId};
+use crate::graph::NodeId;
 use crate::ir::Chunking;
 use crate::nodes::NodeKind;
 use crate::port::PortType;

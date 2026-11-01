@@ -9,12 +9,25 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, slot_picker};
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// Reads normalized [0.0, 1.0] automation for a wrapper slot from the DAW.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlotIn {
+    #[serde(rename = "slot")]
     pub slot: usize,
+}
+
+crate::nodes::persistence::impl_codec!(SlotIn);
+
+impl SlotIn {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x4652475349af4af8a8682af47af9e816);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for SlotIn {
@@ -27,7 +40,7 @@ impl Node for SlotIn {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

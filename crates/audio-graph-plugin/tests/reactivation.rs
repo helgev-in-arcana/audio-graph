@@ -11,10 +11,11 @@
 //! taken only when a sub-plugin is loaded.
 
 mod harness;
+mod support;
 
 use harness::{BOUNCE, Block, Daw, LIVE, fixture_as_clap, fx_layout};
 
-use audio_graph_engine::{AudioIn, AudioOut, DelayRead, Graph, Mix, NodeKind, PortType};
+use audio_graph_engine::{AudioIn, AudioOut, DelayRead, Mix, NodeKind, PortType};
 use audio_graph_plugin::{Shared, Wrapper, WrapperKind};
 use nice_plug::prelude::ProcessMode;
 
@@ -30,43 +31,37 @@ use nice_plug::prelude::ProcessMode;
 /// main thread and ride in on the program, so a program that reaches the audio
 /// thread without them leaves the line with nothing to read.
 fn feedback_delay(shared: &Shared) {
-    let mut patch = shared.patch();
-    let graph = &mut patch.graph;
-    *graph = Graph::new();
-    let input = graph.add(
-        NodeKind::AudioIn(AudioIn {
-            bus: 0,
-            channels: 2,
-        }),
-        [40.0, 40.0],
-    );
-    let output = graph.add(
-        NodeKind::AudioOut(AudioOut {
-            bus: 0,
-            channels: 2,
-        }),
-        [600.0, 40.0],
-    );
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, -6.0],
-        }),
-        [320.0, 40.0],
-    );
-    let (write, read) = graph.add_delay(PortType::STEREO, [320.0, 240.0]);
-    if let Some(NodeKind::DelayRead(DelayRead { time, max_time, .. })) =
-        graph.node_mut(read).map(|n| &mut n.kind)
-    {
-        *time = 0.25;
-        *max_time = 0.5;
-    }
-    graph.connect(input, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
-    graph.connect(mix, 0, write, 0);
-    drop(patch);
+    shared
+        .edit_graph_data(|graph| {
+            support::retain_children(graph);
+            let input = graph.add(
+                NodeKind::AudioIn(AudioIn {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [40.0, 40.0],
+            );
+            let output = graph.add(
+                NodeKind::AudioOut(AudioOut {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [600.0, 40.0],
+            );
+            let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0, -6.0])), [320.0, 40.0]);
+            let (write, read) = graph.add_delay(PortType::STEREO, [320.0, 240.0]);
+            if let Some(NodeKind::DelayRead(DelayRead { time, max_time, .. })) =
+                graph.node_mut(read).map(|n| &mut n.kind)
+            {
+                *time = 0.25;
+                *max_time = 0.5;
+            }
+            support::connect(graph, input, 0, mix, 0);
+            support::connect(graph, read, 0, mix, 2);
+            support::connect(graph, mix, 0, output, 0);
+            support::connect(graph, mix, 0, write, 0);
+        })
+        .unwrap();
     shared.publish_graph();
 }
 

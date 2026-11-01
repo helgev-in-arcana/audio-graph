@@ -21,7 +21,7 @@ Program {
             bus: 0,
         },
         Plugin {
-            instance: 1,
+            instance: 0,
             input: 0,
             input_buses: [
                 2,
@@ -63,7 +63,7 @@ Program {
     audio_lane_base: 96,
     instances: [
         InstanceIo {
-            instance: 1,
+            instance: 0,
             input_channels: 2,
             aux_inputs: [],
             output_channels: 2,
@@ -105,5 +105,6 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [],
 }

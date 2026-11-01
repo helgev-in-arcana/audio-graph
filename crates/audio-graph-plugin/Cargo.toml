@@ -38,6 +38,8 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 dotenvy.workspace = true
+clap-sys.workspace = true
+plugin-module.workspace = true
 
 [features]
 # Abort if anything allocates inside `process` (M5's DoD). Not on by default —

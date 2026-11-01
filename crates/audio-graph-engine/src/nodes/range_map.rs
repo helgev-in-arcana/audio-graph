@@ -5,17 +5,34 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// Maps a parameter from an input range `[in_lo, in_hi]` to an output range `[out_lo, out_hi]`.
 /// Optionally clamps the result to the output range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RangeMap {
+    #[serde(rename = "in_lo")]
     pub in_lo: f64,
+    #[serde(rename = "in_hi")]
     pub in_hi: f64,
+    #[serde(rename = "out_lo")]
     pub out_lo: f64,
+    #[serde(rename = "out_hi")]
     pub out_hi: f64,
+    #[serde(rename = "clamp")]
     pub clamp: bool,
+}
+
+crate::nodes::persistence::impl_codec!(RangeMap);
+
+impl RangeMap {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xe94379e3557141d1b3b4420e875bdbf3);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for RangeMap {
@@ -24,11 +41,11 @@ impl Node for RangeMap {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::param("in")]
+        vec![Port::param(PortKey::Fixed(0), "in")]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

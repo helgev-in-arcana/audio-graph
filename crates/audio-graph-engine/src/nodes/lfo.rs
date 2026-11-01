@@ -6,27 +6,46 @@ use crate::ir::{Op, RateSpec};
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo, rate_control};
 use crate::nodes::{Beats, Node};
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// A free-running or tempo-synced oscillator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lfo {
+    #[serde(rename = "waveform")]
     pub waveform: Waveform,
+    #[serde(rename = "rate")]
     pub rate: Rate,
     /// Starting phase, 0..1.
+    #[serde(rename = "phase")]
     pub phase: f64,
     /// Half the peak-to-peak swing.
+    #[serde(rename = "depth")]
     pub depth: f64,
     /// Centre of the swing. `depth 0.5 / offset 0.5` fills 0..1.
+    #[serde(rename = "offset")]
     pub offset: f64,
 }
 
 /// How fast an LFO runs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Rate {
+    #[serde(rename = "Hz")]
     Hz(f64),
     /// One cycle per this many beats, following the host's tempo.
+    #[serde(rename = "Beats")]
     Beats(Beats),
+}
+
+crate::nodes::persistence::impl_codec!(Lfo);
+
+impl Lfo {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x5a90f5dfef144fb0b19b044f0ac8a733);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Lfo {
@@ -39,7 +58,7 @@ impl Node for Lfo {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

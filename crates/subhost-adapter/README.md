@@ -8,19 +8,19 @@ Everything specific to hosting a plugin from *inside* another plugin.
 need a piece of code, it belongs in `plugin-host`, not here. What is left is the
 nesting itself: forwarding the DAW's transport down, combining latency on the
 way up, publishing slots the DAW can automate and binding them to the
-sub-plugin's own parameters, nesting one plugin's state inside another's, and
+sub-plugin's own parameters, obtaining and applying native state, and
 deciding what to do with the sub-plugin's edit notifications.
 
 **Upward.** Nothing here knows what AudioGraph is. The wrapper above decides how
 many slots to publish, how many lanes a row carries and what its saved
-document looks like, and hands those in (`SubHostConfig`, `SlotSchedule`,
-`SubHostState`). A different wrapper — a chain, a rack, a bare pair of plugins —
+document looks like. It supplies `SubHostConfig`, `SlotSchedule`, and runtime
+slot bindings; its persistent document stays outside this crate. A different wrapper — a chain, a rack, a bare pair of plugins —
 makes different choices and gets the same crate.
 
 ## Responsibilities
 
-- Loading and unloading sub-plugins, retaining unavailable instances, and
-  restoring them from paths supplied by the caller.
+- Loading and unloading native sub-plugins from paths supplied by the caller.
+  The caller owns unavailable references and retry policy.
 - The slot table: the parameters the wrapper publishes to the DAW, and their
   bindings to sub-plugin parameters.
 - The schedule those values travel in: a row of lane values every
@@ -29,7 +29,7 @@ makes different choices and gets the same crate.
 - Turning slot and lane values into sample-accurate parameter events, merged in
   order with the DAW's own, per chunk.
 - Preserving each child's identity in notifications and output events.
-- Nesting one plugin's opaque state inside another's.
+- Returning or applying one child's opaque state, with success or failure.
 
 ## Not this crate's job
 
@@ -57,11 +57,9 @@ parameters.
 
 ### The instance table is sparse, and stays sparse
 
-Callers name an instance by index. Missing plugins retain their document entry
-and opaque state; only their native handle is absent. Such a slot is reserved
-until explicitly removed with `unload`. Entries are never renumbered. A state
-entry beyond this build's instance limit is retained without allocating a sparse
-native table up to its index.
+Callers name a live instance by its runtime index. Unloading frees that slot;
+the caller keeps persistent node identities, unavailable references and chunks.
+Entries that remain loaded are not renumbered.
 
 The index identifies a slot, not the lifetime of its current occupant.
 Each processor retains its own activation. `SubHostProcessors::deactivate`
@@ -69,22 +67,15 @@ returns those activations directly, so unloading or replacing a slot cannot
 redirect an outstanding processor's return into another instance. A failed group
 activation also returns all processors created before the failure.
 
-`load_state` takes a candidate callback from `PluginRef` to an ordered list of
-paths. It tries the saved path first when present, then the supplied candidates,
-loading each with the saved plugin ID. It does not scan folders or depend on
-`plugin-scan`; the caller can use that crate's catalogue or its own resolver.
-`retry_unloaded` applies the same callback to retained instances after a scan
-finds more candidates.
-
-Failed restoration retains the original state and leaves the native plugin
-unloaded, so a default preset cannot overwrite it. A failed save retains the
-last successful blob. `load_state` returns diagnostics for individual failures
-without preventing the other instances from loading.
+`save_instance_state` returns one native chunk or an error; `load_sub_state`
+applies a chunk to one inactive instance. Neither operation owns a saved document.
+The product decides whether to preserve an older chunk, retry a missing child,
+or remove a persistent record after an explicit edit.
 
 ### A binding outlives what it points at
 
-Slot bindings are stored; their *resolution* against a loaded plugin is derived
-state, recomputed whenever a sub-plugin changes. Losing a plugin — a missing
+Runtime slot bindings and their resolution are derived from the product's
+persistent document and recomputed whenever a sub-plugin changes. Losing a plugin — a missing
 file, a failed load, a moved folder — must never delete the binding, because
 reloading the plugin has to bring the mapping back. Bindings are keyed on
 `(instance, plugin_id, param_id)`: parameter order is not stable across plugin
@@ -93,8 +84,8 @@ versions, and `instance` is what keeps two copies of one plugin apart.
 The table owned by `SubHost` keeps the slot count from `SubHostConfig`, because
 direct parameter lanes start immediately after those slots. `slots()` exposes
 a read-only table; `bind_slot`, `clear_slot`, and `rename_slot` edit individual
-entries. Saved slot tables of other lengths are resized to the configured count
-by `load_state`. Binding changes take effect in newly activated processors;
+entries. `configure_slots` replaces this derived table with the product's current
+projection. Binding changes take effect in newly activated processors;
 callers must rebuild their processors to adopt them.
 
 ### The audio side allocates nothing

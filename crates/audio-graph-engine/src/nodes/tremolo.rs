@@ -12,8 +12,11 @@ const MODES: [KeySwitchMode; 2] = [KeySwitchMode::Hold, KeySwitchMode::Select];
 
 /// One key that starts a tremolo, and how long each of its steps is.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TremoloRow {
+    #[serde(rename = "key")]
     pub key: u8,
+    #[serde(rename = "step")]
     pub step: Beats,
 }
 
@@ -27,20 +30,25 @@ pub struct TremoloRow {
 /// lines. That makes the phase something the player sets by where the key
 /// goes, and keeps the tremolo meaningful with the transport stopped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TremoloKeys {
     /// `Hold` cuts while a key is down; `Select` starts at a key and runs
     /// until `stop_key` or another row's key. `Toggle` reads as `Select`.
+    #[serde(rename = "mode")]
     pub mode: KeySwitchMode,
     /// One per key. Empty is a node the user has not finished building; no
     /// key starts it.
+    #[serde(rename = "rows")]
     pub rows: Vec<TremoloRow>,
     /// The key that stops a latched tremolo, and does nothing while held.
     ///
     /// A key of its own rather than the running key struck a second time:
     /// players put a key switch at the head of every phrase as a safeguard,
     /// and a second strike that stopped the tremolo would undo exactly that.
+    #[serde(rename = "stop_key")]
     pub stop_key: u8,
     /// How a step is shared between sounding and cut, in that order.
+    #[serde(rename = "share")]
     pub share: Ratio,
 }
 

@@ -16,7 +16,10 @@
 mod audio;
 mod cx;
 mod notes;
+mod resolve;
 mod stages;
+use resolve::ResolvedGraph;
+pub use resolve::{CompileEnv, UnresolvedLink, UnresolvedReason};
 
 pub(crate) use cx::{AudioCx, DeclareCx, ParamCx};
 pub(crate) use notes::NoteCx;
@@ -27,29 +30,48 @@ use crate::port::PortType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
+    InvalidGraph {
+        reason: String,
+    },
     /// A link chain that comes back to where it started.
-    Cycle { node: NodeId },
+    Cycle {
+        node: NodeId,
+    },
     /// More registers, LFOs or delay lines than the audio thread has room for.
-    TooLarge { what: &'static str, limit: usize },
+    TooLarge {
+        what: &'static str,
+        limit: usize,
+    },
     /// A slot index is outside the configured slot table range.
-    BadSlot { node: NodeId, slot: usize },
-    /// A link whose ends carry different things. `connect` and `prune` both
-    /// refuse to make one, so reaching here means a hand-edited or
-    /// future-versioned patch.
-    TypeMismatch { node: NodeId, port: u8 },
+    BadSlot {
+        node: NodeId,
+        slot: usize,
+    },
+    /// Incompatible connections cannot be assigned registers or audio buffers.
+    TypeMismatch {
+        node: NodeId,
+        port: u8,
+    },
     /// Two writers on one delay line. Which one wins would otherwise depend on
     /// node creation order.
-    DuplicateDelayWrite { line: LineId },
+    DuplicateDelayWrite {
+        line: LineId,
+    },
     /// A delay line whose two halves disagree about what they carry.
-    DelayTypeMismatch { line: LineId },
+    DelayTypeMismatch {
+        line: LineId,
+    },
     /// A node kind the compiler does not emit code for yet. What is left
     /// behind this is note delay lines and a plugin's own note output.
-    NotYet { what: &'static str },
+    NotYet {
+        what: &'static str,
+    },
 }
 
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CompileError::InvalidGraph { reason } => f.write_str(reason),
             CompileError::Cycle { node } => {
                 write!(f, "the graph loops back on itself at node {node}")
             }
@@ -90,18 +112,10 @@ impl std::fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// Compiles a [`Graph`] into an execution [`Program`] for a host with `slot_count` automation slots.
-pub fn compile(graph: &Graph, slot_count: usize) -> Result<Program, CompileError> {
-    // A node this build could not read is compiled as if it were not there,
-    // links and all, so nothing past this point has to know it exists.
-    let readable;
-    let graph = if graph.has_unreadable() {
-        readable = graph.without_unreadable();
-        &readable
-    } else {
-        graph
-    };
-    check_links(graph)?;
-
+pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileError> {
+    let slot_count = env.slot_count;
+    let resolved = ResolvedGraph::new(graph, env)?;
+    let graph = &resolved;
     let mut order: Vec<NodeId> = Vec::new();
     let mut mark = vec![Mark::New; graph.nodes.len()];
     let index: Vec<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
@@ -231,7 +245,12 @@ pub fn compile(graph: &Graph, slot_count: usize) -> Result<Program, CompileError
         latch_nodes: param.latch_nodes,
         dsp_nodes: audio.dsp_nodes,
         tremolo_nodes: notes.tremolo_nodes,
-        output_registers: param.reg_of,
+        output_registers: param
+            .reg_of
+            .into_iter()
+            .map(|((node, port), reg)| ((node, graph.output_key(node, port)), reg))
+            .collect(),
+        unresolved_links: resolved.unresolved,
     })
 }
 
@@ -274,7 +293,7 @@ pub(crate) struct Line {
 }
 
 /// Collects delay line declarations across all nodes in the graph.
-fn collect_lines(graph: &Graph) -> Result<Vec<Line>, CompileError> {
+fn collect_lines(graph: &ResolvedGraph) -> Result<Vec<Line>, CompileError> {
     let mut cx = DeclareCx::new();
     for node in &graph.nodes {
         cx.begin(node.id);
@@ -288,24 +307,6 @@ fn collect_lines(graph: &Graph) -> Result<Vec<Line>, CompileError> {
 /// first, so no real node can collide with it.
 pub(crate) const NO_WRITER: NodeId = NodeId::MAX;
 
-/// Every link's two ends must carry the same thing.
-///
-/// `Graph::connect` and `Graph::prune` both refuse to make a mismatched link,
-/// so this only ever fires on a patch that was edited by hand or written by a
-/// later version. Checking anyway is cheap, and the alternative is the compiler
-/// reading a register that holds the wrong kind of value.
-fn check_links(graph: &Graph) -> Result<(), CompileError> {
-    for link in &graph.links {
-        if !graph.can_connect(link.from, link.from_port, link.to, link.to_port) {
-            return Err(CompileError::TypeMismatch {
-                node: link.to,
-                port: link.to_port,
-            });
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
     New,
@@ -317,7 +318,7 @@ enum Mark {
 /// Depth-first post-order, which is exactly a topological sort when it
 /// finishes: a node is appended only once everything it reads is already in.
 fn visit(
-    graph: &Graph,
+    graph: &ResolvedGraph,
     index: &[NodeId],
     id: NodeId,
     mark: &mut [Mark],
@@ -334,7 +335,8 @@ fn visit(
     mark[pos] = Mark::Open;
 
     let node = &graph.nodes[pos];
-    for port in 0..node.kind.input_ports().len() as u8 {
+    for port in 0..node.kind.input_ports().len() {
+        let port = u8::try_from(port).expect("resolved port count");
         if let Some((from, _)) = graph.source_of(id, port) {
             visit(graph, index, from, mark, order)?;
         }
@@ -350,9 +352,9 @@ mod tests {
     use super::*;
     use crate::ir::{MAX_REGISTERS, MathOp, Op, Operand, Reg, Waveform};
     use crate::nodes::{
-        AudioIn, Constant, DelayRead, DelayWrite, Lfo, Math, NodeKind, ParamPort, Plugin,
-        PluginPorts, Rate, SlotIn,
+        AudioIn, Constant, DelayRead, DelayWrite, Lfo, Math, NodeKind, Plugin, Rate, SlotIn,
     };
+    use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
     const SLOTS: usize = 32;
 
@@ -364,14 +366,14 @@ mod tests {
     fn param_sink(graph: &mut Graph) -> NodeId {
         graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    params: vec![ParamPort {
-                        id: 0,
-                        name: "p".into(),
-                    }],
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    vec![(0, "p".into())],
+                    0,
+                ),
             }),
             [0.0, 0.0],
         )
@@ -389,7 +391,7 @@ mod tests {
         let mut graph = Graph::new();
         let used = graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
         let out = param_sink(&mut graph);
-        graph.connect(used, 0, out, 0);
+        graph.connect_at(used, 0, out, 0);
         // Dropped on the canvas and wired to nothing.
         graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0, 0.0]);
         graph.add(
@@ -450,7 +452,7 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        graph.connect(source, 0, sink, 0);
+        graph.connect_at(source, 0, sink, 0);
         graph.node_mut(sink).unwrap().always_on = true;
 
         let program = compile(&graph, SLOTS).unwrap();
@@ -471,24 +473,27 @@ mod tests {
         );
         let out = param_sink(&mut graph);
         // Wired back to front on purpose: creation order must not matter.
-        graph.connect(sum, 0, out, 0);
-        graph.connect(b, 0, sum, 1);
-        graph.connect(a, 0, sum, 0);
+        graph.connect_at(sum, 0, out, 0);
+        graph.connect_at(b, 0, sum, 1);
+        graph.connect_at(a, 0, sum, 0);
 
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let key = graph.add(
-            NodeKind::KeyParam(crate::KeyParam {
-                mode: crate::KeyParamMode::Select,
-                keys: vec![24, 25, 26],
-                values: vec![0.0, 0.0, 0.75],
-                mute_keys: false,
-            }),
+            NodeKind::KeyParam(crate::KeyParam::new(
+                crate::KeyParamMode::Select,
+                (vec![24, 25, 26]).into_iter().zip(
+                    (vec![0.0, 0.0, 0.75])
+                        .into_iter()
+                        .chain(std::iter::repeat(0.0)),
+                ),
+                false,
+            )),
             [0.0, 0.0],
         );
-        graph.connect(notes, 0, key, 0);
-        graph.connect(sum, 0, key, 1);
-        graph.connect(b, 0, key, 2);
-        graph.connect(key, 0, out, 0);
+        graph.connect_at(notes, 0, key, 0);
+        graph.connect_at(sum, 0, key, 1);
+        graph.connect_at(b, 0, key, 2);
+        graph.connect_at(key, 0, out, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(program.custom_params.len(), 1);
@@ -525,9 +530,9 @@ mod tests {
             [0.0, 0.0],
         );
         let out = param_sink(&mut graph);
-        graph.connect(x, 0, y, 0);
-        graph.connect(y, 0, x, 0);
-        graph.connect(y, 0, out, 0);
+        graph.connect_at(x, 0, y, 0);
+        graph.connect_at(y, 0, x, 0);
+        graph.connect_at(y, 0, out, 0);
 
         assert!(matches!(
             compile(&graph, SLOTS),
@@ -540,7 +545,7 @@ mod tests {
         let mut graph = Graph::new();
         let read = graph.add(NodeKind::SlotIn(SlotIn { slot: 99 }), [0.0, 0.0]);
         let out = param_sink(&mut graph);
-        graph.connect(read, 0, out, 0);
+        graph.connect_at(read, 0, out, 0);
         assert!(matches!(
             compile(&graph, SLOTS),
             Err(CompileError::BadSlot { .. })
@@ -560,10 +565,10 @@ mod tests {
                 }),
                 [0.0, 0.0],
             );
-            graph.connect(last, 0, next, 0);
+            graph.connect_at(last, 0, next, 0);
             last = next;
         }
-        graph.connect(last, 0, out, 0);
+        graph.connect_at(last, 0, out, 0);
         assert!(matches!(
             compile(&graph, SLOTS),
             Err(CompileError::TooLarge { .. })
@@ -602,9 +607,9 @@ mod tests {
         );
         let out = param_sink(&mut graph);
 
-        graph.connect(read, 0, scale, 0);
-        graph.connect(scale, 0, write, 0);
-        graph.connect(scale, 0, out, 0);
+        graph.connect_at(read, 0, scale, 0);
+        graph.connect_at(scale, 0, write, 0);
+        graph.connect_at(scale, 0, out, 0);
 
         let program = compile(&graph, SLOTS).expect("a delay is a graph cut, not an edge");
         assert_eq!(program.param_lines.nodes, vec![write]);
@@ -646,8 +651,8 @@ mod tests {
             [0.0, 0.0],
         );
         let out = param_sink(&mut graph);
-        graph.connect(source, 0, write, 0);
-        graph.connect(read, 0, out, 0);
+        graph.connect_at(source, 0, write, 0);
+        graph.connect_at(read, 0, out, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let last = program.ops.last().expect("something was emitted");
@@ -712,10 +717,8 @@ mod tests {
         );
         let out = param_sink(&mut graph);
         graph.links.push(crate::graph::Link {
-            from: audio,
-            from_port: 0,
-            to: out,
-            to_port: 0,
+            from: crate::Endpoint::new(audio, crate::PortKey::Fixed(0)),
+            to: crate::Endpoint::new(out, graph.node(out).unwrap().kind.input_ports()[0].key),
         });
         assert!(matches!(
             compile(&graph, SLOTS),

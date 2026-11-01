@@ -7,16 +7,47 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RowId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PortKey {
+    Fixed(u16),
+    Row { id: RowId, role: u16 },
+}
+
+impl PortKey {
+    pub const fn row(id: RowId, role: u16) -> Self {
+        Self::Row { id, role }
+    }
+}
+
+pub(crate) fn next_row(next: &mut u32) -> Option<RowId> {
+    let following = next.checked_add(1)?;
+    let id = RowId(*next);
+    *next = following;
+    Some(id)
+}
+
 /// The data type carried across a connection between ports.
 ///
 /// Connections are only valid between ports of matching types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PortType {
     /// A scalar parameter value, evaluated once a parameter row.
+    #[serde(rename = "Param")]
     Param,
     /// Audio, `channels` wide.
-    Audio { channels: u16 },
+    #[serde(rename = "Audio")]
+    Audio {
+        #[serde(rename = "channels")]
+        channels: u16,
+    },
     /// Note events.
+    #[serde(rename = "Note")]
     Note,
 }
 
@@ -55,6 +86,7 @@ pub enum Remove {
 /// One socket on a node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Port {
+    pub key: PortKey,
     pub name: Cow<'static, str>,
     pub ty: PortType,
     /// Whether this is an auxiliary input (e.g. sidechain) rather than the main signal path.
@@ -69,8 +101,9 @@ pub struct Port {
 }
 
 impl Port {
-    pub(crate) fn new(name: impl Into<Cow<'static, str>>, ty: PortType) -> Port {
+    pub(crate) fn new(key: PortKey, name: impl Into<Cow<'static, str>>, ty: PortType) -> Port {
         Port {
+            key,
             name: name.into(),
             ty,
             aux: false,
@@ -78,8 +111,8 @@ impl Port {
         }
     }
 
-    pub(crate) fn param(name: impl Into<Cow<'static, str>>) -> Port {
-        Port::new(name, PortType::Param)
+    pub(crate) fn param(key: PortKey, name: impl Into<Cow<'static, str>>) -> Port {
+        Port::new(key, name, PortType::Param)
     }
 
     pub(crate) fn aux(self) -> Port {

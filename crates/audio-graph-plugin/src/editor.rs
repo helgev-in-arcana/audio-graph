@@ -44,8 +44,8 @@ use crate::view::View;
 /// Action requested by the UI to be executed after the current frame finishes.
 enum Command {
     EditGraph(u64, GraphEdit),
-    OpenSub(usize),
-    CloseSub(usize),
+    OpenSub(u64, audio_graph_engine::NodeId),
+    CloseSub(u64, audio_graph_engine::NodeId),
     SetQuantum(u32),
     SetResolution(u32),
     /// Load the sub-plugins the project names but could not find, from the
@@ -288,12 +288,12 @@ impl WrapperEditor {
         let mut patch = self.shared.patch();
         let document = patch.document;
         for message in patch.notifications.messages().filter(|message| {
-            patch.restore_error.as_deref() != Some(*message)
+            patch.restore_error() != Some(*message)
                 && patch.compile_error.as_deref() != Some(*message)
         }) {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        if let Some(error) = &patch.restore_error {
+        if let Some(error) = patch.restore_error() {
             ui.heading("Saved graph could not be opened");
             ui.label(error);
             ui.label("The saved data is preserved. Load a compatible preset or replace it with a new graph.");
@@ -307,8 +307,11 @@ impl WrapperEditor {
         // and needs no particular thread. What must not happen inline is the
         // *consequence* of an edit — see `GraphEdit::Publish`.
         let touched = self.shared.touched().snapshot();
-        let sockets = self.shared.live_sockets();
+        let sockets = self.shared.live_sockets(document);
         let context = GraphContext {
+            epoch: document,
+            instances_by_node: &self.view.instances_by_node,
+            plugin_names: &self.view.plugin_names,
             plugins: &self.entries,
             instances: &self.view.instances,
             free_instance: self.view.free_instance,
@@ -323,7 +326,9 @@ impl WrapperEditor {
             touched: &touched,
         };
 
-        let changed = self.graph_ui.ui(ui, &mut patch.graph, &context);
+        let changed = patch
+            .edit_graph(|graph| self.graph_ui.ui(ui, graph, &context))
+            .unwrap_or(false);
         drop(patch);
 
         // Anything the canvas could not do itself: loading a plugin, opening a
@@ -331,8 +336,8 @@ impl WrapperEditor {
         for action in self.graph_ui.take_actions() {
             self.commands.push(match action {
                 crate::graph_ui::GraphAction::Edit(edit) => Command::EditGraph(document, edit),
-                crate::graph_ui::GraphAction::OpenSubEditor(i) => Command::OpenSub(i),
-                crate::graph_ui::GraphAction::CloseSubEditor(i) => Command::CloseSub(i),
+                crate::graph_ui::GraphAction::OpenSubEditor(i) => Command::OpenSub(document, i),
+                crate::graph_ui::GraphAction::CloseSubEditor(i) => Command::CloseSub(document, i),
                 // Not a command: writing the config touches no window and
                 // dispatches no message, so it is safe inline for the same
                 // reason the folders window is.
@@ -633,18 +638,15 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
                 Ok(found) => status.set(format!("found {found} missing plugin(s)")),
                 Err(error) => status.set(format!("missing plugins: {error}")),
             },
-            Command::OpenSub(instance) => {
-                let result = shared
-                    .main()
-                    .host
-                    .open_editor(instance, owner as *mut std::ffi::c_void);
+            Command::OpenSub(epoch, node) => {
+                let result = shared.open_child_editor(epoch, node, owner);
                 match result {
                     Ok(()) => status.set("plugin GUI open"),
                     Err(e) => status.set(format!("open GUI: {e}")),
                 }
             }
-            Command::CloseSub(instance) => {
-                shared.main().host.close_editor(instance);
+            Command::CloseSub(epoch, node) => {
+                shared.close_child_editor(epoch, node);
                 status.set("plugin GUI closed");
             }
         }

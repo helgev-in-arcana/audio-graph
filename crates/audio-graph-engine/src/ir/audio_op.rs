@@ -282,14 +282,18 @@ pub enum AudioMathOp {
     /// offset in leaves behind, and what eats headroom and thumps on the next
     /// gate.
     #[default]
+    #[serde(rename = "RemoveDc")]
     RemoveDc,
     /// Flip the polarity.
+    #[serde(rename = "Invert")]
     Invert,
     /// The magnitude of each sample: full-wave rectification.
+    #[serde(rename = "Rectify")]
     Rectify,
     /// `a × b`, sample by sample: ring modulation. With nothing wired to `b`,
     /// `a` passes unchanged rather than going silent — an unwired modulator
     /// is not a modulator of zero.
+    #[serde(rename = "Multiply")]
     Multiply,
 }
 

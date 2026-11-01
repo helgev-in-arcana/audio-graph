@@ -7,31 +7,48 @@ use crate::ir::AudioOp;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Audio arriving from the DAW on one of the wrapper's own input buses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioIn {
+    #[serde(rename = "bus")]
     pub bus: usize,
+    #[serde(rename = "channels")]
     pub channels: u16,
 }
 
 /// Audio leaving for the DAW on one of the wrapper's own output buses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioOut {
+    #[serde(rename = "bus")]
     pub bus: usize,
+    #[serde(rename = "channels")]
     pub channels: u16,
 }
 
 /// Constructs a port for an audio bus, marking non-zero bus indices as auxiliary ports.
 fn bus_port(name: &'static str, bus: usize, channels: u16) -> Port {
-    let port = Port::new(name, PortType::Audio { channels });
+    let port = Port::new(PortKey::Fixed(0), name, PortType::Audio { channels });
     if bus == 0 { port } else { port.aux() }
 }
 
 // Audio nodes emit audio processing operations without allocating parameter registers.
 // The audio pass walks the same topological order as the parameter pass and emits
 // their half.
+
+crate::nodes::persistence::impl_codec!(AudioIn);
+
+impl AudioIn {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x70a586257a694a10a3c443e42a66961f);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
 
 impl Node for AudioIn {
     fn title(&self) -> String {
@@ -93,6 +110,17 @@ fn bus_control(ui: &mut egui::Ui, bus: &mut usize) -> bool {
         ui.weak(if *bus == 0 { "main" } else { "sidechain" });
     });
     changed
+}
+
+crate::nodes::persistence::impl_codec!(AudioOut);
+
+impl AudioOut {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x187ebac14ae54189894694493f77c92a);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for AudioOut {

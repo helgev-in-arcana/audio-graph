@@ -1,0 +1,33 @@
+{
+  "type_uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee",
+  "data_version": 1,
+  "data": {
+    "keys": {
+      "mode": "Hold",
+      "rows": [
+        {
+          "key": 24,
+          "step": {
+            "num": 1,
+            "den": 4,
+            "triplet": false
+          }
+        },
+        {
+          "key": 25,
+          "step": {
+            "num": 1,
+            "den": 8,
+            "triplet": true
+          }
+        }
+      ],
+      "stop_key": 23,
+      "share": {
+        "first": 1,
+        "second": 2
+      }
+    },
+    "mute_keys": true
+  }
+}

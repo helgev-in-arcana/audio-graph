@@ -35,7 +35,14 @@ fn prepared(name: &str) -> Wrapper {
 
 fn gain(json: &str) -> f64 {
     let state: WrapperState = serde_json::from_str(json).unwrap();
-    let bytes = state.instances()[0].state_bytes().unwrap();
+    let node = state
+        .graph
+        .nodes
+        .iter()
+        .find(|node| node.type_uuid == audio_graph_engine::Plugin::TYPE_ID)
+        .unwrap();
+    let encoded = node.data["state"].as_str().unwrap();
+    let bytes = audio_graph_plugin::base64_decode(encoded).unwrap();
     f64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
@@ -91,9 +98,7 @@ fn native_save_captures_a_child_gui_edit() {
         let wrapper = prepared(&format!("state-contract-child-{}", format.tag()));
         wrapper
             .shared()
-            .main()
-            .host
-            .bind_slot(0, 0, ParamId(5))
+            .bind_slot(wrapper.shared().child_instances()[0].0, 0, ParamId(5))
             .unwrap();
         wrapper.store_state();
         let inner = wrapper.wrapper_params().state.current();
@@ -119,13 +124,15 @@ fn native_save_captures_a_child_gui_edit() {
             max_block_size: 64,
             input_channels: 2,
             output_channels: 2,
+            aux_inputs: plugin_host::AuxBuses::new(&[2]),
             offline: true,
             ..Default::default()
         };
         let mut processor = outer_plugin.activate(config).unwrap();
-        let input = [0.0; 128];
+        let input = [0.0; 256];
         let mut output = [0.0; 128];
-        let mut buffers = AudioBuffers::new(&input, &mut output, 2, 2, 64, BufferLayout::Planar);
+        let mut buffers = AudioBuffers::new(&input, &mut output, 4, 2, 64, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
         assert_ne!(
             processor.process(
                 &mut buffers,
@@ -135,7 +142,10 @@ fn native_save_captures_a_child_gui_edit() {
             ),
             ProcessStatus::Error
         );
-        assert_eq!(gain(&unpack(format, &outer_plugin.save_state().unwrap())), 1.0);
+        assert_eq!(
+            gain(&unpack(format, &outer_plugin.save_state().unwrap())),
+            1.0
+        );
         assert_ne!(
             processor.process(
                 &mut buffers,
@@ -207,4 +217,30 @@ fn native_capture_failure_preserves_the_previous_chunk() {
         .unwrap();
     assert_eq!(gain(&field(params.serialize_fields())), 1.0);
     assert_eq!(gain(&field(params.serialize_fields())), 2.0);
+}
+
+/// An unencodable edit cannot overwrite the last complete persisted document.
+#[test]
+fn serialization_failure_keeps_the_last_good_cache() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let wrapper = prepared("state-contract-invalid-edit");
+    let baseline = wrapper.wrapper_params().state.current();
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            graph.add(
+                audio_graph_engine::NodeKind::Constant(audio_graph_engine::Constant {
+                    value: f64::NAN,
+                }),
+                [0.0; 2],
+            )
+        })
+        .unwrap();
+    assert_eq!(field(wrapper.wrapper_params().serialize_fields()), baseline);
+    assert!(
+        wrapper
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::State)
+            .is_some()
+    );
 }

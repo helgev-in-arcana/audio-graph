@@ -1,0 +1,18 @@
+{
+  "type_uuid": "473a615e-4d3c-41df-ad8d-34b029cb502e",
+  "data_version": 1,
+  "data": {
+    "first_band": 0,
+    "bands": [
+      {
+        "id": 1,
+        "high": 64
+      },
+      {
+        "id": 2,
+        "high": 48
+      }
+    ],
+    "next_row_id": 3
+  }
+}

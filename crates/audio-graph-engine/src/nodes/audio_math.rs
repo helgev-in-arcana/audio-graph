@@ -5,11 +5,7 @@ use crate::ir::{AudioMathOp, AudioOp, Buf};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo};
-use crate::port::{Port, PortType};
-
-fn stereo() -> u16 {
-    2
-}
+use crate::port::{Port, PortKey, PortType};
 
 /// A sample-by-sample operation on an audio signal: taking out a DC offset,
 /// flipping the polarity, rectifying, or multiplying by a second signal.
@@ -23,12 +19,15 @@ fn stereo() -> u16 {
 /// A socket that came and went with the op would take its link with it on
 /// every trip through the dropdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioMath {
-    #[serde(default = "stereo")]
+    #[serde(rename = "channels")]
     pub channels: u16,
-    #[serde(default)]
+    #[serde(rename = "op")]
     pub op: AudioMathOp,
 }
+
+crate::nodes::persistence::impl_codec!(AudioMath);
 
 impl AudioMath {
     fn ty(&self) -> PortType {
@@ -38,17 +37,29 @@ impl AudioMath {
     }
 }
 
+impl AudioMath {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xa78e0350d21249179ee32941850b67fb);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for AudioMath {
     fn title(&self) -> String {
         format!("Audio {}", self.op.label())
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("in", self.ty()), Port::new("by", self.ty()).aux()]
+        vec![
+            Port::new(PortKey::Fixed(0), "in", self.ty()),
+            Port::new(PortKey::Fixed(1), "by", self.ty()).aux(),
+        ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", self.ty())]
+        vec![Port::new(PortKey::Fixed(0), "out", self.ty())]
     }
 
     fn compile_audio(&self, cx: &mut AudioCx) -> Result<(), CompileError> {

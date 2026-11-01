@@ -20,8 +20,8 @@ binary, using nice-plug for the wrapper and nice-plug-egui for its editor.
 - Owning the state split between the main thread and the audio thread, and
   handing each compiled program to the engine's `ProgramPublisher` for
   preparation and publication.
-- The wrapper's saved document, with the adapter's and the engine's states
-  nested inside it.
+- The authoritative document: graph settings, persistent bindings, hosted-plugin
+  references and state. Native instance indices are derived from node identities.
 - The main-thread tick that keeps sub-plugins alive whether or not any window is
   open.
 
@@ -45,7 +45,8 @@ Graph replacement and loading a saved document are main-thread operations.
 
 ## Not this crate's job
 
-- **Hosting mechanics.** Loading, binding, latency, nesting: `subhost-adapter`.
+- **Hosting mechanics.** Native loading, runtime parameter targets, latency and
+  processor lifetime: `subhost-adapter`. Persistent ownership belongs here.
 - **Graph semantics.** Nodes, compilation, evaluation: `audio-graph-engine`.
 - **Anything format-specific.** No VST3 or CLAP type appears here.
 
@@ -53,8 +54,7 @@ Graph replacement and loading a saved document are main-thread operations.
 
 - **What you hear is what is drawn.** There is no implicit pass-through and no
   implicit "through the loaded plugin" route. A new instance gets a real patch —
-  input wired to output — and an empty canvas is silence. A patch saved when
-  those implicit routes existed is migrated to the graph it was really running.
+  input wired to output — and an empty canvas is silence.
 - **The audio thread is never made to wait for the editor.** State is split by
   how often it is touched: main-thread-only state takes no lock, the live
   processors sit behind a mutex the audio thread only ever *tries*, and the
@@ -75,11 +75,15 @@ Graph replacement and loading a saved document are main-thread operations.
 - **An unreadable document remains intact.** A document that cannot be decoded
   is retained, playback is silent, and the editor offers an explicit new-graph
   action. Loading a readable preset also resumes normal operation.
-- **An unknown node does not make the whole document unreadable.** Its saved
-  representation and connections remain in the graph, but it does not execute.
-  Readable routes can still run. A warning identifies unreadable nodes and
-  documents written by a newer release; unknown fields on otherwise readable
-  nodes are not guaranteed to survive saving through an older build.
+- **Unsupported data is never silently normalized.** Unknown type UUIDs,
+  future document or node versions, duplicate JSON keys and unknown fields retain
+  the original document without editing, compilation or child loading.
+- **A successful native snapshot updates an existing document.** Missing or
+  failed children keep their last state. Snapshot application checks document
+  epoch/revision and native instance identity before updating a whole batch.
+- **Save capture respects the native owner thread.** Native CLAP/VST3 save
+  callbacks capture current child state; non-owner and reentrant calls use the
+  committed cache. A newly received preset takes precedence over older capture.
 - **Capacity loss is visible.** Dropped note events and voices cut off at the
   live-note limit are counted and reported through the editor's notifications.
 

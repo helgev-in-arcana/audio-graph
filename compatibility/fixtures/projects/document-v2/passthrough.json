@@ -1,0 +1,187 @@
+{
+  "version": 2,
+  "written_by": "0.2.0",
+  "settings": {
+    "sub_block": 32,
+    "param_resolution": 32
+  },
+  "slots": [
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    }
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "pos": [
+          60,
+          80
+        ],
+        "always_on": false,
+        "type_uuid": "70a58625-7a69-4a10-a3c4-43e42a66961f",
+        "data_version": 1,
+        "data": {
+          "bus": 0,
+          "channels": 2
+        }
+      },
+      {
+        "id": 1,
+        "pos": [
+          360,
+          80
+        ],
+        "always_on": false,
+        "type_uuid": "187ebac1-4ae5-4189-8946-94493f77c92a",
+        "data_version": 1,
+        "data": {
+          "bus": 0,
+          "channels": 2
+        }
+      }
+    ],
+    "links": [
+      {
+        "from": {
+          "node": 0,
+          "port": {
+            "fixed": 0
+          }
+        },
+        "to": {
+          "node": 1,
+          "port": {
+            "fixed": 0
+          }
+        }
+      }
+    ],
+    "next_node_id": 2
+  }
+}

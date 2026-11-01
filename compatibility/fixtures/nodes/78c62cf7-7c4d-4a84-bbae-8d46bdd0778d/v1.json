@@ -1,0 +1,14 @@
+{
+  "type_uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d",
+  "data_version": 1,
+  "data": {
+    "line": 7,
+    "ty": {
+      "Audio": {
+        "channels": 2
+      }
+    },
+    "max_time": 2.0,
+    "time": 0.25
+  }
+}

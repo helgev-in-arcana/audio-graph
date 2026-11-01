@@ -4,15 +4,17 @@ use crate::ir::{ALL_CHANNELS, ALL_CONTROLLERS};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Which way a list reads: the things named, or everything but them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FilterMode {
     /// Only what is named gets through.
     #[default]
+    #[serde(rename = "Keep")]
     Keep,
     /// Everything except what is named.
+    #[serde(rename = "Drop")]
     Drop,
 }
 
@@ -29,12 +31,17 @@ pub enum FilterMode {
 /// empty list passes everything, so a freshly placed node is inert until the
 /// user says what they meant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteFilter {
     /// MIDI channels named, `0..16`.
+    #[serde(rename = "channels")]
     pub channels: Vec<u8>,
+    #[serde(rename = "channel_mode")]
     pub channel_mode: FilterMode,
     /// Controller numbers named, `0..128`.
+    #[serde(rename = "controllers")]
     pub controllers: Vec<u8>,
+    #[serde(rename = "controller_mode")]
     pub controller_mode: FilterMode,
 }
 
@@ -69,17 +76,28 @@ fn mask<const N: u32>(named: &[u8], mode: FilterMode) -> u128 {
     }
 }
 
+crate::nodes::persistence::impl_codec!(NoteFilter);
+
+impl NoteFilter {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x6da996563f474a6887a07eccdcf009e5);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for NoteFilter {
     fn title(&self) -> String {
         "MIDI Filter".into()
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     fn note_passthrough(&self, port: u8) -> Option<u8> {

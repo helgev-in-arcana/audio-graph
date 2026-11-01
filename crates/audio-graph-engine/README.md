@@ -67,9 +67,11 @@ node controls, and `node_style`. A canvas applies `node_style` before scaling
 for zoom so the controls fit `NODE_WIDTH`; the crate does not create a window.
 Live socket values are supplied by the embedding editor through `NodeUi`.
 
-The saved `Graph` preserves unknown nodes and connections. Compilation excludes
-unreadable nodes and their connected routes without deleting their saved data.
-The embedding product decides how to present the compatibility warning.
+Each node owns a fixed type UUID, a data version, and a strict payload codec.
+The product owns the document envelope and hosted-plugin payload. Unsupported
+node data is reported to that product instead of becoming an executable node.
+Graph links retain stable port keys; compilation resolves them to local indices
+without changing the saved graph. Missing native ports remain recoverable links.
 
 ## Invariants
 

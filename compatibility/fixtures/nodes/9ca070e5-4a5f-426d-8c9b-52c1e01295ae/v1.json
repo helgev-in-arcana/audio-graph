@@ -1,0 +1,13 @@
+{
+  "type_uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae",
+  "data_version": 1,
+  "data": {
+    "seconds": 0.25,
+    "beats": {
+      "num": 1,
+      "den": 2,
+      "triplet": false
+    },
+    "sync": true
+  }
+}

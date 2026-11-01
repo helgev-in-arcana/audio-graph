@@ -6,7 +6,7 @@ use crate::ir::{Op, Operand, ParamBindings, ParamKernel};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo, decimals, fallback, key_control};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType, RowId, next_row};
 
 /// How many values one key parameter may choose between. A `Mix`'s ceiling, for
 /// a `Mix`'s reason: past it the node is a wall of sockets.
@@ -17,10 +17,12 @@ const MAX_VALUES: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyParamMode {
     /// The last key struck picks its own value. A bank of switches.
+    #[serde(rename = "Select")]
     Select,
     /// One key — the first value's — moving on to the next value each time it
     /// is struck, and round to the first again at the end. With two values that
     /// is a plain toggle, and it costs one key instead of two.
+    #[serde(rename = "Toggle")]
     Toggle,
 }
 
@@ -62,18 +64,58 @@ impl KeyParamMode {
 /// the value and plays. The picking keys are taken out of that stream by
 /// default (`mute_keys`), note-on and note-off alike.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyParam {
+    #[serde(rename = "mode")]
     pub mode: KeyParamMode,
-    /// One key per value, in socket order.
-    pub keys: Vec<u8>,
-    /// The number each value socket falls back to while it is unwired.
-    /// Missing entries are 0.0.
-    #[serde(default)]
-    pub values: Vec<f64>,
-    /// Whether the picking keys are taken out of the stream leaving the notes
-    /// output. Defaulted so an older patch reads as muted, like a fresh node.
-    #[serde(default = "muted")]
+    #[serde(rename = "rows")]
+    pub rows: Vec<ValueRow>,
+    #[serde(rename = "mute_keys")]
     pub mute_keys: bool,
+    #[serde(rename = "next_row_id")]
+    pub next_row_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueRow {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "key")]
+    pub key: u8,
+    #[serde(rename = "value")]
+    pub value: f64,
+}
+
+crate::nodes::persistence::impl_codec!(KeyParam, |node: &KeyParam| {
+    crate::nodes::persistence::validate_row_ids(
+        node.next_row_id,
+        node.rows.iter().map(|row| row.id),
+    )
+});
+
+impl KeyParam {
+    pub fn new(
+        mode: KeyParamMode,
+        values: impl IntoIterator<Item = (u8, f64)>,
+        mute_keys: bool,
+    ) -> Self {
+        let rows: Vec<_> = values
+            .into_iter()
+            .enumerate()
+            .map(|(id, (key, value))| ValueRow {
+                id: RowId(u32::try_from(id).expect("row identities exhausted")),
+                key,
+                value,
+            })
+            .collect();
+        Self {
+            mode,
+            next_row_id: u32::try_from(rows.len()).expect("row identities exhausted"),
+            rows,
+            mute_keys,
+        }
+    }
 }
 
 /// The output socket the note stream leaves by; the parameter is output 0.
@@ -115,27 +157,39 @@ impl ParamKernel for KeyParamKernel {
     }
 }
 
+impl KeyParam {
+    /// Persists independently of Rust type names and editor labels.
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xde870b7fc0404aca92d5de5df26feab8);
+
+    /// The initial payload contract has no predecessor migration.
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for KeyParam {
     fn title(&self) -> String {
         "Key Param Select".into()
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        let mut out = vec![Port::new("notes", PortType::Note)];
-        for i in 0..self.keys.len() {
-            let port = Port::param(format!("value {}", i + 1));
+        let mut out = vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)];
+        for i in 0..self.rows.len() {
+            let port = Port::param(PortKey::row(self.rows[i].id, 0), format!("value {}", i + 1));
             // The last value keeps its button greyed rather than losing it: a
             // switch with one position is a constant, and the node would have
             // nothing to say.
             #[cfg(feature = "ui")]
-            let port = port.removable(self.keys.len() > 1);
+            let port = port.removable(self.rows.len() > 1);
             out.push(port);
         }
         out
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out"), Port::new("notes", PortType::Note)]
+        vec![
+            Port::param(PortKey::Fixed(0), "out"),
+            Port::new(PortKey::Fixed(1), "notes", PortType::Note),
+        ]
     }
 
     /// The notes port hands on whatever came in.
@@ -149,20 +203,20 @@ impl Node for KeyParam {
         if !self.mute_keys || port != NOTES_OUT {
             return 0;
         }
-        self.keys
+        self.rows
             .iter()
-            .filter(|&&key| key < 128)
-            .fold(0u128, |mask, &key| mask | (1u128 << key))
+            .filter(|row| row.key < 128)
+            .fold(0u128, |mask, row| mask | (1u128 << row.key))
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
         // Each value, as a register or as the number on its row.
         let value = |cx: &ParamCx, index: usize| match cx.input(KeyParam::value_port(index)) {
             Some(reg) => Operand::Reg(reg),
-            None => Operand::Value(self.values.get(index).copied().unwrap_or(0.0)),
+            None => Operand::Value(self.rows.get(index).map_or(0.0, |row| row.value)),
         };
 
-        if self.keys.is_empty() {
+        if self.rows.is_empty() {
             // Nothing to choose between. Reading as zero is what every other
             // empty parameter socket does.
             let out = cx.zero()?;
@@ -171,7 +225,7 @@ impl Node for KeyParam {
         }
         if let Some(buf) = cx.note_source_of(0) {
             let inputs: Box<[Operand]> =
-                (0..self.keys.len()).map(|index| value(cx, index)).collect();
+                (0..self.rows.len()).map(|index| value(cx, index)).collect();
             let state = cx.latch()?;
             let out = cx.alloc()?;
             // A sole wired value keeps its source's row schedule even when
@@ -183,7 +237,7 @@ impl Node for KeyParam {
             cx.emit_custom(
                 KeyParamKernel {
                     mode: self.mode,
-                    keys: self.keys.clone().into_boxed_slice(),
+                    keys: self.rows.iter().map(|row| row.key).collect(),
                 },
                 ParamBindings {
                     inputs,
@@ -240,15 +294,14 @@ impl Node for KeyParam {
         let Some(index) = usize::from(port).checked_sub(1) else {
             return false;
         };
-        if index >= self.keys.len() {
+        if index >= self.rows.len() {
             return false;
         }
-        self.values.resize(self.keys.len(), 0.0);
         let mut changed = fallback(
             ui,
             connected,
             cx.input(port),
-            &mut self.values[index],
+            &mut self.rows[index].value,
             |ui, value| {
                 ui.add(
                     egui::DragValue::new(value)
@@ -262,7 +315,7 @@ impl Node for KeyParam {
         // of that mode — so the rest are greyed rather than hidden, which would
         // make switching modes look like it lost them.
         let live = self.mode != KeyParamMode::Toggle || index == 0;
-        let out = ui.add_enabled_ui(live, |ui| key_control(ui, "", &mut self.keys[index]));
+        let out = ui.add_enabled_ui(live, |ui| key_control(ui, "", &mut self.rows[index].key));
         if !live {
             out.response
                 .on_hover_text("Toggle moves on from one key — the first value's");
@@ -273,36 +326,32 @@ impl Node for KeyParam {
 
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        (self.keys.len() < MAX_VALUES).then_some("another value")
+        (self.rows.len() < MAX_VALUES).then_some("another value")
     }
 
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {
         // A semitone up from the last: a bank of key switches is a run of
         // adjacent keys far more often than it is not.
-        let next = self.keys.last().map_or(24, |k| k.saturating_add(1));
-        self.keys.push(next);
-        self.values.resize(self.keys.len(), 0.0);
+        let key = self.rows.last().map_or(24, |row| row.key.saturating_add(1));
+        if let Some(id) = next_row(&mut self.next_row_id) {
+            self.rows.push(ValueRow {
+                id,
+                key,
+                value: 0.0,
+            });
+        }
     }
 
-    #[cfg(feature = "ui")]
     fn remove_input(&mut self, port: u8) -> u8 {
         let Some(index) = usize::from(port).checked_sub(1) else {
             return 0;
         };
-        if self.keys.len() <= 1 || index >= self.keys.len() {
+        if self.rows.len() <= 1 || index >= self.rows.len() {
             return 0;
         }
-        self.keys.remove(index);
-        self.values.resize(self.keys.len() + 1, 0.0);
-        self.values.remove(index);
+        self.rows.remove(index);
         1
     }
-}
-
-/// The default for [`KeyParam::mute_keys`]; a function because serde needs one.
-fn muted() -> bool {
-    true
 }
 
 #[cfg(feature = "ui")]
@@ -310,12 +359,7 @@ impl KeyParam {
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, KeyParam)> {
         vec![(
             "Key Param Select",
-            KeyParam {
-                mode: KeyParamMode::Select,
-                keys: vec![24, 25],
-                values: vec![0.0, 1.0],
-                mute_keys: true,
-            },
+            KeyParam::new(KeyParamMode::Select, [(24, 0.0), (25, 1.0)], true),
         )]
     }
 }

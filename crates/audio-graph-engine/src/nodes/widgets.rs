@@ -51,17 +51,19 @@ pub struct InstanceView {
 /// recorded and carried out afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeAction {
-    OpenSubEditor(usize),
-    CloseSubEditor(usize),
-    /// Arm learning on an instance: the next parameter moved in its window
+    OpenSubEditor(crate::NodeId),
+    CloseSubEditor(crate::NodeId),
+    /// Arm learning on a node: the next parameter moved in its window
     /// gets a socket. See [`NodeUi::learning`].
-    Learn(usize),
+    Learn(crate::NodeId),
     StopLearning,
 }
 
 /// The last parameter moved in one sub-plugin's own window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Touch {
+    /// A reused runtime slot must not supply an earlier occupant's edit.
+    pub generation: u64,
     /// Which edit this was, counted across every instance; 0 for an instance
     /// nobody has touched. Compared for change, never for order.
     pub edit: u32,
@@ -75,6 +77,9 @@ pub struct Touch {
 /// that is a node's business, and leaving it out is what keeps this crate from
 /// needing to know what a plugin format is.
 pub struct NodeUi<'a> {
+    pub node: crate::NodeId,
+    pub plugin_name: Option<&'a str>,
+    pub instance: Option<subhost_adapter::InstanceId>,
     /// How many slots the wrapper has, so a slot picker cannot point past the
     /// table.
     pub slot_count: usize,
@@ -102,10 +107,9 @@ pub struct NodeUi<'a> {
     pub instances: &'a [InstanceView],
     /// The last parameter moved in each instance's own window, by instance.
     pub touched: &'a [Touch],
-    /// The instance whose next touched parameter becomes a socket, and the
-    /// [`Touch::edit`] it had when learning was armed — a touch still carrying
-    /// that number happened before the user asked.
-    pub learning: Option<(usize, u32)>,
+    /// The node, runtime occupant generation, and edit seen when learning was armed.
+    /// Replacing a child must not apply an edit belonging to its previous occupant.
+    pub learning: Option<(crate::NodeId, u64, u32)>,
     /// List of requested actions queued for execution by the host wrapper.
     pub actions: Vec<NodeAction>,
 }

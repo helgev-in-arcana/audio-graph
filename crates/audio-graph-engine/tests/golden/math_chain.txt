@@ -96,39 +96,50 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [
         (
             (
                 0,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             0,
         ),
         (
             (
                 1,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             1,
         ),
         (
             (
                 2,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             2,
         ),
         (
             (
                 3,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             3,
         ),
         (
             (
                 4,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             4,
         ),

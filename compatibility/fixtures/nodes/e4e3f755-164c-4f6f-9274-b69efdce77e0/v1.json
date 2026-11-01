@@ -1,0 +1,35 @@
+{
+  "type_uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0",
+  "data_version": 1,
+  "data": {
+    "channels": 2,
+    "keys": {
+      "mode": "Hold",
+      "rows": [
+        {
+          "key": 24,
+          "step": {
+            "num": 1,
+            "den": 4,
+            "triplet": false
+          }
+        },
+        {
+          "key": 25,
+          "step": {
+            "num": 1,
+            "den": 8,
+            "triplet": true
+          }
+        }
+      ],
+      "stop_key": 23,
+      "share": {
+        "first": 1,
+        "second": 2
+      }
+    },
+    "fade_in_ms": 5.0,
+    "fade_out_ms": 5.0
+  }
+}

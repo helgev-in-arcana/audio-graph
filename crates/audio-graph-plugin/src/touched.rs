@@ -6,7 +6,7 @@
 //! thread, CLAP's output events on the audio thread while it is processing —
 //! so the record is a table of atomics that neither side has to lock.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use audio_graph_engine::Touch;
 
@@ -16,47 +16,74 @@ use crate::config::MAX_INSTANCES;
 /// half the number of the edit that set it, so a second touch of the same
 /// parameter is still a new touch.
 pub struct Touched {
-    last: [AtomicU64; MAX_INSTANCES],
+    last: [TouchSlot; MAX_INSTANCES],
     edits: AtomicU32,
 }
 
 impl Default for Touched {
     fn default() -> Self {
         Touched {
-            last: std::array::from_fn(|_| AtomicU64::new(0)),
+            last: std::array::from_fn(|_| TouchSlot::default()),
             edits: AtomicU32::new(0),
         }
     }
 }
 
+#[derive(Default)]
+struct TouchSlot {
+    occupied: AtomicBool,
+    source: AtomicU64,
+    entry: AtomicU64,
+}
+
 impl Touched {
-    /// The user moved parameter `param` of `instance`. Any thread; lock-free.
-    pub fn record(&self, instance: u32, param: u32) {
-        let Some(slot) = self.last.get(instance as usize) else {
+    pub fn record(&self, source: subhost_adapter::InstanceId, param: u32) {
+        let Some(slot) = self.last.get(source.index as usize) else {
             return;
         };
-        // Starts at 1, so an entry of 0 means "never touched". Wrapping after
-        // four billion edits only matters to a learn armed across the wrap.
+        // A touch is UI telemetry. Contention drops a sample rather than delaying
+        // audio or pairing one native occupant with another occupant's edit.
+        if slot
+            .occupied
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
         let edit = self
             .edits
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
             .max(1);
-        slot.store(
+        slot.source.store(source.generation, Ordering::Relaxed);
+        slot.entry.store(
             (u64::from(edit) << 32) | u64::from(param),
             Ordering::Relaxed,
         );
+        slot.occupied.store(false, Ordering::Release);
     }
-
-    /// Every instance's last touch, for the editor to draw from.
     pub fn snapshot(&self) -> Vec<Touch> {
         self.last
             .iter()
             .map(|slot| {
-                let entry = slot.load(Ordering::Relaxed);
+                if slot
+                    .occupied
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return Touch {
+                        edit: 0,
+                        param: 0,
+                        generation: 0,
+                    };
+                }
+                let generation = slot.source.load(Ordering::Relaxed);
+                let entry = slot.entry.load(Ordering::Relaxed);
+                slot.occupied.store(false, Ordering::Release);
                 Touch {
                     edit: (entry >> 32) as u32,
                     param: entry as u32,
+                    generation,
                 }
             })
             .collect()
@@ -73,12 +100,30 @@ mod tests {
     fn each_touch_is_new_even_on_the_same_parameter() {
         let touched = Touched::default();
         assert_eq!(touched.snapshot()[1].edit, 0, "never touched");
-        touched.record(1, 7);
+        touched.record(
+            subhost_adapter::InstanceId {
+                index: 1,
+                generation: 7,
+            },
+            7,
+        );
         let first = touched.snapshot()[1];
-        touched.record(1, 7);
+        touched.record(
+            subhost_adapter::InstanceId {
+                index: 1,
+                generation: 7,
+            },
+            7,
+        );
         let second = touched.snapshot()[1];
         assert_eq!((first.param, second.param), (7, 7));
         assert!(second.edit > first.edit);
-        touched.record(MAX_INSTANCES as u32, 3);
+        touched.record(
+            subhost_adapter::InstanceId {
+                index: MAX_INSTANCES as u32,
+                generation: 1,
+            },
+            3,
+        );
     }
 }

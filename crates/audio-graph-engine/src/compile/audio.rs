@@ -7,8 +7,9 @@
 //! lines up paths of unequal latency, and it decides how often the whole thing
 //! runs.
 
+use super::resolve::ResolvedGraph as Graph;
 use crate::compile::stages::Plan;
-use crate::graph::{Graph, NodeId};
+use crate::graph::NodeId;
 use crate::ir::{AudioOp, CustomAudio, Span};
 use subhost_adapter::InstanceIo;
 
@@ -90,45 +91,33 @@ mod tests {
         }
     }
     use super::*;
-    use crate::compile::compile;
+    use crate::Graph;
     use crate::engine::AudioContext;
     use crate::ir::{AudioOp, NoteOp};
     use crate::nodes::{
         AudioIn, AudioOut, DelayRead, DelayWrite, KeyParam, KeyParamMode, KeySwitch, KeySwitchMode,
-        Mix, NodeKind, NoteGate, NoteMute, Plugin, PluginPorts, SlotIn,
+        Mix, NodeKind, NoteGate, NoteMute, Plugin, SlotIn,
     };
     use crate::port::PortType;
+    use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
     use subhost_adapter::{AudioChunk, AudioInstances, ScheduleView};
 
     const SLOTS: usize = 32;
 
-    fn plugin(graph: &mut Graph, instance: usize, latency: u32) -> NodeId {
+    fn plugin(graph: &mut Graph, latency: u32) -> NodeId {
         graph.add(
             NodeKind::Plugin(Plugin {
-                instance,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    latency,
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2], vec![2], Vec::new(), false, Vec::new(), latency),
             }),
             [0.0, 0.0],
         )
     }
 
     /// A plugin with a main stereo bus and one aux bus of `aux` channels.
-    fn with_sidechain(graph: &mut Graph, instance: usize, aux: u16) -> NodeId {
+    fn with_sidechain(graph: &mut Graph, aux: u16) -> NodeId {
         graph.add(
             NodeKind::Plugin(Plugin {
-                instance,
-                ports: PluginPorts {
-                    audio_in: vec![2, aux],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2, aux], vec![2], Vec::new(), false, Vec::new(), 0),
             }),
             [0.0, 0.0],
         )
@@ -158,12 +147,12 @@ mod tests {
     fn two_plugins_in_series_run_in_order() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let first = plugin(&mut graph, 0, 0);
-        let second = plugin(&mut graph, 1, 0);
+        let first = plugin(&mut graph, 0);
+        let second = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, first, 0);
-        graph.connect(first, 0, second, 0);
-        graph.connect(second, 0, output, 0);
+        graph.connect_at(input, 0, first, 0);
+        graph.connect_at(first, 0, second, 0);
+        graph.connect_at(second, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let order: Vec<u32> = program
@@ -185,12 +174,12 @@ mod tests {
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
         let mut last = input;
-        for i in 0..6 {
-            let node = plugin(&mut graph, i, 0);
-            graph.connect(last, 0, node, 0);
+        for _ in 0..6 {
+            let node = plugin(&mut graph, 0);
+            graph.connect_at(last, 0, node, 0);
             last = node;
         }
-        graph.connect(last, 0, output, 0);
+        graph.connect_at(last, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -208,12 +197,12 @@ mod tests {
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
         let mut last = input;
-        for i in 0..4 {
-            let node = plugin(&mut graph, i, 0);
-            graph.connect(last, 0, node, 0);
+        for _ in 0..4 {
+            let node = plugin(&mut graph, 0);
+            graph.connect_at(last, 0, node, 0);
             last = node;
         }
-        graph.connect(last, 0, output, 0);
+        graph.connect_at(last, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         for op in &program.audio_ops {
@@ -237,19 +226,12 @@ mod tests {
         let output = stereo_out(&mut graph);
         let node = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    // Three buses, as a multi-scene instrument has.
-                    audio_out: vec![2, 2, 2],
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2], vec![2, 2, 2], Vec::new(), false, Vec::new(), 0),
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 1, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 1, output, 0);
 
         let program = compile(&graph, SLOTS).expect("the second bus is routable");
 
@@ -287,15 +269,15 @@ mod tests {
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
         let mut last = input;
-        for i in 0..6 {
-            let node = plugin(&mut graph, i, 0);
-            graph.connect(last, 0, node, 0);
+        for _ in 0..6 {
+            let node = plugin(&mut graph, 0);
+            graph.connect_at(last, 0, node, 0);
             // Each stage also feeds a plugin that goes nowhere.
-            let dangling = plugin(&mut graph, 100 + i, 0);
-            graph.connect(node, 0, dangling, 0);
+            let dangling = plugin(&mut graph, 0);
+            graph.connect_at(node, 0, dangling, 0);
             last = node;
         }
-        graph.connect(last, 0, output, 0);
+        graph.connect_at(last, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -314,20 +296,14 @@ mod tests {
         let output = stereo_out(&mut graph);
         let node = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2, 2],
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2], vec![2, 2], Vec::new(), false, Vec::new(), 0),
             }),
             [0.0, 0.0],
         );
-        let dangling = plugin(&mut graph, 1, 0);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
-        graph.connect(node, 1, dangling, 0);
+        let dangling = plugin(&mut graph, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
+        graph.connect_at(node, 1, dangling, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let buses = program.audio_ops.iter().find_map(|op| match op {
@@ -354,19 +330,12 @@ mod tests {
         let output = stereo_out(&mut graph);
         let node = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2, 2, 2],
-                    // One socket, and it is the third bus.
-                    audio_out_shown: vec![2],
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2], vec![2, 2, 2], vec![2], false, Vec::new(), 0),
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).expect("a pointed socket is routable");
 
@@ -395,9 +364,9 @@ mod tests {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        let node = plugin(&mut graph, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -413,24 +382,20 @@ mod tests {
     /// A link from a socket the node does not have. `connect` cannot make one,
     /// so this is a hand-edited or future-versioned patch.
     #[test]
-    fn a_link_from_an_output_bus_the_plugin_does_not_have_is_refused() {
+    fn a_missing_output_is_retained_without_running_its_route() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
-        graph.connect(input, 0, node, 0);
+        let node = plugin(&mut graph, 0);
+        graph.connect_at(input, 0, node, 0);
         graph.links.push(crate::graph::Link {
-            from: node,
-            from_port: 1,
-            to: output,
-            to_port: 0,
+            from: crate::Endpoint::new(node, crate::PortKey::Fixed(999)),
+            to: crate::Endpoint::new(output, crate::PortKey::Fixed(0)),
         });
 
-        let error = compile(&graph, SLOTS).expect_err("there is no second bus");
-        assert!(
-            matches!(error, CompileError::TypeMismatch { .. }),
-            "{error:?}"
-        );
+        let program = compile(&graph, SLOTS).unwrap();
+        assert_eq!(program.unresolved_links().len(), 1);
+        assert_eq!(graph.links.len(), 2);
     }
 
     /// One branch goes through a plugin with latency, the other does not; the
@@ -439,21 +404,14 @@ mod tests {
     fn parallel_paths_of_unequal_latency_are_lined_up() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let slow = plugin(&mut graph, 0, 128);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let slow = plugin(&mut graph, 128);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, slow, 0);
-        graph.connect(slow, 0, mix, 0);
+        graph.connect_at(input, 0, slow, 0);
+        graph.connect_at(slow, 0, mix, 0);
         // The dry branch, straight from the input.
-        graph.connect(input, 0, mix, 2);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(input, 0, mix, 2);
+        graph.connect_at(mix, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let compensations: Vec<u32> = program
@@ -472,22 +430,15 @@ mod tests {
     fn equal_paths_need_no_compensation() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let a = plugin(&mut graph, 0, 64);
-        let b = plugin(&mut graph, 1, 64);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let a = plugin(&mut graph, 64);
+        let b = plugin(&mut graph, 64);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, a, 0);
-        graph.connect(input, 0, b, 0);
-        graph.connect(a, 0, mix, 0);
-        graph.connect(b, 0, mix, 2);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(input, 0, a, 0);
+        graph.connect_at(input, 0, b, 0);
+        graph.connect_at(a, 0, mix, 0);
+        graph.connect_at(b, 0, mix, 2);
+        graph.connect_at(mix, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -530,10 +481,10 @@ mod tests {
         use crate::ir::Chunking;
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
+        let node = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
         assert_eq!(
             grain(&compile(&graph, SLOTS).unwrap()),
             Chunking::WholeBlock
@@ -556,18 +507,11 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(input, 0, mix, 0);
-        graph.connect(read, 0, mix, 2);
-        graph.connect(mix, 0, node, 0);
-        graph.connect(node, 0, write, 0);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+        graph.connect_at(input, 0, mix, 0);
+        graph.connect_at(read, 0, mix, 2);
+        graph.connect_at(mix, 0, node, 0);
+        graph.connect_at(node, 0, write, 0);
 
         assert_eq!(grain(&compile(&graph, SLOTS).unwrap()), Chunking::SubBlock);
     }
@@ -582,30 +526,16 @@ mod tests {
     fn a_loop_does_not_drag_the_rest_of_the_patch_down_with_it() {
         let mut graph = Graph::new();
         let output = stereo_out(&mut graph);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(mix, 0, output, 0);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+        graph.connect_at(mix, 0, output, 0);
 
         // One branch: a synth, wired to nothing that loops.
-        let voice = synth(&mut graph, 0);
-        graph.connect(voice, 0, mix, 0);
+        let voice = synth(&mut graph);
+        graph.connect_at(voice, 0, mix, 0);
 
         // The other: an input through a feedback delay.
         let input = stereo_in(&mut graph);
-        let echo = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let echo = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
                 line: 0,
@@ -622,10 +552,10 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, echo, 0);
-        graph.connect(read, 0, echo, 2);
-        graph.connect(echo, 0, write, 0);
-        graph.connect(echo, 0, mix, 2);
+        graph.connect_at(input, 0, echo, 0);
+        graph.connect_at(read, 0, echo, 2);
+        graph.connect_at(echo, 0, write, 0);
+        graph.connect_at(echo, 0, mix, 2);
 
         let program = compile(&graph, SLOTS).unwrap();
         let fine = fine(&program);
@@ -645,10 +575,10 @@ mod tests {
     fn a_param_loop_leaves_the_audio_grain_alone() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
+        let node = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
@@ -666,7 +596,7 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        graph.connect(read, 0, write, 0);
+        graph.connect_at(read, 0, write, 0);
 
         assert_eq!(
             grain(&compile(&graph, SLOTS).unwrap()),
@@ -688,7 +618,7 @@ mod tests {
         let output = stereo_out(&mut graph);
 
         // Two feedback delays, and a plugin in the middle of the chain.
-        let between = plugin(&mut graph, 0, 0);
+        let between = plugin(&mut graph, 0);
         let loop_at = |graph: &mut Graph, line: u32, from: NodeId| -> NodeId {
             let read = graph.add(
                 NodeKind::DelayRead(DelayRead {
@@ -706,23 +636,16 @@ mod tests {
                 }),
                 [0.0, 0.0],
             );
-            let mix = graph.add(
-                NodeKind::Mix(Mix {
-                    channels: 2,
-                    inputs: 2,
-                    gains: Vec::new(),
-                }),
-                [0.0, 0.0],
-            );
-            graph.connect(from, 0, mix, 0);
-            graph.connect(read, 0, mix, 2);
-            graph.connect(mix, 0, write, 0);
+            let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+            graph.connect_at(from, 0, mix, 0);
+            graph.connect_at(read, 0, mix, 2);
+            graph.connect_at(mix, 0, write, 0);
             mix
         };
         let first = loop_at(&mut graph, 0, input);
-        graph.connect(first, 0, between, 0);
+        graph.connect_at(first, 0, between, 0);
         let second = loop_at(&mut graph, 1, between);
-        graph.connect(second, 0, output, 0);
+        graph.connect_at(second, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -743,17 +666,10 @@ mod tests {
     }
 
     /// A synth node with an instrument's ports.
-    fn synth(graph: &mut Graph, instance: usize) -> NodeId {
+    fn synth(graph: &mut Graph) -> NodeId {
         graph.add(
             NodeKind::Plugin(Plugin {
-                instance,
-                ports: PluginPorts {
-                    audio_in: vec![],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    accepts_notes: true,
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![], vec![2], Vec::new(), true, Vec::new(), 0),
             }),
             [0.0, 0.0],
         )
@@ -836,8 +752,8 @@ mod tests {
     fn an_always_on_plugin_still_gets_its_input() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let analyser = plugin(&mut graph, 0, 0);
-        graph.connect(input, 0, analyser, 0);
+        let analyser = plugin(&mut graph, 0);
+        graph.connect_at(input, 0, analyser, 0);
 
         assert!(
             compile(&graph, SLOTS).unwrap().audio_ops.is_empty(),
@@ -867,11 +783,11 @@ mod tests {
     fn a_wired_instrument_hears_the_daw() {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
         // Port 0 is the notes port: this plugin has no audio inputs.
-        graph.connect(notes, 0, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(matches!(
@@ -887,21 +803,14 @@ mod tests {
     fn an_unwired_instrument_hears_nothing() {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-        let wired = synth(&mut graph, 0);
-        let idle = synth(&mut graph, 1);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let wired = synth(&mut graph);
+        let idle = synth(&mut graph);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, wired, 0);
-        graph.connect(wired, 0, mix, 0);
-        graph.connect(idle, 0, mix, 2);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(notes, 0, wired, 0);
+        graph.connect_at(wired, 0, mix, 0);
+        graph.connect_at(idle, 0, mix, 2);
+        graph.connect_at(mix, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let mut bufs = note_bufs(&program);
@@ -924,12 +833,12 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, gate, 0);
-        graph.connect(control, 0, gate, 1);
-        graph.connect(gate, 0, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, gate, 0);
+        graph.connect_at(control, 0, gate, 1);
+        graph.connect_at(gate, 0, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let chain = only_chain(&program);
@@ -968,12 +877,12 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, first, 0);
-        graph.connect(first, 0, second, 0);
-        graph.connect(second, 0, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, first, 0);
+        graph.connect_at(first, 0, second, 0);
+        graph.connect_at(second, 0, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let chain = only_chain(&program);
@@ -993,30 +902,19 @@ mod tests {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let switch = graph.add(
-            NodeKind::KeySwitch(KeySwitch {
-                keys: vec![24, 25],
-                mode: KeySwitchMode::Select,
-                mute_keys: true,
-            }),
+            NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Select, vec![24, 25], true)),
             [0.0, 0.0],
         );
-        let first = synth(&mut graph, 0);
-        let second = synth(&mut graph, 1);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let first = synth(&mut graph);
+        let second = synth(&mut graph);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, switch, 0);
-        graph.connect(switch, 0, first, 0);
-        graph.connect(switch, 1, second, 0);
-        graph.connect(first, 0, mix, 0);
-        graph.connect(second, 0, mix, 2);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(notes, 0, switch, 0);
+        graph.connect_at(switch, 0, first, 0);
+        graph.connect_at(switch, 1, second, 0);
+        graph.connect_at(first, 0, mix, 0);
+        graph.connect_at(second, 0, mix, 2);
+        graph.connect_at(mix, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(
@@ -1044,18 +942,14 @@ mod tests {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let switch = graph.add(
-            NodeKind::KeySwitch(KeySwitch {
-                keys: vec![24, 25],
-                mode: KeySwitchMode::Select,
-                mute_keys: false,
-            }),
+            NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Select, vec![24, 25], false)),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, switch, 0);
-        graph.connect(switch, 0, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, switch, 0);
+        graph.connect_at(switch, 0, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let chain = only_chain(&program);
@@ -1070,19 +964,20 @@ mod tests {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let key = graph.add(
-            NodeKind::KeyParam(KeyParam {
-                mode: KeyParamMode::Select,
-                keys: vec![24, 25],
-                values: vec![0.0, 1.0],
-                mute_keys: true,
-            }),
+            NodeKind::KeyParam(KeyParam::new(
+                KeyParamMode::Select,
+                (vec![24, 25])
+                    .into_iter()
+                    .zip((vec![0.0, 1.0]).into_iter().chain(std::iter::repeat(0.0))),
+                true,
+            )),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, key, 0);
-        graph.connect(key, 1, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, key, 0);
+        graph.connect_at(key, 1, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(
@@ -1099,19 +994,20 @@ mod tests {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let key = graph.add(
-            NodeKind::KeyParam(KeyParam {
-                mode: KeyParamMode::Select,
-                keys: vec![24, 25],
-                values: vec![0.0, 1.0],
-                mute_keys: false,
-            }),
+            NodeKind::KeyParam(KeyParam::new(
+                KeyParamMode::Select,
+                (vec![24, 25])
+                    .into_iter()
+                    .zip((vec![0.0, 1.0]).into_iter().chain(std::iter::repeat(0.0))),
+                false,
+            )),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, key, 0);
-        graph.connect(key, 1, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, key, 0);
+        graph.connect_at(key, 1, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(matches!(
@@ -1138,12 +1034,12 @@ mod tests {
             NodeKind::NoteMute(NoteMute { keys: vec![24, 26] }),
             [0.0, 0.0],
         );
-        let synth = synth(&mut graph, 0);
+        let synth = synth(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, gate, 0);
-        graph.connect(gate, 0, mute, 0);
-        graph.connect(mute, 0, synth, 0);
-        graph.connect(synth, 0, output, 0);
+        graph.connect_at(notes, 0, gate, 0);
+        graph.connect_at(gate, 0, mute, 0);
+        graph.connect_at(mute, 0, synth, 0);
+        graph.connect_at(synth, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         let chain = only_chain(&program);
@@ -1166,22 +1062,15 @@ mod tests {
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let node = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    accepts_notes: true,
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![2], vec![2], Vec::new(), true, Vec::new(), 0),
             }),
             [0.0, 0.0],
         );
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
+        graph.connect_at(input, 0, node, 0);
         // Port 1 is the notes port: port 0 is the audio input.
-        graph.connect(notes, 0, node, 1);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(notes, 0, node, 1);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(
@@ -1197,10 +1086,10 @@ mod tests {
     fn a_plugin_that_takes_no_notes_is_never_given_any() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
+        let node = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(note_bufs(&program), vec![(0, None)]);
@@ -1212,14 +1101,14 @@ mod tests {
     fn an_instrument_into_two_effects_routes_notes_only_to_the_instrument() {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-        let synth = synth(&mut graph, 0);
-        let first = plugin(&mut graph, 1, 0);
-        let second = plugin(&mut graph, 2, 0);
+        let synth = synth(&mut graph);
+        let first = plugin(&mut graph, 0);
+        let second = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(notes, 0, synth, 0);
-        graph.connect(synth, 0, first, 0);
-        graph.connect(first, 0, second, 0);
-        graph.connect(second, 0, output, 0);
+        graph.connect_at(notes, 0, synth, 0);
+        graph.connect_at(synth, 0, first, 0);
+        graph.connect_at(first, 0, second, 0);
+        graph.connect_at(second, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(
@@ -1237,10 +1126,10 @@ mod tests {
     fn an_unwired_sidechain_is_not_switched_on() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = with_sidechain(&mut graph, 0, 1);
+        let node = with_sidechain(&mut graph, 1);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(program.instances[0].aux_inputs, Vec::<u16>::new());
@@ -1259,11 +1148,11 @@ mod tests {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let key = stereo_in(&mut graph);
-        let node = with_sidechain(&mut graph, 0, 1);
+        let node = with_sidechain(&mut graph, 1);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(key, 0, node, 1);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(key, 0, node, 1);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(program.instances[0].input_channels, 2);
@@ -1302,11 +1191,11 @@ mod tests {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let key = stereo_in(&mut graph);
-        let node = with_sidechain(&mut graph, 0, 1);
+        let node = with_sidechain(&mut graph, 1);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(key, 0, node, 1);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(key, 0, node, 1);
+        graph.connect_at(node, 0, output, 0);
 
         let mut engine = crate::Engine::new();
         engine.prepare(8, &[2]);
@@ -1338,10 +1227,10 @@ mod tests {
     fn a_mono_source_reaches_both_channels_of_a_stereo_output() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = mono_plugin(&mut graph, 0);
+        let node = mono_plugin(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let mut engine = crate::Engine::new();
         engine.prepare(8, &[2]);
@@ -1370,21 +1259,14 @@ mod tests {
     fn a_mono_source_is_widened_before_a_stereo_mix_sums_it() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = mono_plugin(&mut graph, 0);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let node = mono_plugin(&mut graph);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
+        graph.connect_at(input, 0, node, 0);
         // The mono plugin into the first input, the stereo bus into the second.
-        graph.connect(node, 0, mix, 0);
-        graph.connect(input, 0, mix, 2);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(node, 0, mix, 0);
+        graph.connect_at(input, 0, mix, 2);
+        graph.connect_at(mix, 0, output, 0);
 
         let mut engine = crate::Engine::new();
         engine.prepare(8, &[2]);
@@ -1411,10 +1293,10 @@ mod tests {
     fn a_matching_width_costs_no_conversion() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let node = plugin(&mut graph, 0, 0);
+        let node = plugin(&mut graph, 0);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, node, 0);
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(input, 0, node, 0);
+        graph.connect_at(node, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();
         assert!(
@@ -1433,14 +1315,14 @@ mod tests {
     fn a_round_trip_through_mono_and_back_keeps_its_level() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
-        let first = mono_plugin(&mut graph, 0);
-        let second = mono_plugin(&mut graph, 1);
+        let first = mono_plugin(&mut graph);
+        let second = mono_plugin(&mut graph);
         let output = stereo_out(&mut graph);
-        graph.connect(input, 0, first, 0);
+        graph.connect_at(input, 0, first, 0);
         // Mono out of the first, widened into the second's socket, folded back
         // down for its mono bus.
-        graph.connect(first, 0, second, 0);
-        graph.connect(second, 0, output, 0);
+        graph.connect_at(first, 0, second, 0);
+        graph.connect_at(second, 0, output, 0);
 
         let mut engine = crate::Engine::new();
         engine.prepare(8, &[2]);
@@ -1477,7 +1359,7 @@ mod tests {
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, output, 0);
+        graph.connect_at(input, 0, output, 0);
         assert!(matches!(
             compile(&graph, SLOTS),
             Err(CompileError::TooLarge {
@@ -1488,16 +1370,10 @@ mod tests {
     }
 
     /// A plugin whose main bus is mono in both directions.
-    fn mono_plugin(graph: &mut Graph, instance: usize) -> NodeId {
+    fn mono_plugin(graph: &mut Graph) -> NodeId {
         graph.add(
             NodeKind::Plugin(Plugin {
-                instance,
-                ports: PluginPorts {
-                    audio_in: vec![1],
-                    audio_out: vec![1],
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(vec![1], vec![1], Vec::new(), false, Vec::new(), 0),
             }),
             [0.0, 0.0],
         )

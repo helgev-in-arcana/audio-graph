@@ -1,0 +1,17 @@
+{
+  "type_uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733",
+  "data_version": 1,
+  "data": {
+    "waveform": "Triangle",
+    "rate": {
+      "Beats": {
+        "num": 3,
+        "den": 8,
+        "triplet": true
+      }
+    },
+    "phase": 0.25,
+    "depth": 0.5,
+    "offset": 0.5
+  }
+}

@@ -17,8 +17,8 @@
 //!
 //! The crate architecture is organized across the UI/audio thread boundary:
 //!
-//! - [`Graph`]: the edit side. Freely mutable, serialisable, allowed to be
-//!   nonsense in the middle of an edit.
+//! - [`Graph`]: the edit side. Keeps persistent endpoint identities and may be
+//!   incomplete while a user edits it. Node codecs own its saved payloads.
 //! - [`compile`]: turns a graph into a [`Program`] — flat, ordered, checked.
 //! - [`ProgramPublisher`]: prepares rings and carries only a prepared program
 //!   down to the audio thread, while reclaiming superseded values off-thread.
@@ -31,11 +31,12 @@ mod handoff;
 mod ir;
 mod nodes;
 mod notes;
+mod persistence;
 mod port;
 
-pub use compile::{CompileError, compile};
+pub use compile::{CompileEnv, CompileError, UnresolvedLink, UnresolvedReason, compile};
 pub use engine::{AudioContext, BlockContext, Engine, Granularity};
-pub use graph::{Graph, LineId, Link, Node, NodeId};
+pub use graph::{Endpoint, Graph, LineId, Link, Node, NodeId};
 pub use handoff::Handoff;
 pub use ir::{
     AudioMathOp, AudioOp, Buf, Chunking, DEFAULT_QUANTUM, Detect, Follow, MAX_AUDIO_DELAY_LINES,
@@ -43,12 +44,13 @@ pub use ir::{
     MAX_GRAPH_PARAMS, MAX_LFOS, MAX_REGISTERS, MathOp, NoteOp, Op, Operand, PreparedProgram,
     Program, ProgramPublisher, QUANTUM_CHOICES, RateSpec, Reg, Waveform,
 };
+pub use nodes::persistence::{builtin_node_types, decode_node_data, encode_node_data};
 pub use nodes::{
     AudioIn, AudioMath, AudioOut, AudioTremolo, Beats, CcIn, Constant, DelayRead, DelayWrite,
     EnvelopeFollower, FilterMode, Gate, KeyParam, KeyParamMode, KeySplit, KeySwitch, KeySwitchMode,
     Lfo, Math, MidiDelay, MidiTremolo, Mix, NodeKind, NoteFilter, NoteFollow, NoteGate, NoteIn,
     NoteMerge, NoteMute, ParamPort, ParamToCc, Plugin, PluginPorts, RangeMap, Rate, Ratio, SlotIn,
-    Switch, TremoloKeys, TremoloRow, Unknown, db_to_linear, linear_to_db,
+    Switch, TremoloKeys, TremoloRow, db_to_linear, linear_to_db,
 };
 #[cfg(feature = "ui")]
 pub use nodes::{
@@ -56,4 +58,14 @@ pub use nodes::{
     widgets::{InstanceView, NODE_WIDTH, NodeAction, NodeUi, Touch, node_style},
 };
 pub use notes::{Ended, MAX_LIVE_NOTES};
-pub use port::{Port, PortType, Remove};
+pub use persistence::{
+    NodeData, NodeDataError, NodeMigration, NodeTypeId, NodeTypeIdError, NodeTypeMetadata,
+    migrate_node_data,
+};
+pub use port::{Port, PortKey, PortType, Remove, RowId};
+
+#[cfg(test)]
+extern crate self as audio_graph_engine;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use crate::config::{LANES, SLOT_COUNT, SUB_HOST};
-use crate::state::WrapperState;
-use audio_graph_engine::{Ended, Engine, Graph, MAX_LIVE_NOTES};
+
+use audio_graph_engine::{Ended, Engine, MAX_LIVE_NOTES};
 use nice_plug::midi::{Channel, Key, VoiceID};
 use nice_plug::prelude::*;
 use plugin_host::{
@@ -176,73 +176,35 @@ impl Wrapper {
     /// with the sample rate the DAW is about to give us.
     fn restore_state(&mut self) -> bool {
         let received = self.params.state.received();
-        let json = received.json;
-        if json.is_empty() {
-            let restored = self.shared.start_new_graph().is_ok();
-            if self.params.state.acknowledge(received.generation) {
-                self.shared.store_state();
-            }
-            return restored;
-        }
-        let decoded = serde_json::from_str::<WrapperState>(&json)
-            .map_err(|error| format!("wrapper state unreadable: {error}"))
-            .and_then(|state| state.decode_graph().map(|graph| (state, graph)));
-        let (state, graph) = match decoded {
-            Ok(decoded) => decoded,
+        let fresh = received.json.is_empty();
+        let document = if fresh {
+            Ok(crate::Document::new())
+        } else {
+            crate::Document::decode(&received.json)
+        };
+        let document = match document {
+            Ok(document) => document,
             Err(error) => {
-                log::warn!("audio-graph: {error}; saved data is retained");
-                self.shared.retain_state(&json, error);
+                self.shared.retain_state(&received.json, error);
                 self.params.state.acknowledge(received.generation);
                 return false;
             }
         };
-        self.shared.set_quantum(state.sub_block);
-        self.shared.set_resolution(state.param_resolution);
-        let needs_default_patch = graph.is_none();
-        let unreadable = graph.as_ref().map_or(0, Graph::unreadable_count);
-        self.shared.restore_graph(graph.unwrap_or_else(Graph::new));
-        // After `restore_graph`, which starts the document's notices afresh.
-        if let Some(warning) =
-            crate::notification::compatibility_message(state.written_by_newer(), unreadable)
-        {
-            log::warn!("audio-graph: {warning}");
-            self.shared.report_error(
-                self.shared.document_generation(),
-                crate::ErrorSource::Compatibility,
-                &warning,
-            );
-        }
-        // The catalogue as the last scan left it. No scan here: this runs on
-        // the DAW's main thread while a project opens.
+        self.shared.restore_document(document);
         let known = audio_graph_settings::catalogue_path()
             .map_or_else(Vec::new, |path| plugin_scan::catalogue::cached(&path));
-        for problem in self
-            .shared
-            .main()
-            .host
-            .load_state(&state.sub_host_state(), |reference| {
-                plugin_scan::reference_candidates(reference, &known)
-            })
-        {
-            log::warn!("audio-graph: {problem}");
-        }
-        if needs_default_patch {
-            self.shared.adopt_default_patch();
-        }
-        self.shared.remove_unowned_children();
-        if let Err(error) = self.shared.prepare_host_metadata() {
-            self.shared.patch().compile_error = Some(error);
-            return false;
+        if let Err(error) = self.shared.find_missing_children(&known) {
+            self.shared.report_error(
+                self.shared.document_generation(),
+                crate::ErrorSource::State,
+                &error,
+            );
         }
         self.shared.publish_graph();
-        // Publish it back even when nothing was restored. A project saved
-        // without the editor ever being opened would otherwise store the empty
-        // string, and then the defaults it was running under — the sub-block
-        // size among them — would not be in the file at all.
         if self.params.state.acknowledge(received.generation) {
             self.shared.store_state();
         }
-        true
+        fresh
     }
 
     /// Load a sub-plugin specified via environment variables, used for headless development and testing.
@@ -253,34 +215,21 @@ impl Wrapper {
     /// Only consulted when nothing was restored from state, so it can never
     /// override a real project.
     fn load_development_override(&mut self) {
-        // Never override a real project: state wins.
-        if self.shared.main().host.is_loaded(0) {
-            return;
-        }
         let Ok(path) = std::env::var("AUDIO_GRAPH_SUB") else {
             return;
         };
-        if let Err(e) = self
-            .shared
-            .main()
-            .host
-            .load(0, std::path::Path::new(&path), None)
-        {
-            log::warn!("audio-graph: AUDIO_GRAPH_SUB failed to load: {e}");
-            return;
-        }
-        log::info!("audio-graph: loaded {path} via AUDIO_GRAPH_SUB");
-
+        let node = match self.shared.load(std::path::Path::new(&path)) {
+            Ok(node) => node,
+            Err(error) => {
+                log::warn!("audio-graph: AUDIO_GRAPH_SUB: {error}");
+                return;
+            }
+        };
         if let Ok(id) = std::env::var("AUDIO_GRAPH_SUB_BIND") {
             match id.parse::<u32>() {
                 Ok(id) => {
-                    if let Err(e) =
-                        self.shared
-                            .main()
-                            .host
-                            .bind_slot(0, 0, plugin_host::ParamId(id))
-                    {
-                        log::warn!("audio-graph: AUDIO_GRAPH_SUB_BIND: {e}");
+                    if let Err(error) = self.shared.bind_slot(node, 0, plugin_host::ParamId(id)) {
+                        log::warn!("audio-graph: AUDIO_GRAPH_SUB_BIND: {error}");
                     }
                 }
                 Err(_) => log::warn!("audio-graph: AUDIO_GRAPH_SUB_BIND is not a number"),
@@ -582,7 +531,7 @@ impl Wrapper {
                 },
             ) = output.event
             {
-                self.shared.touched().record(output.source.index, id.0);
+                self.shared.touched().record(output.source, id.0);
             }
         }
         if self.out_events.overflowed()
@@ -1036,26 +985,16 @@ mod tests {
         }
     }
     use audio_graph_engine::{
-        Graph, Lfo, Math, MathOp, NodeKind, ParamPort, Plugin, PluginPorts, Rate, Waveform, compile,
+        Graph, Lfo, Math, MathOp, NodeKind, Plugin, PluginPorts, Rate, Waveform, compile,
     };
 
     /// Helper to create a sub-plugin node with a parameter port for testing.
     ///
     /// The parameter lane is mapped immediately following the host slot table (`SINK_LANE`).
     fn param_sink(graph: &mut Graph) -> audio_graph_engine::NodeId {
-        graph.add(
-            NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    params: vec![ParamPort {
-                        id: 0,
-                        name: "p".into(),
-                    }],
-                    ..PluginPorts::default()
-                },
-            }),
-            [200.0, 0.0],
-        )
+        let mut ports = PluginPorts::default();
+        ports.add_param(0, "p");
+        graph.add(NodeKind::Plugin(Plugin { ports }), [200.0, 0.0])
     }
 
     /// The lane `param_sink`'s parameter is driven through.
@@ -1123,11 +1062,27 @@ mod tests {
             [100.0, 0.0],
         );
         let out = param_sink(&mut graph);
-        graph.connect(lfo, 0, scale, 0);
-        graph.connect(scale, 0, out, 0);
+        graph.connect(
+            lfo,
+            audio_graph_engine::PortKey::Fixed(0),
+            scale,
+            audio_graph_engine::PortKey::Fixed(0),
+        );
+        let key = graph.node(out).unwrap().kind.input_ports()[0].key;
+        graph.connect(scale, audio_graph_engine::PortKey::Fixed(0), out, key);
 
         let publisher = audio_graph_engine::ProgramPublisher::default();
-        publisher.publish(compile(&graph, SLOT_COUNT).unwrap(), 48_000.0);
+        publisher.publish(
+            compile(
+                &graph,
+                audio_graph_engine::CompileEnv {
+                    slot_count: SLOT_COUNT,
+                    instances: &[(out, 0)],
+                },
+            )
+            .unwrap(),
+            48_000.0,
+        );
         assert!(engine.adopt(&publisher));
 
         fill_lanes(&mut engine, &mut schedule, &daw_slots);
