@@ -36,10 +36,11 @@ jobs:
       # that signs binaries other people install. The version beside each is
       # what the commit was released as.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
-      # Not the composite action the build jobs use. Nothing here links, so the
-      # system libraries a link wants are not wanted here, and installing them
-      # would cost every run a minute for nothing.
+      # These checks do not link the native plugin hosts, so they do not need
+      # the window-system libraries installed by the build jobs.
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
@@ -50,6 +51,11 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
+
+      - name: Check immutable compatibility records
+        env:
+          COMPAT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: cargo xtask check-node-ids --base "$COMPAT_BASE"
 
       # Hold the warning count at zero, so a new warning is dealt with while
       # the pull request is open. clippy lives in this job alone. Putting it in

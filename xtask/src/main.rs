@@ -19,22 +19,31 @@ use std::process::Command;
 
 use anyhow::{Context, anyhow, bail};
 
+mod node_ids;
+
 fn main() -> nice_plug_xtask::Result<()> {
     let root = workspace_root();
     std::env::set_current_dir(&root)
         .with_context(|| format!("entering the workspace root {}", root.display()))?;
-    let target_dir = target_dir(&root)?;
-
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
+    if command == "check-node-ids" {
+        let base_flag = args.next();
+        let base = args.next();
+        if base_flag.as_deref() != Some("--base") || base.is_none() || args.next().is_some() {
+            bail!("usage: cargo xtask check-node-ids --base <commit>");
+        }
+        return node_ids::check(&root, base.as_deref().unwrap());
+    }
     if command != "bundle" {
         bail!(
-            "usage: cargo xtask bundle [-p] <package> [cargo build options]\n\n\
-             Only `bundle` is wired up. `bundle-universal` and `known-packages` exist \
-             upstream in nice-plug-xtask; add them here when a macOS release needs them."
+            "usage: cargo xtask bundle [-p] <package> [cargo build options]\n\
+             cargo xtask check-node-ids --base <commit>\n\n\
+             `bundle-universal` and `known-packages` are not supported."
         );
     }
 
+    let target_dir = target_dir(&root)?;
     let (packages, cargo_args) = split_bundle_args(args)?;
 
     // One `cargo build` covering every package so cargo can parallelise them,

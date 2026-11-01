@@ -114,6 +114,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subhost-adapter",
+ "uuid",
 ]
 
 [[package]]
@@ -2937,6 +2938,7 @@ version = "0.1.6"
 dependencies = [
  "anyhow",
  "nice-plug-xtask",
+ "uuid",
 ]
 
 [[package]]
