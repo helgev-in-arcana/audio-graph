@@ -17,6 +17,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+mod harness;
 mod support;
 use support::{connect, retain_children};
 
@@ -408,28 +409,22 @@ fn a_graph_survives_the_state_round_trip() {
     );
 }
 
-/// End-to-end integration test: add a plugin node, discover its sockets, add a parameter
-/// socket, and drive it from the graph against a real installed plugin.
+/// A discovered parameter socket drives its native target through the graph's stable port key.
 #[test]
 fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something() {
-    let _installed = installed();
     let _thread = plugin_host::init_thread().unwrap();
-    use audio_graph_engine::{AudioOut, Constant, NodeKind, Plugin, PortKey};
+    use audio_graph_engine::{AudioIn, AudioOut, Constant, NodeKind, Plugin, PortKey};
 
-    let Some((path, shared, _)) = a_plugin_with_parameters() else {
-        eprintln!("no plugin with parameters in AUDIO_GRAPH_TEST_PLUGINS; skipping");
-        return;
-    };
-    shared.main().config = Some(AudioConfig {
-        sample_rate: 48_000.0,
-        max_block_size: 512,
-        input_channels: 2,
-        output_channels: 2,
-        aux_inputs: Default::default(),
-        aux_outputs: Default::default(),
-        offline: true,
-        ..Default::default()
-    });
+    let path = harness::fixture_as_clap("editor-parameter-socket");
+    let mut wrapper = audio_graph_plugin::Wrapper::default();
+    wrapper
+        .activate(
+            audio_graph_plugin::WrapperKind::Effect,
+            &harness::fx_layout(),
+            &harness::LIVE,
+        )
+        .unwrap();
+    let shared = wrapper.shared().clone();
 
     let node = shared
         .add_plugin(&path, [0.0, 0.0])
@@ -458,10 +453,18 @@ fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something
                     unreachable!()
                 };
                 assert!(ports.add_param(first.id.0, first.name.clone()));
-                PortKey::row(ports.params.last().unwrap().row_id, 0)
+                PortKey::row(ports.params.last().unwrap().row_id, 1)
             };
-            let constant = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [-200.0, 0.0]);
+            let constant = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [-200.0, 0.0]);
             assert!(graph.connect(constant, PortKey::Fixed(0), node, parameter));
+            let input = graph.add(
+                NodeKind::AudioIn(AudioIn {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [-200.0, 120.0],
+            );
+            connect(graph, input, 0, node, 0);
             let out = graph.add(
                 NodeKind::AudioOut(AudioOut {
                     bus: 0,
@@ -494,4 +497,10 @@ fn a_plugin_node_discovers_its_sockets_and_its_parameter_socket_drives_something
             .any(|io| io.instance == instance as u32),
         "the owned node uses its runtime instance"
     );
+    drop(state);
+    let mut block = harness::Block::silent(64);
+    block
+        .fill(0.25)
+        .process(&mut wrapper, &mut harness::Daw::playing());
+    assert_eq!(block.peak(), 0.125);
 }
