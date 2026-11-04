@@ -257,3 +257,114 @@ fn node_identity_exhaustion_preserves_state_and_processing() {
         .process(&mut wrapper, &mut harness::Daw::playing());
     assert_eq!(block.peak(), 0.25);
 }
+
+/// A rejected import preserves unsaved native edits and uses the child's resolved location for recovery.
+#[test]
+fn rejected_imports_restore_the_live_child_instead_of_the_document_cache() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for relocated in [false, true] {
+        let mut wrapper = Wrapper::default();
+        wrapper
+            .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+            .unwrap();
+        let path = fixture_as_clap(&format!("import-rollback-{relocated}"));
+        let child = wrapper.shared().load(&path).unwrap();
+        if relocated {
+            let mut state = saved(&wrapper);
+            state
+                .graph
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == child)
+                .unwrap()
+                .data["reference"]["path_hint"] = "absent-original-location.clap".into();
+            wrapper
+                .wrapper_params()
+                .state
+                .replace(serde_json::to_string(&state).unwrap());
+            wrapper
+                .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+                .unwrap();
+            let known = vec![plugin_scan::catalogue::Module {
+                stamp: plugin_scan::catalogue::stamp_of(&path),
+                path: path.clone(),
+                format: plugin_host::Format::Clap,
+                classes: plugin_host::scan_module(&path)
+                    .unwrap()
+                    .into_iter()
+                    .map(|class| plugin_scan::catalogue::Class {
+                        id: class.id,
+                        name: class.name,
+                        category: class.category,
+                        is_instrument: class.is_instrument,
+                    })
+                    .collect(),
+                error: None,
+            }];
+            assert_eq!(wrapper.shared().find_missing_children(&known), Ok(1));
+        }
+        wrapper.deactivate();
+        let shared = wrapper.shared();
+        let source = shared.child_instances()[0].1;
+        shared
+            .main()
+            .host
+            .set_sub_param(source.index as usize, plugin_host::ParamId(0), 2.0)
+            .unwrap();
+        assert!(shared.load_sub_state(child, &[1, 2, 3]).is_err());
+        assert_eq!(shared.child_instances().len(), 1);
+        let source = shared.child_instances()[0].1;
+        let current = shared
+            .main()
+            .host
+            .save_instance_state(source.index as usize)
+            .unwrap();
+        assert_eq!(f64::from_le_bytes(current[..8].try_into().unwrap()), 2.0);
+        let saved = saved(&wrapper);
+        let encoded = saved
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.id == child)
+            .unwrap()
+            .data["state"]
+            .as_str()
+            .unwrap();
+        assert_eq!(audio_graph_plugin::base64_decode(encoded).unwrap(), current);
+    }
+}
+
+/// Import cannot modify a native child when its current state cannot be captured for rollback.
+#[test]
+fn failed_rollback_capture_refuses_the_import() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    let shared = wrapper.shared().clone();
+    let child = shared.load(&fixture_as_clap("import-no-snapshot")).unwrap();
+    wrapper.deactivate();
+    let source = shared.child_instances()[0].1;
+    {
+        let mut main = shared.main();
+        main.host
+            .set_sub_param(source.index as usize, plugin_host::ParamId(0), 2.0)
+            .unwrap();
+        main.host
+            .set_sub_param(source.index as usize, plugin_host::ParamId(5), 13.0)
+            .unwrap();
+    }
+    assert!(
+        shared
+            .load_sub_state(child, &harness::fixture_state(0.0))
+            .is_err()
+    );
+    assert_eq!(shared.child_instances(), vec![(child, source)]);
+    let current = shared
+        .main()
+        .host
+        .save_instance_state(source.index as usize)
+        .unwrap();
+    assert_eq!(f64::from_le_bytes(current[..8].try_into().unwrap()), 2.0);
+}

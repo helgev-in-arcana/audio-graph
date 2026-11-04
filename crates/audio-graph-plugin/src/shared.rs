@@ -41,7 +41,7 @@ use crate::config::SLOT_COUNT;
 use crate::document::{Document, DocumentState};
 use crate::notification::{ErrorSource, Notifications, note_loss_message};
 use crate::sockets::{LiveSockets, Socket};
-use crate::state::{PluginReference, SavedBinding};
+use crate::state::{PluginRecord, PluginReference, SavedBinding, base64_encode};
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, ProgramPublisher, compile};
@@ -1069,50 +1069,71 @@ impl Shared {
 
     /// Restores a sub-plugin's state with no processor concurrently using its configuration.
     pub fn load_sub_state(&self, node: NodeId, data: &[u8]) -> Result<(), String> {
-        let original = self
+        if self
             .patch()
             .content
             .editable()
             .and_then(|document| document.child(node))
-            .cloned()
-            .ok_or("no plugin node")?;
+            .is_none()
+        {
+            return Err("no plugin node".into());
+        }
         let source = self
             .main()
             .children
             .source(node)
             .ok_or("plugin is unavailable")?;
         self.suspend();
-        let result = self.main().host.load_sub_state(source.index as usize, data);
-        let result = match result {
-            Ok(()) => {
-                let updated = {
-                    let mut patch = self.patch();
-                    patch
-                        .content
-                        .editable_mut()
-                        .ok_or("document is retained")
-                        .and_then(|document| {
-                            document
-                                .set_child_state(node, data)
-                                .map_err(|_| "no plugin node")
-                        })
-                };
-                updated
-                    .map_err(str::to_owned)
-                    .and_then(|_| self.prepare_host_metadata())
-            }
-            Err(error) => {
-                {
+        let result = (|| {
+            let (reference, bytes) = {
+                let mut main = self.main();
+                let bytes = main
+                    .host
+                    .save_instance_state(source.index as usize)
+                    .map_err(|error| format!("could not capture state before import: {error}"))?;
+                let reference = PluginReference::from_native(
+                    main.host
+                        .reference(source.index as usize)
+                        .ok_or("plugin is unavailable")?,
+                );
+                (reference, bytes)
+            };
+            // Native edits may be newer than the document cache. Keep the rollback
+            // snapshot even if the module cannot be recreated after a failed import.
+            self.patch()
+                .content
+                .editable_mut()
+                .ok_or("document is retained")?
+                .set_child_state(node, &bytes)?;
+            let original = PluginRecord {
+                reference,
+                state: Some(base64_encode(&bytes)),
+            };
+            let loaded = self.main().host.load_sub_state(source.index as usize, data);
+            if let Err(error) = loaded {
+                let restored = {
                     let mut main = self.main();
                     let MainState { host, children, .. } = &mut *main;
                     children.remove(node, host);
-                    let _ = children.restore(host, node, &original, &[]);
-                }
+                    children.restore(host, node, &original, &[])
+                };
                 let _ = self.prepare_host_metadata();
+                let error = match restored {
+                    Ok(()) => error,
+                    Err(problem) => {
+                        format!("{error}; restoring the previous state failed: {problem}")
+                    }
+                };
                 self.report_error(self.document_generation(), ErrorSource::State, &error);
-                Err(error)
+                return Err(error);
             }
-        };
+            self.patch()
+                .content
+                .editable_mut()
+                .ok_or("document is retained")?
+                .set_child_state(node, data)?;
+            self.prepare_host_metadata()
+        })();
         self.finish_child_edit(result)
     }
 
