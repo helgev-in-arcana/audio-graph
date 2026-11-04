@@ -132,6 +132,22 @@ fn every_nested_object_rejects_an_unrecognized_field() {
     }
 }
 
+/// Omitting a channel cannot silently change a saved CC filter to accept every channel.
+#[test]
+fn a_cc_channel_must_be_present_even_when_it_is_null() {
+    let (_, mut saved) = fixtures(CcIn::TYPE_ID).pop().unwrap();
+    saved.data["channel"] = Value::Null;
+    let NodeKind::CcIn(node) = decode_node_data(saved.clone()).unwrap() else {
+        panic!("the CC input must decode as its concrete node kind");
+    };
+    assert_eq!(node.channel, None);
+    saved.data.as_object_mut().unwrap().remove("channel");
+    assert!(matches!(
+        decode_node_data(saved),
+        Err(NodeDataError::InvalidData { .. })
+    ));
+}
+
 /// A valid payload cannot make an unsupported contract version acceptable.
 #[test]
 fn unsupported_versions_and_unknown_types_are_rejected() {

@@ -36,7 +36,7 @@ pub struct CcIn {
     /// Any is the default because a controller keyboard sends on whichever
     /// channel it is set to, and a patch that has not thought about channels
     /// should still work.
-    #[serde(rename = "channel")]
+    #[serde(rename = "channel", deserialize_with = "Option::deserialize")]
     pub channel: Option<u8>,
     /// What the value reads as until the controller is first moved.
     #[serde(rename = "initial")]

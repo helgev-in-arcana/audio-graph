@@ -70,6 +70,80 @@ fn document_fixtures_execute_their_declared_routes() {
     }
 }
 
+/// Ambiguous native buses retain the whole document instead of executing a partial interpretation.
+#[test]
+fn duplicate_native_bus_rows_retain_the_complete_document() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for direction in ["input", "output"] {
+        for unavailable in [false, true] {
+            let mut data: audio_graph_engine::NodeData = serde_json::from_str(PLUGIN).unwrap();
+            let ports = &mut data.data["ports"];
+            if direction == "input" {
+                ports["audio_in"][1]["bus"] = ports["audio_in"][0]["bus"].clone();
+                ports["audio_in"][1]["available"] = (!unavailable).into();
+            } else {
+                ports["outputs"][1]["bus"] = ports["outputs"][0]["bus"].clone();
+                if unavailable {
+                    ports["audio_out"][0] = 0.into();
+                }
+            }
+            let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
+            state.graph.nodes.push(NodeRecord {
+                id: 2,
+                pos: [210.0, 80.0],
+                always_on: false,
+                type_uuid: data.type_uuid,
+                data_version: data.data_version,
+                data: data.data,
+            });
+            state.graph.next_node_id = 3;
+            let json = serde_json::to_string(&state).unwrap();
+            let mut wrapper = Wrapper::default();
+            wrapper.wrapper_params().state.replace(json.clone());
+            wrapper
+                .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+                .unwrap();
+            assert!(
+                wrapper.shared().restore_error().is_some_and(|reason| {
+                    reason.contains(&format!("duplicate native {direction} bus"))
+                }),
+                "{direction}, unavailable={unavailable}"
+            );
+            assert!(wrapper.shared().child_instances().is_empty());
+            let mut block = Block::silent(64);
+            block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
+            assert_eq!(block.peak(), 0.0);
+            wrapper.store_state();
+            assert_eq!(wrapper.wrapper_params().state.current(), json);
+        }
+    }
+}
+
+/// Distinct parameter rows may intentionally drive the same native parameter.
+#[test]
+fn duplicate_parameter_targets_keep_their_distinct_rows() {
+    let mut data: audio_graph_engine::NodeData = serde_json::from_str(PLUGIN).unwrap();
+    data.data["ports"]["params"][1]["id"] = data.data["ports"]["params"][0]["id"].clone();
+    let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
+    state.graph.nodes.push(NodeRecord {
+        id: 2,
+        pos: [210.0, 80.0],
+        always_on: false,
+        type_uuid: data.type_uuid,
+        data_version: data.data_version,
+        data: data.data.clone(),
+    });
+    state.graph.next_node_id = 3;
+    let document = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
+    let NodeKind::Plugin(plugin) = &document.graph().node(2).unwrap().kind else {
+        panic!("Plugin fixture was not decoded")
+    };
+    assert_eq!(plugin.ports.params[0].id, plugin.ports.params[1].id);
+    assert_ne!(plugin.ports.params[0].row_id, plugin.ports.params[1].row_id);
+    let written: WrapperState = serde_json::from_str(&document.encode().unwrap()).unwrap();
+    assert_eq!(written.graph.nodes[2].data, data.data);
+}
+
 /// Published port keys retain their types independently of labels, enumeration order, and added ports.
 #[test]
 fn published_node_ports_keep_their_saved_identities_and_types() {

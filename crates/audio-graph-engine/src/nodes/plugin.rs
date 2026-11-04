@@ -77,7 +77,20 @@ impl PluginPorts {
                 .map(|row| row.id)
                 .chain(self.outputs.iter().map(|row| row.id))
                 .chain(self.params.iter().map(|row| row.row_id)),
-        )
+        )?;
+        let mut buses = std::collections::BTreeSet::new();
+        for row in &self.audio_in {
+            if !buses.insert(row.bus) {
+                return Err(format!("duplicate native input bus {}", row.bus));
+            }
+        }
+        buses.clear();
+        for row in &self.outputs {
+            if !buses.insert(row.bus) {
+                return Err(format!("duplicate native output bus {}", row.bus));
+            }
+        }
+        Ok(())
     }
 
     pub fn new(audio_in: &[u16], audio_out: &[u16], accepts_notes: bool, latency: u32) -> Self {
