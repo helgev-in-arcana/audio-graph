@@ -38,6 +38,21 @@ pub(crate) struct View {
     pub(crate) poly_modulation: bool,
 }
 impl View {
+    pub fn refresh_from(&mut self, published: &Self) {
+        if published.generation != self.generation || self.params.is_empty() {
+            self.clone_from(published);
+            return;
+        }
+        self.class.clone_from(&published.class);
+        self.loaded = published.loaded;
+        self.poly_modulation = published.poly_modulation;
+        self.free_instance = published.free_instance;
+        // Native windows may close without changing the published generation.
+        for (mine, theirs) in self.instances.iter_mut().zip(&published.instances) {
+            mine.editor_open = theirs.editor_open;
+        }
+    }
+
     /// Read the sub-plugin host into a snapshot. Main thread only.
     ///
     /// Cheap fields every time; the vectors only when `generation` says

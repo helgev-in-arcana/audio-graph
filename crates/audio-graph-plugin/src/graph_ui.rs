@@ -902,7 +902,6 @@ impl GraphEditor {
                 connected,
                 name: &format!("{} ({})", port.name, port.ty.label()),
             };
-            // Output keys start past the inputs so the two never collide.
             let key = (ctx.epoch, id, true, port.key);
             if self.port(ui, &painter, key, centre, socket) {
                 outcome.clicked_output = Some(port.key);
@@ -921,8 +920,7 @@ impl GraphEditor {
         &self,
         ui: &mut egui::Ui,
         painter: &egui::Painter,
-        // The node and which of its ports this is — 0 for the output. Keyed on
-        // identity rather than on position, because a port's position changes
+        // Keyed on identity rather than on position, because a port's position changes
         // every frame of a drag and two of them can land on the same pixel.
         which: (u64, NodeId, bool, PortKey),
         centre: Pos2,

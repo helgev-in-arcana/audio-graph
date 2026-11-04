@@ -139,23 +139,7 @@ impl WrapperEditor {
             // frame, which looks like a flicker because it is one.
             return;
         };
-        self.view.class = published.class.clone();
-        self.view.loaded = published.loaded;
-        self.view.poly_modulation = published.poly_modulation;
-        self.view.free_instance = published.free_instance;
-
-        if published.generation == self.view.generation && !self.view.params.is_empty() {
-            // The vectors are unchanged in shape, but an editor the user closed
-            // from its own title bar is not a change of shape — see `rebuild`.
-            for (mine, theirs) in self.view.instances.iter_mut().zip(&published.instances) {
-                mine.editor_open = theirs.editor_open;
-            }
-            return;
-        }
-        self.view.generation = published.generation;
-        self.view.params = published.params.clone();
-        self.view.instances = published.instances.clone();
-        self.view.slots = published.slots.clone();
+        self.view.refresh_from(&published);
     }
 
     /// List every plugin module on the machine, both formats together.
@@ -863,6 +847,32 @@ pub fn create(shared: Arc<Shared>) -> Option<nice_plug_egui::EguiEditor<WrapperE
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    /// Every published child identity and retained name reaches the canvas, including after replacement.
+    #[test]
+    fn refresh_carries_child_identities_to_the_canvas() {
+        let wrapper = crate::Wrapper::default();
+        let shared = wrapper.shared();
+        let mut editor = WrapperEditor::new(shared.clone(), RepaintNotifier::new());
+        editor.scanned = true;
+        for generation in [1, 2] {
+            let node = 7;
+            let source = subhost_adapter::InstanceId {
+                index: 0,
+                generation,
+            };
+            let name = format!("Child {generation}");
+            {
+                let mut published = shared.try_view().unwrap();
+                published.generation = generation;
+                published.instances_by_node = vec![(node, source)];
+                published.plugin_names = vec![(node, name.clone())];
+            }
+            editor.refresh();
+            assert_eq!(editor.view.instances_by_node, vec![(node, source)]);
+            assert_eq!(editor.view.plugin_names, vec![(node, name)]);
+        }
+    }
 
     /// A queued replacement cannot discard a document loaded after the user made that choice.
     #[test]
