@@ -368,3 +368,98 @@ fn failed_rollback_capture_refuses_the_import() {
         .unwrap();
     assert_eq!(f64::from_le_bytes(current[..8].try_into().unwrap()), 2.0);
 }
+
+/// Removing unrelated nodes preserves held native voices even while the edited graph cannot compile.
+#[test]
+fn non_child_deletion_does_not_restart_the_playing_children() {
+    use audio_graph_engine::{Constant, Math, MathOp, PortKey};
+    use nice_plug::midi::{Channel, Key, VoiceID};
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    let shared = wrapper.shared().clone();
+    let child = shared
+        .load(&fixture_as_clap("remove-unrelated-node"))
+        .unwrap();
+    shared.adopt_default_patch();
+    let (first, second) = shared
+        .edit_graph_data(|graph| {
+            let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+            assert!(graph.connect(notes, PortKey::Fixed(0), child, PortKey::Fixed(0)));
+            (
+                graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0; 2]),
+                graph.add(NodeKind::Constant(Constant { value: 2.0 }), [0.0; 2]),
+            )
+        })
+        .unwrap();
+    shared.publish_graph();
+    let mut daw = harness::Daw::playing();
+    daw.incoming.push(NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: VoiceID::ID(17),
+        channel: Channel::Number(0),
+        key: Key::Number(60),
+        velocity: 1.0,
+    });
+    let mut block = harness::Block::silent(64);
+    block.fill(0.0).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    let epoch = shared.document_generation();
+    assert!(
+        shared
+            .edit_graph(epoch, GraphEdit::RemoveNode(first))
+            .unwrap()
+    );
+    block.fill(0.0).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    assert!(
+        !daw.outgoing
+            .iter()
+            .any(|event| matches!(event, NoteEvent::VoiceTerminated { .. }))
+    );
+    let generation = shared.generation();
+    assert!(
+        !shared
+            .edit_graph(epoch, GraphEdit::RemoveNode(first))
+            .unwrap()
+    );
+    assert_eq!(shared.generation(), generation);
+    shared
+        .edit_graph_data(|graph| {
+            let a = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0; 2],
+            );
+            let b = graph.add(
+                NodeKind::Math(Math {
+                    op: MathOp::Add,
+                    b: 0.0,
+                }),
+                [0.0; 2],
+            );
+            graph.node_mut(a).unwrap().always_on = true;
+            assert!(graph.connect(a, PortKey::Fixed(0), b, PortKey::Fixed(0)));
+            assert!(graph.connect(b, PortKey::Fixed(0), a, PortKey::Fixed(0)));
+        })
+        .unwrap();
+    shared.publish_graph();
+    assert!(shared.patch().compile_error.is_some());
+    assert!(
+        shared
+            .edit_graph(epoch, GraphEdit::RemoveNode(second))
+            .is_err()
+    );
+    block.fill(0.0).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    assert!(
+        !daw.outgoing
+            .iter()
+            .any(|event| matches!(event, NoteEvent::VoiceTerminated { .. }))
+    );
+}

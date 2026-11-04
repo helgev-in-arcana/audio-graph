@@ -791,15 +791,26 @@ impl Shared {
                 self.add_plugin(&path, pos)?;
             }
             GraphEdit::RemoveNode(node) => {
-                self.suspend();
+                let owns_child = {
+                    let patch = self.patch();
+                    let Some(node) = patch.graph().and_then(|graph| graph.node(node)) else {
+                        return Ok(false);
+                    };
+                    matches!(node.kind, NodeKind::Plugin(_))
+                };
+                if owns_child {
+                    self.suspend();
+                }
                 self.patch()
                     .content
                     .editable_mut()
                     .ok_or("document is retained")?
                     .remove_node(node);
-                let mut main = self.main();
-                let MainState { host, children, .. } = &mut *main;
-                children.remove(node, host);
+                if owns_child {
+                    let mut main = self.main();
+                    let MainState { host, children, .. } = &mut *main;
+                    children.remove(node, host);
+                }
             }
             GraphEdit::Clear | GraphEdit::Reset => {
                 let mut next = Document::new();
