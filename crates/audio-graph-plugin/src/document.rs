@@ -120,11 +120,7 @@ impl Document {
             self.graph = previous;
             return Err("plugin ownership changes require a document operation".into());
         }
-        if let Err(error) = Graph::from_parts(
-            self.graph.nodes.clone(),
-            self.graph.links.clone(),
-            self.graph.next_node_id(),
-        ) {
+        if let Err(error) = self.graph.validate() {
             self.graph = previous;
             return Err(error);
         }

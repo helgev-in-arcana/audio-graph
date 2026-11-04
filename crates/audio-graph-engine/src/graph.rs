@@ -51,23 +51,30 @@ impl Graph {
         links: Vec<Link>,
         next_node_id: NodeId,
     ) -> Result<Self, String> {
+        let graph = Self {
+            nodes,
+            links,
+            next_id: next_node_id,
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
         let mut ids = std::collections::HashSet::new();
-        for node in &nodes {
-            if node.id >= next_node_id || !ids.insert(node.id) {
+        for node in &self.nodes {
+            if node.id >= self.next_id || !ids.insert(node.id) {
                 return Err("node identities or the next node identity are invalid".into());
             }
         }
-        if links
+        if self
+            .links
             .iter()
             .any(|link| !ids.contains(&link.from.node) || !ids.contains(&link.to.node))
         {
             return Err("a link refers to a missing node".into());
         }
-        Ok(Self {
-            nodes,
-            links,
-            next_id: next_node_id,
-        })
+        Ok(())
     }
 
     pub fn next_node_id(&self) -> NodeId {
