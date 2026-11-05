@@ -42,11 +42,9 @@ fn bus_port(name: &'static str, bus: usize, channels: u16) -> Port {
 crate::nodes::persistence::impl_codec!(AudioIn);
 
 impl AudioIn {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x70a586257a694a10a3c443e42a66961f);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 
@@ -115,11 +113,9 @@ fn bus_control(ui: &mut egui::Ui, bus: &mut usize) -> bool {
 crate::nodes::persistence::impl_codec!(AudioOut);
 
 impl AudioOut {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x187ebac14ae54189894694493f77c92a);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

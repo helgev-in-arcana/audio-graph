@@ -37,11 +37,9 @@ pub struct NoteFollow {
 crate::nodes::persistence::impl_codec!(NoteFollow);
 
 impl NoteFollow {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x20534361f7d94a5d9ed242e9172657d1);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

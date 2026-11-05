@@ -17,7 +17,7 @@ use crate::compile::notes::Notes;
 use crate::compile::{AudioCx, CompileError, Line};
 
 /// The audio half of a `Program`.
-pub(crate) struct Audio {
+pub(super) struct Audio {
     pub ops: Vec<AudioOp>,
     pub custom_audio: Vec<CustomAudio>,
     /// Audio line index → its `DelayWrite` node, so a program swap can carry
@@ -44,7 +44,7 @@ pub(crate) struct Audio {
 /// read what is already in a buffer. What differs is what a node is handed —
 /// see [`AudioCx`], which owns the buffer pool, the latency bookkeeping and the
 /// audio line numbering.
-pub(crate) fn compile_audio(
+pub(super) fn compile_audio(
     graph: &Graph,
     order: &[NodeId],
     plan: &Plan,

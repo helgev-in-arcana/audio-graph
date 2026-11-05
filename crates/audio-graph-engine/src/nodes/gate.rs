@@ -57,11 +57,9 @@ impl Gate {
 }
 
 impl Gate {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x1fd8ed7d26de465eaf4cbcd5b15c34f6);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

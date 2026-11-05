@@ -79,11 +79,9 @@ fn mask<const N: u32>(named: &[u8], mode: FilterMode) -> u128 {
 crate::nodes::persistence::impl_codec!(NoteFilter);
 
 impl NoteFilter {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x6da996563f474a6887a07eccdcf009e5);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

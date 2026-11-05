@@ -40,11 +40,9 @@ pub enum Rate {
 crate::nodes::persistence::impl_codec!(Lfo);
 
 impl Lfo {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x5a90f5dfef144fb0b19b044f0ac8a733);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

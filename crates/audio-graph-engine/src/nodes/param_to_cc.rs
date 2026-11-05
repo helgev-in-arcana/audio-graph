@@ -46,11 +46,9 @@ pub(crate) const NOTES_PORT: u8 = 1;
 crate::nodes::persistence::impl_codec!(ParamToCc);
 
 impl ParamToCc {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xda3a20437564413594882eab7df84903);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

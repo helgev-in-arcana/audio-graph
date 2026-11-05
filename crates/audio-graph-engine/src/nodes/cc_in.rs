@@ -57,11 +57,9 @@ impl Default for CcIn {
 crate::nodes::persistence::impl_codec!(CcIn);
 
 impl CcIn {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x99dabfe04b4f44b88da42d47087ec60f);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

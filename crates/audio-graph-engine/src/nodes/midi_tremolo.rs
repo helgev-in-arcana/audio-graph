@@ -32,11 +32,9 @@ pub struct MidiTremolo {
 crate::nodes::persistence::impl_codec!(MidiTremolo);
 
 impl MidiTremolo {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xd180c2d9b6784b33a7d2774ea147b9ee);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

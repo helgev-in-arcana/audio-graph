@@ -158,11 +158,9 @@ impl ParamKernel for KeyParamKernel {
 }
 
 impl KeyParam {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xde870b7fc0404aca92d5de5df26feab8);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

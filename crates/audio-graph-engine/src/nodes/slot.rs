@@ -22,11 +22,9 @@ pub struct SlotIn {
 crate::nodes::persistence::impl_codec!(SlotIn);
 
 impl SlotIn {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x4652475349af4af8a8682af47af9e816);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

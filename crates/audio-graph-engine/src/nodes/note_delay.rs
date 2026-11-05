@@ -37,11 +37,9 @@ pub struct MidiDelay {
 crate::nodes::persistence::impl_codec!(MidiDelay);
 
 impl MidiDelay {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x9ca070e54a5f426d8c9b52c1e01295ae);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

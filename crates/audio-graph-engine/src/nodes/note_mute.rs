@@ -30,11 +30,9 @@ pub struct NoteMute {
 crate::nodes::persistence::impl_codec!(NoteMute);
 
 impl NoteMute {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xf5ed9da2f42d4740bf949a6b311d83e1);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

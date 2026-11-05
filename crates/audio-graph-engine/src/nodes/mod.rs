@@ -1,15 +1,9 @@
 //! Graph node definitions and common trait interface.
 //!
-//! One file per node. Everything a node *is* — its settings, its sockets, its
-//! title, and the code the compiler emits for it — belongs in that file, so
-//! that adding a node is reading one example rather than finding four places
-//! that already mention every other node.
-//!
-//! [`NodeKind`] stays an enum, and stays the only way a node reaches the rest of
-//! the crate. That keeps exhaustive matching, derived equality, and static
-//! dispatch while each node owns its persistent payload: a node is not
-//! a `Box<dyn …>` here, it is a variant carrying its own struct. The delegating
-//! arms are the whole cost of that, and they are one line each.
+//! Each node owns its settings, ports and compilation rules. [`NodeKind`] dispatches
+//! their runtime behavior. The codec registry in `nodes::persistence` maps saved
+//! type UUIDs to engine-owned nodes. New type UUIDs also need a ledger entry in
+//! `compatibility/node-type-ids.csv` and a saved example in `compatibility/fixtures`.
 
 #[cfg(feature = "ui")]
 pub mod widgets;
@@ -318,9 +312,7 @@ pub(crate) trait Node {
     /// [`Node::add_input_label`] offered one.
     fn add_input(&mut self) {}
 
-    /// Takes away the input group beginning at `port`, and says how many
-    /// sockets went with it — the canvas needs the count to slide the links in
-    /// the sockets after it down by that much.
+    /// Removes the input group at `port`. Zero means the group was retained.
     fn remove_input(&mut self, port: u8) -> u8 {
         let _ = port;
         0
@@ -379,10 +371,7 @@ pub enum NodeKind {
 
 /// Runs `$body` against whichever node the kind is carrying.
 ///
-/// The one place every variant is listed. Every delegating method below is one
-/// line through here, so adding a node means adding an arm here and nothing else
-/// in this file — and the exhaustiveness check still makes forgetting it a
-/// compile error rather than a silent no-op.
+/// The exhaustive match keeps node behavior in the node's own implementation.
 ///
 /// `NoteIn` carries nothing and so has nothing to bind; the arm makes one on the
 /// spot, which is free.

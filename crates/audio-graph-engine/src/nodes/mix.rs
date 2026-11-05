@@ -91,11 +91,9 @@ impl Mix {
 }
 
 impl Mix {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x2e4f8d6744a746778f65457680db8bc7);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

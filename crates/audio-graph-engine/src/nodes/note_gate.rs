@@ -24,11 +24,9 @@ pub struct NoteGate {
 crate::nodes::persistence::impl_codec!(NoteGate);
 
 impl NoteGate {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xd76dbd3ed98b420daff8e3c539d6032a);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

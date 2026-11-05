@@ -59,7 +59,7 @@ struct PendingCustom {
 }
 
 /// The note half of a program, before lane numbers are known.
-pub(crate) struct Notes {
+pub(super) struct Notes {
     pub ops: Vec<NoteOp>,
     pub custom_notes: Vec<CustomNote>,
     pub bufs: u16,
@@ -89,11 +89,11 @@ pub(crate) struct NoteCx<'a> {
 }
 
 impl NoteCx<'_> {
-    pub(crate) fn input(&self, port: u8) -> Option<NoteBuf> {
+    pub fn input(&self, port: u8) -> Option<NoteBuf> {
         self.notes.source_of(self.graph, self.node, port)
     }
 
-    pub(crate) fn emit_custom<K: NoteKernel>(
+    pub fn emit_custom<K: NoteKernel>(
         &mut self,
         input: NoteBuf,
         parameters: &[(u8, f64)],
@@ -153,7 +153,7 @@ impl Notes {
     /// `None` when nothing is connected, which is the answer that makes an
     /// unwired instrument silent rather than making it play whatever the DAW
     /// happened to send.
-    pub(crate) fn source_of(&self, graph: &Graph, node: NodeId, port: u8) -> Option<NoteBuf> {
+    pub fn source_of(&self, graph: &Graph, node: NodeId, port: u8) -> Option<NoteBuf> {
         let (from, from_port) = graph.source_of(node, port)?;
         self.outputs
             .iter()
@@ -163,7 +163,7 @@ impl Notes {
 }
 
 /// Walk the order and lay out the note half.
-pub(crate) fn compile_notes(
+pub(super) fn compile_notes(
     graph: &Graph,
     order: &[NodeId],
     plan: &Plan,
@@ -205,7 +205,7 @@ pub(crate) fn compile_notes(
 /// hole: for a generator that means the node had no value wired and there is
 /// nothing to send, and for a gate it would mean a program the engine should
 /// not have been handed.
-pub(crate) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
+pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
     for pending in &notes.pending_custom {
         notes.custom_notes[pending.custom].parameters[pending.input].lane = lanes
             .iter()

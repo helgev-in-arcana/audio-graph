@@ -23,11 +23,9 @@ pub struct Math {
 crate::nodes::persistence::impl_codec!(Math);
 
 impl Math {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x3228d33fc04440558985f125d9d2665b);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

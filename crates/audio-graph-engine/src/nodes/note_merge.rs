@@ -38,11 +38,9 @@ impl NoteMerge {
 }
 
 impl NoteMerge {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xf70ca1ea6c164e35bc2434903f3fdcea);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

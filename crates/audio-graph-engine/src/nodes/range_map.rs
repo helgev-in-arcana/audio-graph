@@ -27,11 +27,9 @@ pub struct RangeMap {
 crate::nodes::persistence::impl_codec!(RangeMap);
 
 impl RangeMap {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xe94379e3557141d1b3b4420e875bdbf3);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

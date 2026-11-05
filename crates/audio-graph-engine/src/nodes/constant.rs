@@ -18,11 +18,9 @@ pub struct Constant {
 crate::nodes::persistence::impl_codec!(Constant);
 
 impl Constant {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x5db6c8cbf6c94709b40149a435b2f8d5);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

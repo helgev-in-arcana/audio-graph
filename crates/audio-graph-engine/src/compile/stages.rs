@@ -27,7 +27,7 @@ use crate::nodes::NodeKind;
 use crate::port::PortType;
 
 /// How a program's nodes divide into stages.
-pub(crate) struct Plan {
+pub(super) struct Plan {
     /// What each stage runs at, in the order they run.
     pub stages: Vec<Chunking>,
     /// Which stage each entry of `order` belongs to.
@@ -58,7 +58,7 @@ type Component = Option<usize>;
 /// that pair by construction: an edge crossing it would have been a boundary
 /// and put them on different levels. So sorting by the pair gives an order
 /// every edge points forwards along, whichever way the second half is read.
-pub(crate) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
+pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
     let n = order.len();
     let at = |id: NodeId| order.iter().position(|&node| node == id);
 

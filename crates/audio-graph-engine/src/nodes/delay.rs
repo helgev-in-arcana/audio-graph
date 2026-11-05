@@ -58,11 +58,9 @@ pub struct DelayRead {
 crate::nodes::persistence::impl_codec!(DelayWrite);
 
 impl DelayWrite {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xcf14e52935a04460b5a2a5d074076090);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 
@@ -126,11 +124,9 @@ impl DelayWrite {
 crate::nodes::persistence::impl_codec!(DelayRead);
 
 impl DelayRead {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x78c62cf77c4d4a84bbae8d46bdd0778d);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

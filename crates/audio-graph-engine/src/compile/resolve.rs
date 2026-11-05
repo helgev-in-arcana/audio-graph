@@ -26,7 +26,7 @@ pub struct UnresolvedLink {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LocalLink {
+pub(super) struct LocalLink {
     pub from: NodeId,
     pub from_port: u8,
     pub to: NodeId,
@@ -39,7 +39,7 @@ struct NodePorts {
     outputs: Vec<Port>,
 }
 
-pub(crate) struct ResolvedGraph<'a> {
+pub(super) struct ResolvedGraph<'a> {
     pub nodes: Vec<&'a Node>,
     pub links: Vec<LocalLink>,
     pub unresolved: Vec<UnresolvedLink>,

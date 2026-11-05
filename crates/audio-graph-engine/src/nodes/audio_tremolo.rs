@@ -140,11 +140,9 @@ impl TremoloKernel {
 crate::nodes::persistence::impl_codec!(AudioTremolo);
 
 impl AudioTremolo {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xe4e3f755164c4f6f9274b69efdce77e0);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

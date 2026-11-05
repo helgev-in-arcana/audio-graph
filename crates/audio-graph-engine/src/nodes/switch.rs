@@ -108,11 +108,9 @@ impl Switch {
 }
 
 impl Switch {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x9353fde1402d414788dd33e2031ad4df);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

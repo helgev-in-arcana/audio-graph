@@ -38,11 +38,9 @@ impl AudioMath {
 }
 
 impl AudioMath {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xa78e0350d21249179ee32941850b67fb);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

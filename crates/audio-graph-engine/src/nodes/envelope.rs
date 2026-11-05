@@ -53,11 +53,9 @@ impl Default for EnvelopeFollower {
 crate::nodes::persistence::impl_codec!(EnvelopeFollower);
 
 impl EnvelopeFollower {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x1a66f39bb42f41f9a56ee2dcb49f9515);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

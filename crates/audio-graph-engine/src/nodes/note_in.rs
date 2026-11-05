@@ -24,11 +24,9 @@ impl crate::nodes::persistence::NodeCodec for NoteIn {
 }
 
 impl NoteIn {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x4cc544d7801e44c284305f98779c7c09);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 

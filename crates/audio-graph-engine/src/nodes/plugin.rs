@@ -255,7 +255,6 @@ fn check_native_prefix(
 }
 
 impl Plugin {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0xf31e059124bc40d2bbc50c63775ea042);
 }

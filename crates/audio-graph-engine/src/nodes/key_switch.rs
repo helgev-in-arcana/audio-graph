@@ -122,11 +122,9 @@ impl KeySwitch {
 }
 
 impl KeySwitch {
-    /// Persists independently of Rust type names and editor labels.
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x51b9554b4d1a49dead0e0c138a67fbad);
 
-    /// The initial payload contract has no predecessor migration.
     pub const DATA_VERSION: u32 = 1;
 }
 
