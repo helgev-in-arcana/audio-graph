@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use crate::graph::{Endpoint, Graph, Node, NodeId};
-use crate::ir::{UnresolvedLink, UnresolvedReason};
+use crate::ir::{MAX_CHANNELS, UnresolvedLink, UnresolvedReason};
 use crate::nodes::NodeKind;
-use crate::port::{Port, PortKey, PortType};
+use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType};
 
 use super::CompileError;
 
@@ -40,24 +40,56 @@ impl<'a> ResolvedGraph<'a> {
         let invalid = |reason: &str| CompileError::InvalidGraph {
             reason: reason.into(),
         };
+        graph.validate_link_destinations().map_err(invalid)?;
+        let mut occupants = HashSet::new();
+        let mut assigned = HashSet::new();
+        for &(node, instance) in env.instances {
+            let Some(target) = graph.node(node) else {
+                return Err(invalid("invalid hosted instance assignment"));
+            };
+            if !occupants.insert(instance) || !assigned.insert(node) {
+                return Err(invalid("invalid hosted instance assignment"));
+            }
+            if !matches!(target.kind, NodeKind::Plugin(_)) {
+                return Err(invalid("hosted instance assigned to a non-plugin node"));
+            }
+        }
         let mut ids = HashSet::new();
+        let mut nodes = Vec::with_capacity(graph.nodes.len());
         let mut ports = Vec::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
             if !ids.insert(node.id) {
                 return Err(invalid("duplicate node identity"));
             }
+            if matches!(node.kind, NodeKind::Plugin(_)) && !assigned.contains(&node.id) {
+                continue;
+            }
+            nodes.push(node);
             let inputs = node.kind.input_ports();
             let outputs = node.kind.output_ports();
             for direction in [&inputs, &outputs] {
-                if direction.len() > 256 {
+                if direction.len() > MAX_PORTS_PER_DIRECTION {
                     return Err(CompileError::TooLarge {
                         what: "ports in one direction",
-                        limit: 256,
+                        limit: MAX_PORTS_PER_DIRECTION,
                     });
                 }
                 let mut keys = HashSet::new();
-                if direction.iter().any(|port| !keys.insert(port.key)) {
-                    return Err(invalid("duplicate port identity"));
+                for port in direction {
+                    if !keys.insert(port.key) {
+                        return Err(invalid("duplicate port identity"));
+                    }
+                    if let PortType::Audio { channels } = port.ty {
+                        if channels == 0 {
+                            return Err(invalid("an audio port must have at least one channel"));
+                        }
+                        if usize::from(channels) > MAX_CHANNELS {
+                            return Err(CompileError::TooLarge {
+                                what: "channels on one audio port",
+                                limit: MAX_CHANNELS,
+                            });
+                        }
+                    }
                 }
             }
             ports.push(NodePorts {
@@ -66,24 +98,6 @@ impl<'a> ResolvedGraph<'a> {
                 outputs,
             });
         }
-        let mut occupants = HashSet::new();
-        let mut assigned = HashSet::new();
-        for &(node, instance) in env.instances {
-            if !ids.contains(&node) || !occupants.insert(instance) || !assigned.insert(node) {
-                return Err(invalid("invalid hosted instance assignment"));
-            }
-            if !matches!(
-                graph.node(node).map(|node| &node.kind),
-                Some(NodeKind::Plugin(_))
-            ) {
-                return Err(invalid("hosted instance assigned to a non-plugin node"));
-            }
-        }
-        let nodes: Vec<_> = graph
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, NodeKind::Plugin(_)) || assigned.contains(&node.id))
-            .collect();
         let mut result = Self {
             nodes,
             links: Vec::new(),
@@ -91,11 +105,7 @@ impl<'a> ResolvedGraph<'a> {
             ports,
             instances: env.instances,
         };
-        let mut destinations = HashSet::new();
         for (link_index, link) in graph.links.iter().enumerate() {
-            if !destinations.insert(link.to) {
-                return Err(invalid("more than one link feeds an input"));
-            }
             let reason = if !ids.contains(&link.from.node) || !ids.contains(&link.to.node) {
                 Some(UnresolvedReason::MissingNode)
             } else if result.node(link.from.node).is_none() || result.node(link.to.node).is_none() {
@@ -109,7 +119,7 @@ impl<'a> ResolvedGraph<'a> {
                     .push(UnresolvedLink { link_index, reason });
                 continue;
             }
-            let (Some(from_port), Some(to_port)) =
+            let (Some((from_port, from_type)), Some((to_port, to_type))) =
                 (result.local(link.from, false), result.local(link.to, true))
             else {
                 result.unresolved.push(UnresolvedLink {
@@ -118,7 +128,7 @@ impl<'a> ResolvedGraph<'a> {
                 });
                 continue;
             };
-            if !result.can_connect(link.from.node, from_port, link.to.node, to_port) {
+            if !from_type.compatible_with(to_type) {
                 return Err(CompileError::TypeMismatch {
                     node: link.to.node,
                     port: to_port,
@@ -134,13 +144,14 @@ impl<'a> ResolvedGraph<'a> {
         Ok(result)
     }
 
-    fn local(&self, endpoint: Endpoint, input: bool) -> Option<u8> {
+    fn local(&self, endpoint: Endpoint, input: bool) -> Option<(u8, PortType)> {
         let ports = self.ports.iter().find(|ports| ports.id == endpoint.node)?;
         let ports = if input { &ports.inputs } else { &ports.outputs };
-        ports
+        let (index, port) = ports
             .iter()
-            .position(|port| port.key == endpoint.port)
-            .and_then(|index| index.try_into().ok())
+            .enumerate()
+            .find(|(_, p)| p.key == endpoint.port)?;
+        Some((index.try_into().ok()?, port.ty))
     }
 
     pub fn output_key(&self, node: NodeId, port: u8) -> PortKey {
@@ -169,24 +180,5 @@ impl<'a> ResolvedGraph<'a> {
             .iter()
             .find(|link| link.to == node && link.to_port == port)
             .map(|link| (link.from, link.from_port))
-    }
-
-    pub fn can_connect(&self, from: NodeId, output: u8, to: NodeId, input: u8) -> bool {
-        let output = self
-            .ports
-            .iter()
-            .find(|ports| ports.id == from)
-            .and_then(|ports| ports.outputs.get(usize::from(output)));
-        let input = self
-            .ports
-            .iter()
-            .find(|ports| ports.id == to)
-            .and_then(|ports| ports.inputs.get(usize::from(input)));
-        from != to
-            && match (output.map(|p| p.ty), input.map(|p| p.ty)) {
-                (Some(PortType::Audio { .. }), Some(PortType::Audio { .. })) => true,
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            }
     }
 }

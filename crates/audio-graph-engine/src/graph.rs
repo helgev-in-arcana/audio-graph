@@ -1,5 +1,7 @@
 //! The editable graph retains endpoints independently of their current layout.
 
+use std::collections::HashSet;
+
 pub(crate) use crate::identity::NodeId;
 use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
 use crate::port::{PortKey, PortType};
@@ -61,7 +63,7 @@ impl Graph {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         for node in &self.nodes {
             if node.id >= self.next_id || !ids.insert(node.id) {
                 return Err("node identities or the next node identity are invalid".into());
@@ -73,6 +75,19 @@ impl Graph {
             .any(|link| !ids.contains(&link.from.node) || !ids.contains(&link.to.node))
         {
             return Err("a link refers to a missing node".into());
+        }
+        self.validate_link_destinations().map_err(str::to_owned)
+    }
+
+    pub(crate) fn validate_link_destinations(&self) -> Result<(), &'static str> {
+        let mut destinations = HashSet::with_capacity(self.links.len());
+        for link in &self.links {
+            if link.from.node == link.to.node {
+                return Err("a link cannot connect a node to itself");
+            }
+            if !destinations.insert(link.to) {
+                return Err("more than one link feeds an input");
+            }
         }
         Ok(())
     }
@@ -197,11 +212,10 @@ impl Graph {
 
     pub fn can_connect(&self, from: NodeId, output: PortKey, to: NodeId, input: PortKey) -> bool {
         from != to
-            && match (self.output_type(from, output), self.input_type(to, input)) {
-                (Some(PortType::Audio { .. }), Some(PortType::Audio { .. })) => true,
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            }
+            && self
+                .output_type(from, output)
+                .zip(self.input_type(to, input))
+                .is_some_and(|(a, b)| a.compatible_with(b))
     }
 
     pub fn connect(&mut self, from: NodeId, output: PortKey, to: NodeId, input: PortKey) -> bool {

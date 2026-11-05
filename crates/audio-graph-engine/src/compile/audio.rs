@@ -1343,19 +1343,15 @@ mod tests {
         assert_eq!(daw_out, [1.5f32; 8], "one fold, not two, and no gain");
     }
 
-    /// A socket wider than the pool's own buffers is refused at compile time.
-    ///
-    /// The editor makes no such socket, but socket widths are serialized and a
-    /// patch can carry any number. Honouring one would write over the buffers
-    /// that follow rather than fail.
+    /// An audio socket cannot use channels reserved for other buses in a pooled buffer.
     #[test]
-    fn a_socket_wider_than_the_pool_is_refused() {
+    fn a_socket_wider_than_one_audio_bus_is_refused() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let output = graph.add(
             NodeKind::AudioOut(AudioOut {
                 bus: 0,
-                channels: crate::ir::MAX_BUFFER_CHANNELS as u16 + 1,
+                channels: crate::ir::MAX_CHANNELS as u16 + 1,
             }),
             [0.0, 0.0],
         );
@@ -1363,7 +1359,7 @@ mod tests {
         assert!(matches!(
             compile(&graph, SLOTS),
             Err(CompileError::TooLarge {
-                what: "channels in one buffer",
+                what: "channels on one audio port",
                 ..
             })
         ));

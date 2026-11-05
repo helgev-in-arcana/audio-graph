@@ -1,7 +1,8 @@
 use audio_graph_engine::{
-    AudioIn, CompileEnv, Constant, Graph, KeyParam, KeyParamMode, KeySplit, KeySwitch,
-    KeySwitchMode, Mix, NodeKind, NoteGate, NoteMerge, Plugin, PluginPorts, PortKey, PortType,
-    Switch, compile, decode_node_data, encode_node_data,
+    AudioIn, CompileEnv, CompileError, Constant, Endpoint, Graph, KeyParam, KeyParamMode, KeySplit,
+    KeySwitch, KeySwitchMode, Link, Mix, NodeKind, NoteGate, NoteMerge, Plugin, PluginPorts,
+    PortKey, PortType, Switch, UnresolvedLink, UnresolvedReason, compile, decode_node_data,
+    encode_node_data,
 };
 
 fn keys(kind: &NodeKind, input: bool) -> Vec<PortKey> {
@@ -190,6 +191,100 @@ fn a_missing_always_on_child_has_no_runtime_assignment() {
     assert!(program.instances().is_empty());
     assert!(!program.is_empty());
     assert_eq!(program.unresolved_links().len(), 1);
+    assert_eq!(graph.links, links);
+
+    let NodeKind::Plugin(plugin) = &mut graph.node_mut(missing).unwrap().kind else {
+        unreachable!()
+    };
+    plugin.ports.audio_in[0].channels = (audio_graph_engine::MAX_CHANNELS + 1) as u16;
+    let unavailable = compile(
+        &graph,
+        CompileEnv {
+            slot_count: 0,
+            instances: &[],
+        },
+    )
+    .unwrap();
+    assert!(!unavailable.is_empty());
+    assert_eq!(unavailable.unresolved_links(), program.unresolved_links());
+    assert!(matches!(
+        compile(
+            &graph,
+            CompileEnv {
+                slot_count: 0,
+                instances: &[(missing, 0)]
+            }
+        ),
+        Err(CompileError::TooLarge {
+            what: "channels on one audio port",
+            ..
+        })
+    ));
+}
+
+/// A missing socket does not permit multiple sources or a self-link to claim it.
+#[test]
+fn invalid_wiring_is_rejected_even_when_the_socket_is_unavailable() {
+    let missing = Endpoint::new(1, PortKey::Fixed(99));
+    let raw = [
+        vec![
+            Link {
+                from: Endpoint::new(0, PortKey::Fixed(0)),
+                to: missing,
+            },
+            Link {
+                from: Endpoint::new(0, PortKey::Fixed(1)),
+                to: missing,
+            },
+        ],
+        vec![Link {
+            from: Endpoint::new(1, PortKey::Fixed(0)),
+            to: missing,
+        }],
+    ];
+    for links in raw {
+        let mut graph = Graph::default_patch();
+        graph.links = links;
+        assert!(Graph::from_parts(graph.nodes.clone(), graph.links.clone(), 2).is_err());
+        assert!(matches!(
+            compile(
+                &graph,
+                CompileEnv {
+                    slot_count: 0,
+                    instances: &[]
+                }
+            ),
+            Err(CompileError::InvalidGraph { .. })
+        ));
+    }
+}
+
+/// A single wire waiting for a missing socket survives import while its independent path runs.
+#[test]
+fn a_missing_socket_is_a_recoverable_link() {
+    let graph = Graph::default_patch();
+    let mut links = graph.links;
+    links.push(Link {
+        from: Endpoint::new(0, PortKey::Fixed(0)),
+        to: Endpoint::new(1, PortKey::Fixed(99)),
+    });
+    let graph = Graph::from_parts(graph.nodes, links.clone(), 2).unwrap();
+    let program = compile(
+        &graph,
+        CompileEnv {
+            slot_count: 0,
+            instances: &[],
+        },
+    )
+    .unwrap();
+    assert!(!program.is_empty());
+    assert_eq!(
+        program.unresolved_links(),
+        &[UnresolvedLink {
+            link_index: 1,
+            reason: UnresolvedReason::MissingPort,
+        }]
+    );
     assert_eq!(graph.links, links);
 }
 

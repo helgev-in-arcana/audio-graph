@@ -16,9 +16,12 @@ pub(crate) fn next_row(next: &mut u32) -> Option<RowId> {
     Some(id)
 }
 
+/// The compiler addresses sockets in each direction with zero-based `u8` indices.
+pub(crate) const MAX_PORTS_PER_DIRECTION: usize = u8::MAX as usize + 1;
+
 /// The data type carried across a connection between ports.
 ///
-/// Connections are only valid between ports of matching types.
+/// Audio ports can be connected across widths; the compiler converts their channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PortType {
@@ -38,6 +41,10 @@ pub enum PortType {
 
 impl PortType {
     pub const STEREO: PortType = PortType::Audio { channels: 2 };
+
+    pub(crate) fn compatible_with(self, other: Self) -> bool {
+        matches!((self, other), (Self::Audio { .. }, Self::Audio { .. })) || self == other
+    }
 
     pub fn label(self) -> String {
         match self {

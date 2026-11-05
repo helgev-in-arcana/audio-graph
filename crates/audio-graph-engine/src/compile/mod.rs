@@ -8,10 +8,9 @@
 //! which input is connected, whether a value needs clamping, what a tempo-sync
 //! rate means in cycles per beat — is settled here.
 //!
-//! Failures are values ([`CompileError`]), not panics. A cycle or a missing
-//! input is an ordinary state for a graph someone is halfway through drawing;
-//! the editor shows the message and keeps running the last program that
-//! compiled.
+//! Missing sockets and unavailable hosted children leave their wires in the
+//! graph while independent routes run. A cycle or a known type mismatch
+//! returns a [`CompileError`] so the editor can keep the last runnable program.
 
 mod audio;
 mod cx;
@@ -702,9 +701,7 @@ mod tests {
         ));
     }
 
-    /// `connect` refuses to make one, so this can only arrive from a file. It
-    /// still has to be caught: the compiler would otherwise read a register
-    /// holding the wrong kind of value.
+    /// A known type mismatch stays editable so the wire can be repaired, but cannot run.
     #[test]
     fn a_hand_written_link_between_two_types_is_refused() {
         let mut graph = Graph::new();
@@ -720,6 +717,7 @@ mod tests {
             from: crate::Endpoint::new(audio, crate::PortKey::Fixed(0)),
             to: crate::Endpoint::new(out, graph.node(out).unwrap().kind.input_ports()[0].key),
         });
+        assert!(graph.validate().is_ok());
         assert!(matches!(
             compile(&graph, SLOTS),
             Err(CompileError::TypeMismatch { .. })
