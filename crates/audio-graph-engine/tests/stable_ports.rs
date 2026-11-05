@@ -26,7 +26,7 @@ fn reload(kind: &NodeKind) -> NodeKind {
 /// Every editable row keeps its surviving connection through deletion, reload, and insertion.
 #[test]
 fn all_dynamic_nodes_keep_row_identity() {
-    let mut plugin_ports = PluginPorts::new(&[], &[2], false, 0);
+    let mut plugin_ports = PluginPorts::new(&[], &[2], false, 0).unwrap();
     plugin_ports.add_param(7, "same parameter");
     plugin_ports.add_param(7, "another row");
     let cases = [
@@ -129,7 +129,7 @@ fn all_dynamic_nodes_keep_row_identity() {
 /// Changing a parameter selection or row order does not change the row's endpoint.
 #[test]
 fn plugin_parameter_targets_are_separate_from_row_identity() {
-    let mut ports = PluginPorts::new(&[2], &[2, 2], false, 0);
+    let mut ports = PluginPorts::new(&[2], &[2, 2], false, 0).unwrap();
     ports.add_param(7, "one");
     ports.add_param(9, "two");
     let mut graph = Graph::new();
@@ -172,7 +172,7 @@ fn a_missing_always_on_child_has_no_runtime_assignment() {
     let mut graph = Graph::default_patch();
     let missing = graph.add(
         NodeKind::Plugin(Plugin {
-            ports: PluginPorts::new(&[2], &[2], false, 0),
+            ports: PluginPorts::new(&[2], &[2], false, 0).unwrap(),
         }),
         [0.0; 2],
     );
@@ -317,7 +317,7 @@ fn first_discovery_allocates_the_initial_output_row() {
     ports.add_param(7, "parameter before loading");
     let parameter = ports.params[0].row_id;
     let node = graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2]);
-    graph.update_plugin_ports(node, PluginPorts::new(&[2], &[2], false, 0));
+    graph.update_plugin_ports(node, PluginPorts::new(&[2], &[2], false, 0).unwrap());
     let NodeKind::Plugin(plugin) = &graph.node(node).unwrap().kind else {
         unreachable!()
     };

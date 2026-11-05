@@ -432,16 +432,16 @@ mod tests {
         );
         let plugin = graph.add(
             NodeKind::Plugin(Plugin {
-                ports: PluginPorts::new(&[2, 2], &[2], false, 0),
+                ports: PluginPorts::new(&[2, 2], &[2], false, 0).unwrap(),
             }),
             [0.0; 2],
         );
         let sidechain = graph.node(plugin).unwrap().kind.input_ports()[1].key;
         graph.connect(source, PortKey::Fixed(0), plugin, sidechain);
-        graph.update_plugin_ports(plugin, PluginPorts::new(&[2], &[2], false, 0));
+        graph.update_plugin_ports(plugin, PluginPorts::new(&[2], &[2], false, 0).unwrap());
         assert_eq!(graph.links.len(), 1);
         assert_eq!(graph.pending_link_count(plugin), 1);
-        graph.update_plugin_ports(plugin, PluginPorts::new(&[2, 2], &[2], false, 0));
+        graph.update_plugin_ports(plugin, PluginPorts::new(&[2, 2], &[2], false, 0).unwrap());
         assert_eq!(graph.pending_link_count(plugin), 0);
         assert_eq!(graph.links[0].to.port, sidechain);
         assert_eq!(

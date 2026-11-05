@@ -136,6 +136,7 @@ impl Document {
         ports: PluginPorts,
         pos: [f32; 2],
     ) -> Result<NodeId, String> {
+        ports.validate()?;
         if pos.iter().any(|coordinate| !coordinate.is_finite()) {
             return Err("non-finite node position".into());
         }
@@ -157,12 +158,14 @@ impl Document {
         &mut self,
         node: NodeId,
         reference: PluginReference,
+        ports: PluginPorts,
     ) -> Result<(), String> {
         let child = self.children.get_mut(&node).ok_or("no plugin node")?;
         *child = PluginRecord {
             reference,
             state: None,
         };
+        self.graph.update_plugin_ports(node, ports);
         self.changed();
         Ok(())
     }

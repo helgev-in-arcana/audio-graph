@@ -243,7 +243,7 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
                 }),
                 [0.0, 0.0],
             );
-            let mut ports = PluginPorts::from_layout(&layout, 0);
+            let mut ports = PluginPorts::from_layout(&layout, 0).unwrap();
             let first_parameter = ports.input_count() + usize::from(ports.accepts_notes);
             let ids = if reverse { [1, 0] } else { [0, 1] };
             for id in ids {
@@ -326,7 +326,7 @@ fn a_failed_configuration_is_silent_and_can_be_rebuilt() {
         [0.0, 0.0],
     );
     mono.node_mut(plugin).unwrap().kind = NodeKind::Plugin(Plugin {
-        ports: PluginPorts::new(&[2], &[1], false, 0),
+        ports: PluginPorts::new(&[2], &[1], false, 0).unwrap(),
     });
     let output = mono.add(
         NodeKind::AudioOut(AudioOut {

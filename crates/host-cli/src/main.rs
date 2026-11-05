@@ -335,7 +335,7 @@ fn cmd_buses(args: &[String]) -> Result<(), String> {
 
     // The same thing again, as the graph will show it.
     println!("\nas a plugin node:");
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
+    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
     let node = audio_graph_engine::NodeKind::Plugin(audio_graph_engine::Plugin { ports });
     for port in node.input_ports() {
         println!("  in  {} ({})", port.name, port.ty.label());
@@ -1789,7 +1789,7 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
 
     let (class, loaded) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
-    let mut ports = PluginPorts::from_layout(&loaded.io_layout(), 0);
+    let mut ports = PluginPorts::from_layout(&loaded.io_layout(), 0)?;
     drop(loaded);
     // Notes in, sound out. A synth with an audio input of its own would put
     // that socket first, ahead of the notes.
@@ -1955,7 +1955,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
     let (class, loaded) = render::load(Path::new(plugin), class_id, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
     let layout = loaded.io_layout();
-    let ports = PluginPorts::from_layout(&layout, 0);
+    let ports = PluginPorts::from_layout(&layout, 0)?;
     drop(loaded);
 
     let outputs = ports.audio_out.len();
@@ -3469,7 +3469,7 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
     let (class, loaded) = render::load(Path::new(plugin), None, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
     let layout = loaded.io_layout();
-    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
+    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
     // One parameter socket, as if the user had pressed "+ param" once.
     if let Some(first) = loaded.params().first() {
         ports.add_param(first.id.0, first.name.clone());

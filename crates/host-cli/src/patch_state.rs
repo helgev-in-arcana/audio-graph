@@ -11,7 +11,7 @@ pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), 
     .map_err(|error| error.to_string())?;
     Ok((
         reference(&class, path),
-        audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0),
+        audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0)?,
     ))
 }
 

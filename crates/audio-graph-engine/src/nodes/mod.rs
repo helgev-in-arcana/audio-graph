@@ -861,7 +861,7 @@ mod tests {
         assert_eq!(split.output_ports()[0].remove, Remove::Held);
 
         let plugin = Plugin {
-            ports: PluginPorts::new(&[], &[2], false, 0),
+            ports: PluginPorts::new(&[], &[2], false, 0).unwrap(),
         };
         assert_eq!(plugin.output_ports()[0].remove, Remove::Held);
     }

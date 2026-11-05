@@ -29,7 +29,7 @@ pub fn ports(
     params: Vec<(u32, String)>,
     latency: u32,
 ) -> PluginPorts {
-    let mut ports = PluginPorts::new(&inputs, &outputs, notes, latency);
+    let mut ports = PluginPorts::new(&inputs, &outputs, notes, latency).unwrap();
     ports.outputs.clear();
     let shown = if shown.is_empty() {
         (0..outputs.len() as u16).collect()

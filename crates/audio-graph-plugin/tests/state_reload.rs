@@ -48,7 +48,7 @@ fn native_port_refresh_preserves_parameter_targets() {
             let NodeKind::Plugin(plugin) = &mut graph.node_mut(child).unwrap().kind else {
                 panic!()
             };
-            plugin.ports = audio_graph_engine::PluginPorts::new(&[2, 2, 2], &[2], true, 0);
+            plugin.ports = audio_graph_engine::PluginPorts::new(&[2, 2, 2], &[2], true, 0).unwrap();
             plugin.ports.add_param(0, "Gain");
             plugin.ports.add_param(1, "Offset");
             let key = audio_graph_engine::PortKey::row(plugin.ports.params[0].row_id, 1);
@@ -83,7 +83,7 @@ fn native_port_refresh_preserves_parameter_targets() {
     .unwrap()
     .param_targets()
     .to_vec();
-    wrapper.shared().discover_ports(child);
+    wrapper.shared().discover_ports(child).unwrap();
     let after = audio_graph_engine::compile(
         &wrapper.shared().graph(),
         CompileEnv {

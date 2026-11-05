@@ -119,6 +119,39 @@ fn duplicate_native_bus_rows_retain_the_complete_document() {
     }
 }
 
+/// An impossible bus width cannot silently alter the meaning of a saved child or its wires.
+#[test]
+fn invalid_native_widths_retain_the_original_project() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for (field, width) in [("audio_in", 40000), ("audio_out", 40000), ("audio_in", 0)] {
+        let mut state: WrapperState = serde_json::from_str(MISSING).unwrap();
+        let ports = &mut state
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_uuid == Plugin::TYPE_ID)
+            .unwrap()
+            .data["ports"];
+        if field == "audio_in" {
+            ports[field][0]["channels"] = width.into();
+        } else {
+            ports[field][0] = width.into();
+        }
+        let original = serde_json::to_string(&state).unwrap();
+        let mut wrapper = Wrapper::default();
+        wrapper.wrapper_params().state.replace(original.clone());
+        wrapper
+            .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+            .unwrap();
+        assert!(
+            wrapper.shared().restore_error().is_some(),
+            "{field}={width}"
+        );
+        wrapper.store_state();
+        assert_eq!(wrapper.wrapper_params().state.current(), original);
+    }
+}
+
 /// Distinct parameter rows may intentionally drive the same native parameter.
 #[test]
 fn duplicate_parameter_targets_keep_their_distinct_rows() {

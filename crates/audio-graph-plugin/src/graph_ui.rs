@@ -704,10 +704,13 @@ impl GraphEditor {
                             if remove_button(ui, port.remove, "remove this output") {
                                 dropped_output = Some(port.key);
                             }
-                            let mut cx = node_ui(ctx, id, self.learning, &arriving);
-                            outcome.changed |=
-                                graph.nodes[index].kind.output_control(ui, i as u8, &mut cx);
-                            actions.append(&mut cx.actions);
+                            if let Ok(port_index) = u8::try_from(i) {
+                                let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                                outcome.changed |= graph.nodes[index]
+                                    .kind
+                                    .output_control(ui, port_index, &mut cx);
+                                actions.append(&mut cx.actions);
+                            }
                         });
                     })
                     .response
@@ -774,11 +777,13 @@ impl GraphEditor {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(port.name.as_ref());
-                                    let mut cx = node_ui(ctx, id, self.learning, &arriving);
-                                    outcome.changed |= graph.nodes[index]
-                                        .kind
-                                        .input_control(ui, i as u8, wired, &mut cx);
-                                    actions.append(&mut cx.actions);
+                                    if let Ok(port_index) = u8::try_from(i) {
+                                        let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                                        outcome.changed |= graph.nodes[index]
+                                            .kind
+                                            .input_control(ui, port_index, wired, &mut cx);
+                                        actions.append(&mut cx.actions);
+                                    }
                                 },
                             );
                         });

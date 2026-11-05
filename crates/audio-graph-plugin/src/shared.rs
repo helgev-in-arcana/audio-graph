@@ -726,7 +726,7 @@ impl Shared {
         }
         self.suspend();
         let result = (|| {
-            let (source, reference) = {
+            let (source, reference, ports) = {
                 let mut main = self.main();
                 let MainState { host, children, .. } = &mut *main;
                 children.load_new(host, path)?
@@ -737,9 +737,7 @@ impl Shared {
                     .content
                     .editable_mut()
                     .ok_or_else(|| "document is retained".to_string())
-                    .and_then(|document| {
-                        document.add_plugin(reference, PluginPorts::default(), pos)
-                    })
+                    .and_then(|document| document.add_plugin(reference, ports, pos))
             };
             let node = match added {
                 Ok(node) => node,
@@ -749,7 +747,6 @@ impl Shared {
                 }
             };
             self.main().children.associate(node, source);
-            self.prepare_host_metadata()?;
             Ok(node)
         })();
         self.finish_child_edit(result)
@@ -986,7 +983,7 @@ impl Shared {
         }
         self.suspend();
         let result = (|| {
-            let (source, reference) = {
+            let (source, reference, ports) = {
                 let mut main = self.main();
                 let index = main
                     .children
@@ -994,25 +991,15 @@ impl Shared {
                     .map(|source| source.index as usize)
                     .or_else(|| main.children.free_index(&main.host))
                     .ok_or("no free plugin instance")?;
-                main.host.load(index, path, None)?;
-                (
-                    main.host
-                        .source(index)
-                        .ok_or("loaded child has no identity")?,
-                    PluginReference::from_native(
-                        main.host
-                            .reference(index)
-                            .ok_or("loaded child has no reference")?,
-                    ),
-                )
+                Children::load_at(&mut main.host, index, path, None, None)?
             };
             self.patch()
                 .content
                 .editable_mut()
                 .ok_or("document is retained")?
-                .replace_plugin(node, reference)?;
+                .replace_plugin(node, reference, ports)?;
             self.main().children.associate(node, source);
-            self.prepare_host_metadata()
+            Ok(())
         })();
         self.finish_child_edit(result)
     }
@@ -1049,14 +1036,14 @@ impl Shared {
             return Ok(0);
         }
         self.suspend();
-        let mut restored = 0;
+        let mut restored = Vec::new();
         let mut problems = Vec::new();
         {
             let mut main = self.main();
             let MainState { host, children, .. } = &mut *main;
             for (node, record) in missing {
                 match children.restore(host, node, &record, known) {
-                    Ok(()) => restored += 1,
+                    Ok(ports) => restored.push((node, ports)),
                     Err(error) => {
                         problems.push(format!("{}: {error}", record.reference.display_name))
                     }
@@ -1070,12 +1057,13 @@ impl Shared {
                 &problems.join("; "),
             );
         }
-        self.prepare_host_metadata()?;
-        self.configure_slots();
-        self.resume()?;
-        self.changed();
-        self.store_state();
-        Ok(restored)
+        let count = restored.len();
+        let edited = self.patch().edit_graph(|graph| {
+            for (node, ports) in restored {
+                graph.update_plugin_ports(node, ports);
+            }
+        });
+        self.finish_child_edit(edited.map(|()| count))
     }
 
     /// Restores a sub-plugin's state with no processor concurrently using its configuration.
@@ -1120,30 +1108,45 @@ impl Shared {
                 reference,
                 state: Some(base64_encode(&bytes)),
             };
-            let loaded = self.main().host.load_sub_state(source.index as usize, data);
-            if let Err(error) = loaded {
-                let restored = {
-                    let mut main = self.main();
-                    let MainState { host, children, .. } = &mut *main;
-                    children.remove(node, host);
-                    children.restore(host, node, &original, &[])
-                };
-                let _ = self.prepare_host_metadata();
-                let error = match restored {
-                    Ok(()) => error,
-                    Err(problem) => {
-                        format!("{error}; restoring the previous state failed: {problem}")
-                    }
-                };
-                self.report_error(self.document_generation(), ErrorSource::State, &error);
-                return Err(error);
-            }
-            self.patch()
+            let loaded = {
+                let mut main = self.main();
+                main.host
+                    .load_sub_state(source.index as usize, data)
+                    .and_then(|()| {
+                        main.host
+                            .prepare_instance(source.index as usize, Children::prepare_ports)
+                    })
+            };
+            let ports = match loaded {
+                Ok(ports) => ports,
+                Err(error) => {
+                    let restored = {
+                        let mut main = self.main();
+                        let MainState { host, children, .. } = &mut *main;
+                        children.remove(node, host);
+                        children.restore(host, node, &original, &[])
+                    };
+                    let error = match restored {
+                        Ok(ports) => {
+                            self.patch()
+                                .edit_graph(|graph| graph.update_plugin_ports(node, ports))?;
+                            error
+                        }
+                        Err(problem) => {
+                            format!("{error}; restoring the previous state failed: {problem}")
+                        }
+                    };
+                    self.report_error(self.document_generation(), ErrorSource::State, &error);
+                    return Err(error);
+                }
+            };
+            let mut patch = self.patch();
+            patch.edit_graph(|graph| graph.update_plugin_ports(node, ports))?;
+            patch
                 .content
                 .editable_mut()
                 .ok_or("document is retained")?
-                .set_child_state(node, data)?;
-            self.prepare_host_metadata()
+                .set_child_state(node, data)
         })();
         self.finish_child_edit(result)
     }
@@ -1266,25 +1269,43 @@ impl Shared {
         }
     }
 
-    pub(crate) fn prepare_host_metadata(&self) -> Result<(), String> {
+    fn prepare_stopped_children(&self) -> Result<(), String> {
+        let mut refreshed = Vec::new();
+        let mut unavailable = Vec::new();
         {
             let mut main = self.main();
-            for instance in 0..main.host.instance_count() {
-                let layout = main.host.io_layout(instance);
-                let input = layout.main_input_channels();
-                let output = layout.outputs.first().map_or(0, |bus| bus.channels);
-                if input == 1 || output == 1 {
-                    let _ = main.host.request_main_bus_channels(
-                        instance,
-                        if input == 1 { 2 } else { input },
-                        if output == 1 { 2 } else { output },
-                    );
+            let MainState { host, children, .. } = &mut *main;
+            for (node, source) in children.list() {
+                let (layout, latency) =
+                    host.prepare_instance(source.index as usize, Children::prepare_layout)?;
+                match PluginPorts::from_layout(&layout, latency) {
+                    Ok(ports) => refreshed.push((node, ports)),
+                    Err(error) => unavailable.push((node, format!("plugin node {node}: {error}"))),
                 }
             }
-            main.host.refresh_metadata()?;
+            for (node, _) in &unavailable {
+                children.remove(*node, host);
+            }
         }
-        self.update_all_ports();
-        Ok(())
+        if !unavailable.is_empty() {
+            self.report_error(
+                self.document_generation(),
+                ErrorSource::State,
+                &unavailable
+                    .into_iter()
+                    .map(|(_, reason)| reason)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+        if refreshed.is_empty() {
+            return Ok(());
+        }
+        self.patch().edit_graph(|graph| {
+            for (node, ports) in refreshed {
+                graph.update_plugin_ports(node, ports);
+            }
+        })
     }
 
     /// Complete descriptor changes before publishing a graph that depends on them.
@@ -1298,30 +1319,27 @@ impl Shared {
                 return Err(error);
             }
         };
-        if update == MetadataUpdate::NeedsDeactivation || self.main().rebind_required {
+        let rebuild = {
+            let main = self.main();
+            update == MetadataUpdate::NeedsDeactivation
+                || main.rebind_required
+                || (update == MetadataUpdate::Refreshed
+                    && (main.config.is_none()
+                        || main.children.list().iter().any(|(_, source)| {
+                            let layout = main.host.io_layout(source.index as usize);
+                            PluginPorts::validate_native_layout(&layout).is_err()
+                        })))
+        };
+        if rebuild {
             self.suspend();
-            if self.main().host.refresh_metadata()? == MetadataUpdate::NeedsDeactivation {
-                return Err("metadata still requires deactivation".into());
-            }
-            self.prepare_host_metadata()?;
+            self.prepare_stopped_children()?;
+            self.configure_slots();
             self.resume()?;
+            self.changed();
         } else if update == MetadataUpdate::Refreshed {
             self.changed();
         }
         Ok(())
-    }
-
-    fn update_all_ports(&self) {
-        let nodes: Vec<_> = self
-            .graph()
-            .nodes
-            .iter()
-            .filter(|node| matches!(node.kind, NodeKind::Plugin(_)))
-            .map(|node| node.id)
-            .collect();
-        for node in nodes {
-            self.update_ports(node);
-        }
     }
 
     /// A single newly added child replaces the untouched default through-connection.
@@ -1400,12 +1418,22 @@ impl Shared {
     }
 
     /// Native metadata refresh preserves saved endpoints even while a port is unavailable.
-    pub fn discover_ports(&self, node: NodeId) {
-        self.update_ports(node);
+    pub fn discover_ports(&self, node: NodeId) -> Result<(), String> {
+        if let Err(error) = self.update_ports(node) {
+            self.suspend();
+            {
+                let mut main = self.main();
+                let MainState { host, children, .. } = &mut *main;
+                children.remove(node, host);
+            }
+            self.report_error(self.document_generation(), ErrorSource::State, &error);
+            return self.finish_child_edit(Err(error));
+        }
         self.publish_graph();
+        Ok(())
     }
 
-    fn update_ports(&self, node: NodeId) {
+    fn update_ports(&self, node: NodeId) -> Result<(), String> {
         let data = {
             let main = self.main();
             main.children.source(node).map(|source| {
@@ -1416,11 +1444,11 @@ impl Shared {
             })
         };
         let Some((layout, latency)) = data else {
-            return;
+            return Ok(());
         };
-        let _ = self.patch().edit_graph(|graph| {
-            graph.update_plugin_ports(node, PluginPorts::from_layout(&layout, latency))
-        });
+        let ports = PluginPorts::from_layout(&layout, latency)?;
+        self.patch()
+            .edit_graph(|graph| graph.update_plugin_ports(node, ports))
     }
 
     pub fn unload(&self) {

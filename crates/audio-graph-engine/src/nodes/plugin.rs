@@ -69,7 +69,35 @@ pub struct Plugin {
 }
 
 impl PluginPorts {
+    fn check_bus_counts(inputs: usize, outputs: usize) -> Result<(), String> {
+        if inputs.max(outputs) > usize::from(u16::MAX) + 1 {
+            return Err("a native bus ordinal does not fit in u16".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_native_layout(layout: &plugin_host::IoLayout) -> Result<(), String> {
+        Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        Self::check_bus_counts(self.audio_in.len(), self.audio_out.len())?;
+        if self
+            .audio_in
+            .iter()
+            .map(|row| row.channels)
+            .chain(self.audio_out.iter().copied())
+            .any(|width| usize::from(width) > crate::MAX_CHANNELS)
+        {
+            return Err("native audio buses must be absent, mono or stereo".into());
+        }
+        if self
+            .audio_in
+            .iter()
+            .any(|row| row.available && row.channels == 0)
+        {
+            return Err("a zero-width native input cannot be available".into());
+        }
         crate::nodes::persistence::validate_row_ids(
             self.next_row_id,
             self.audio_in
@@ -93,7 +121,13 @@ impl PluginPorts {
         Ok(())
     }
 
-    pub fn new(audio_in: &[u16], audio_out: &[u16], accepts_notes: bool, latency: u32) -> Self {
+    pub fn new(
+        audio_in: &[u16],
+        audio_out: &[u16],
+        accepts_notes: bool,
+        latency: u32,
+    ) -> Result<Self, String> {
+        Self::check_bus_counts(audio_in.len(), audio_out.len())?;
         let mut ports = Self {
             audio_out: audio_out.to_vec(),
             accepts_notes,
@@ -112,10 +146,12 @@ impl PluginPorts {
         if let Some(bus) = audio_out.iter().position(|&channels| channels > 0) {
             ports.show_output(bus.try_into().expect("too many output buses"));
         }
-        ports
+        ports.validate()?;
+        Ok(ports)
     }
 
-    pub fn from_layout(layout: &plugin_host::IoLayout, latency: u32) -> Self {
+    pub fn from_layout(layout: &plugin_host::IoLayout, latency: u32) -> Result<Self, String> {
+        Self::validate_native_layout(layout)?;
         // A zero-width bus still occupies its native ordinal, which saved rows reference.
         let widths = |buses: &[plugin_host::BusInfo]| {
             buses
@@ -154,23 +190,10 @@ impl PluginPorts {
         true
     }
 
-    pub fn input_widths(&self) -> Vec<u16> {
-        let count = self
-            .audio_in
-            .iter()
-            .filter(|row| row.available && row.channels > 0)
-            .map(|row| usize::from(row.bus) + 1)
-            .max()
-            .unwrap_or(0);
-        let mut widths = vec![0; count];
-        for row in self
-            .audio_in
-            .iter()
-            .filter(|row| row.available && row.channels > 0)
-        {
-            widths[usize::from(row.bus)] = row.channels;
-        }
-        widths
+    fn available_outputs(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..=u16::MAX)
+            .zip(&self.audio_out)
+            .filter_map(|(bus, &width)| (width > 0).then_some(bus))
     }
 
     pub fn input_count(&self) -> usize {
@@ -229,7 +252,7 @@ fn out_name(bus: u16) -> String {
     if bus == 0 {
         "out".to_string()
     } else {
-        format!("out {}", bus + 1)
+        format!("out {}", u32::from(bus) + 1)
     }
 }
 
@@ -238,6 +261,14 @@ fn check_native_prefix(
     buses: &[u16],
     direction: &str,
 ) -> Result<(), CompileError> {
+    if buses
+        .iter()
+        .any(|&width| usize::from(width) > crate::MAX_CHANNELS)
+    {
+        return Err(CompileError::InvalidGraph {
+            reason: format!("plugin node {node} has an unsupported {direction} bus width"),
+        });
+    }
     // AudioConfig rejects zero-width auxiliary buses, so this prefix cannot retain its ordinals.
     if let Some(index) = buses
         .iter()
@@ -368,7 +399,6 @@ impl Node for Plugin {
             .iter()
             .filter(|row| row.available && row.channels > 0)
             .collect();
-        let widths = self.ports.input_widths();
         let wired = input_rows
             .iter()
             .enumerate()
@@ -376,14 +406,19 @@ impl Node for Plugin {
             .map(|(_, row)| usize::from(row.bus) + 1)
             .max()
             .unwrap_or(0)
-            .max(usize::from(widths.first().is_some_and(|&width| width > 0)));
+            .max(usize::from(input_rows.iter().any(|row| row.bus == 0)));
         if wired > 1 + MAX_AUX_BUSES {
             return Err(CompileError::TooLarge {
                 what: "aux input buses on one plugin",
                 limit: 1 + MAX_AUX_BUSES,
             });
         }
-        let buses = widths[..wired].to_vec();
+        let mut buses = vec![0; wired];
+        for row in &input_rows {
+            if let Some(width) = buses.get_mut(usize::from(row.bus)) {
+                *width = row.channels;
+            }
+        }
         check_native_prefix(cx.node(), &buses, "input")?;
 
         // One buffer per bus, at the width the plugin wants. An unwired bus
@@ -504,7 +539,14 @@ impl Node for Plugin {
             aux_outputs: out_buses.get(1..).unwrap_or(&[]).to_vec(),
         });
 
-        let latency = in_latency + self.ports.latency;
+        let latency = in_latency.checked_add(self.ports.latency).ok_or_else(|| {
+            CompileError::InvalidGraph {
+                reason: format!(
+                    "plugin node {} exceeds the representable path latency",
+                    cx.node()
+                ),
+            }
+        })?;
         if single {
             // Only bus 0 exists, so any socket that reads carries it, and the
             // combo never offers two sockets the same bus.
@@ -741,10 +783,8 @@ impl Node for Plugin {
             .selected_text(out_name(bus))
             .width(ui.available_width().min(72.0))
             .show_ui(ui, |ui| {
-                for candidate in 0..self.ports.audio_out.len() as u16 {
-                    if !self.ports.output_available(candidate)
-                        || (candidate != bus && shown.contains(&candidate))
-                    {
+                for candidate in self.ports.available_outputs() {
+                    if candidate != bus && shown.contains(&candidate) {
                         continue;
                     }
                     if ui
@@ -787,9 +827,7 @@ impl Node for Plugin {
         let shown = self.ports.shown_outputs();
         // The lowest bus not already on a socket, so adding twice gives two
         // different buses rather than two of the same.
-        let Some(next) = (0..self.ports.audio_out.len() as u16)
-            .find(|b| self.ports.output_available(*b) && !shown.contains(b))
-        else {
+        let Some(next) = self.ports.available_outputs().find(|b| !shown.contains(b)) else {
             return;
         };
         self.ports.show_output(next);

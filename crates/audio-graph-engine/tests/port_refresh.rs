@@ -9,7 +9,7 @@ fn plugin(graph: &mut Graph, ports: PluginPorts) -> NodeId {
 }
 
 fn layout(inputs: usize, outputs: usize, notes: bool) -> PluginPorts {
-    PluginPorts::new(&vec![2; inputs], &vec![2; outputs], notes, 0)
+    PluginPorts::new(&vec![2; inputs], &vec![2; outputs], notes, 0).unwrap()
 }
 
 fn native_layout(inputs: &[u16], outputs: &[u16]) -> PluginPorts {
@@ -32,6 +32,7 @@ fn native_layout(inputs: &[u16], outputs: &[u16]) -> PluginPorts {
         },
         0,
     )
+    .unwrap()
 }
 
 fn round_trip(graph: Graph) -> Graph {
@@ -246,7 +247,14 @@ fn input_holes_never_become_a_different_native_bus() {
         ports.audio_in.iter().map(|row| row.bus).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
-    assert_eq!(ports.input_widths(), vec![2, 0, 2]);
+    assert_eq!(
+        ports
+            .audio_in
+            .iter()
+            .map(|row| row.channels)
+            .collect::<Vec<_>>(),
+        vec![2, 0, 2]
+    );
     let child = plugin(&mut graph, ports);
     let key = graph.node(child).unwrap().kind.input_ports()[1].key;
     assert_eq!(
@@ -340,6 +348,74 @@ fn a_zero_width_main_bus_keeps_auxiliary_channels_in_the_aux_slot() {
     assert_eq!(io.aux_inputs, vec![2]);
     assert_eq!(io.output_channels, 0);
     assert_eq!(io.aux_outputs, vec![2]);
+}
+
+/// An unused high native ordinal is representable without requesting that bus from the host.
+#[test]
+fn a_sparse_input_is_limited_only_when_routed() {
+    use audio_graph_engine::{CompileEnv, CompileError, PortKey, compile};
+    let mut ports = native_layout(&[2, 2], &[2]);
+    ports.audio_in[1].bus = u16::MAX;
+    let key = PortKey::row(ports.audio_in[1].id, 0);
+    ports.validate().unwrap();
+    let mut graph = Graph::default_patch();
+    let child = plugin(&mut graph, ports);
+    graph.connect_at(child, 0, 1, 0);
+    let instances = [(child, 0)];
+    let env = CompileEnv {
+        slot_count: 0,
+        instances: &instances,
+    };
+    let program = compile(&graph, env).unwrap();
+    let io = &program.instances()[0];
+    assert_eq!(io.input_channels, 2);
+    assert!(io.aux_inputs.is_empty());
+    assert!(graph.connect(0, PortKey::Fixed(0), child, key));
+    assert!(matches!(
+        compile(&graph, env),
+        Err(CompileError::TooLarge { .. })
+    ));
+    assert_eq!(graph.source_of(child, key).unwrap().node, 0);
+}
+
+/// A native layout cannot wrap an unrepresentable bus number onto bus zero.
+#[test]
+fn native_layouts_must_fit_the_bus_ordinal() {
+    let mut buses = vec![0; usize::from(u16::MAX) + 1];
+    buses[usize::from(u16::MAX)] = 2;
+    let ports = PluginPorts::new(&[], &buses, false, 0).unwrap();
+    assert_eq!(ports.outputs[0].bus, u16::MAX);
+    assert_eq!(
+        NodeKind::Plugin(Plugin { ports }).output_ports()[0].name,
+        "out 65536"
+    );
+    buses.push(2);
+    assert!(PluginPorts::new(&buses, &[2], false, 0).is_err());
+    assert!(PluginPorts::new(&[], &buses, false, 0).is_err());
+}
+
+/// Latencies on consecutive children cannot wrap into a shorter reported signal path.
+#[test]
+fn a_path_latency_must_fit_the_host_sample_count() {
+    use audio_graph_engine::{CompileEnv, compile};
+    let mut graph = Graph::default_patch();
+    let first = plugin(
+        &mut graph,
+        PluginPorts::new(&[2], &[2], false, u32::MAX).unwrap(),
+    );
+    let last = plugin(&mut graph, PluginPorts::new(&[2], &[2], false, 1).unwrap());
+    graph.connect_at(0, 0, first, 0);
+    graph.connect_at(first, 0, last, 0);
+    graph.connect_at(last, 0, 1, 0);
+    let error = compile(
+        &graph,
+        CompileEnv {
+            slot_count: 0,
+            instances: &[(first, 0), (last, 1)],
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("path latency"));
 }
 
 /// A selected output that becomes zero-width remains saved until its native bus returns.

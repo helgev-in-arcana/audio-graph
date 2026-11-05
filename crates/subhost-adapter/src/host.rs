@@ -209,17 +209,18 @@ impl SubHost {
     /// already in it; a DAW does this through the normal state path instead.
     pub fn load_sub_state(&mut self, instance: usize, blob: &[u8]) -> Result<(), String> {
         let loaded = self.at_mut(instance).ok_or("no sub-plugin loaded")?;
-        loaded.plugin.load_state(blob).map_err(|e| e.to_string())?;
+        Self::apply_state(&mut loaded.plugin, blob)?;
+        self.resolve_instance_slots(instance);
+        Ok(())
+    }
+
+    fn apply_state(plugin: &mut dyn SubPluginMain, blob: &[u8]) -> Result<(), String> {
+        plugin.load_state(blob).map_err(|e| e.to_string())?;
         // A plugin may finish taking the blob on a main-thread callback, and
         // until it runs it still reports its old values. Same rule as in
         // `save_instance_state`.
-        loaded.plugin.tick();
-        loaded
-            .plugin
-            .refresh_metadata()
-            .map_err(|e| e.to_string())?;
-        self.resolve_instance_slots(instance);
-
+        plugin.tick();
+        plugin.refresh_metadata().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -277,6 +278,18 @@ impl SubHost {
         path: &Path,
         class_id: Option<&str>,
     ) -> Result<(), String> {
+        self.load_prepared(instance, path, class_id, None, |_| Ok(()))
+    }
+
+    /// Applies the candidate's state and checks its configuration before releasing the current occupant.
+    pub fn load_prepared<T>(
+        &mut self,
+        instance: usize,
+        path: &Path,
+        class_id: Option<&str>,
+        state: Option<&[u8]>,
+        prepare: impl FnOnce(&mut dyn SubPluginMain) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.reserve(instance)?;
         let source =
             InstanceId::new(u32::try_from(instance).map_err(|_| "instance index overflow")?);
@@ -286,6 +299,10 @@ impl SubHost {
         });
         let mut plugin = Plugin::load(path, class_id, context).map_err(|e| e.to_string())?;
         plugin.refresh_metadata().map_err(|e| e.to_string())?;
+        if let Some(bytes) = state {
+            Self::apply_state(&mut plugin, bytes)?;
+        }
+        let prepared = prepare(&mut plugin)?;
 
         let reference = plugin.reference();
 
@@ -303,7 +320,19 @@ impl SubHost {
             plugin,
             reference,
         }));
-        Ok(())
+        Ok(prepared)
+    }
+
+    /// Reconfiguring a stopped child must also refresh any parameter bindings derived from it.
+    pub fn prepare_instance<T>(
+        &mut self,
+        instance: usize,
+        prepare: impl FnOnce(&mut dyn SubPluginMain) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let loaded = self.at_mut(instance).ok_or("no sub-plugin loaded")?;
+        let result = prepare(&mut loaded.plugin)?;
+        self.resolve_instance_slots(instance);
+        Ok(result)
     }
 
     /// Releases native resources and clears their resolved parameter targets.
