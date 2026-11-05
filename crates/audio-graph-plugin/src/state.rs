@@ -9,6 +9,7 @@ use plugin_host::Format;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub const STATE_VERSION: u32 = 2;
+const FIRST_BETA_DOCUMENT_VERSION: u32 = 2;
 pub const PLUGIN_DATA_VERSION: u32 = 1;
 pub const THIS_RELEASE: &str = env!("CARGO_PKG_VERSION");
 
@@ -27,7 +28,7 @@ fn migrate_document(
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or("missing or invalid document version")?;
-    if saved < 2 || saved > current {
+    if !(FIRST_BETA_DOCUMENT_VERSION..=current).contains(&saved) {
         return Err(format!("unsupported document version {saved}"));
     }
     for version in saved..current {
