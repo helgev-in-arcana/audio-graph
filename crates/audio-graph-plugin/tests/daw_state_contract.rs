@@ -219,28 +219,25 @@ fn native_capture_failure_preserves_the_previous_chunk() {
     assert_eq!(gain(&field(params.serialize_fields())), 2.0);
 }
 
-/// An unencodable edit cannot overwrite the last complete persisted document.
+/// A rejected node setting leaves the document editable and later valid edits can still be saved.
 #[test]
-fn serialization_failure_keeps_the_last_good_cache() {
+fn unencodable_edits_never_enter_the_live_document() {
     let _thread = plugin_host::init_thread().unwrap();
     let wrapper = prepared("state-contract-invalid-edit");
     let baseline = wrapper.wrapper_params().state.current();
+    let invalid = wrapper.shared().edit_graph_data(|graph| {
+        graph.add(
+            audio_graph_engine::NodeKind::Constant(audio_graph_engine::Constant {
+                value: f64::NAN,
+            }),
+            [0.0; 2],
+        )
+    });
+    assert!(invalid.is_err());
+    assert_eq!(field(wrapper.wrapper_params().serialize_fields()), baseline);
     wrapper
         .shared()
-        .edit_graph_data(|graph| {
-            graph.add(
-                audio_graph_engine::NodeKind::Constant(audio_graph_engine::Constant {
-                    value: f64::NAN,
-                }),
-                [0.0; 2],
-            )
-        })
+        .edit_graph_data(|graph| graph.nodes[0].pos[0] += 1.0)
         .unwrap();
-    assert_eq!(field(wrapper.wrapper_params().serialize_fields()), baseline);
-    assert!(
-        wrapper
-            .shared()
-            .error_message(audio_graph_plugin::ErrorSource::State)
-            .is_some()
-    );
+    assert_ne!(field(wrapper.wrapper_params().serialize_fields()), baseline);
 }

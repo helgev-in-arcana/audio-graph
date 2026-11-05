@@ -2,7 +2,7 @@ use crate::state::{
     PluginRecord, PluginReference, SavedBinding, SavedSlot, Settings, WrapperState, base64_encode,
 };
 use audio_graph_engine::{Graph, NodeId, NodeKind, Plugin, PluginPorts};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) enum DocumentState {
     Editable(Document),
@@ -98,35 +98,49 @@ impl Document {
     }
 
     pub fn edit_graph<R>(&mut self, edit: impl FnOnce(&mut Graph) -> R) -> Result<R, String> {
-        let previous = self.graph.clone();
-        let result = edit(&mut self.graph);
-        if self
-            .graph
-            .nodes
-            .iter()
-            .any(|node| node.pos.iter().any(|coordinate| !coordinate.is_finite()))
-        {
-            self.graph = previous;
-            return Err("non-finite node position".into());
+        self.edit_graph_with(&mut Graph::new(), edit)
+    }
+
+    /// The canvas reuses its draft between frames. A widget may change a saved position
+    /// without requesting compilation, so the graph itself decides whether to commit.
+    pub(crate) fn edit_graph_with<R>(
+        &mut self,
+        candidate: &mut Graph,
+        edit: impl FnOnce(&mut Graph) -> R,
+    ) -> Result<R, String> {
+        if *candidate != self.graph {
+            candidate.clone_from(&self.graph);
         }
-        let plugins: BTreeSet<_> = self
-            .graph
-            .nodes
-            .iter()
-            .filter_map(|node| matches!(node.kind, NodeKind::Plugin(_)).then_some(node.id))
-            .collect();
-        let owned: BTreeSet<_> = self.children.keys().copied().collect();
-        if plugins != owned {
-            self.graph = previous;
+        let result = edit(candidate);
+        if *candidate == self.graph {
+            return Ok(result);
+        }
+        candidate.validate()?;
+        let mut plugins = 0;
+        for (index, node) in candidate.nodes.iter().enumerate() {
+            if node.pos.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err("non-finite node position".into());
+            }
+            if matches!(node.kind, NodeKind::Plugin(_)) {
+                if !self.children.contains_key(&node.id) {
+                    return Err("plugin ownership changes require a document operation".into());
+                }
+                plugins += 1;
+            }
+            if !self
+                .graph
+                .nodes
+                .get(index)
+                .is_some_and(|old| old.kind == node.kind)
+            {
+                node.kind.validate_settings()?;
+            }
+        }
+        if plugins != self.children.len() {
             return Err("plugin ownership changes require a document operation".into());
         }
-        if let Err(error) = self.graph.validate() {
-            self.graph = previous;
-            return Err(error);
-        }
-        if previous != self.graph {
-            self.changed();
-        }
+        std::mem::swap(&mut self.graph, candidate);
+        self.changed();
         Ok(result)
     }
 
@@ -317,6 +331,68 @@ mod tests {
         assert_eq!(document.graph(), &original);
         document.graph.nodes[0].pos[0] = f32::NAN;
         assert!(document.encode().is_err());
+    }
+
+    /// A reusable canvas draft cannot hide edits or overwrite intervening authoritative graph changes.
+    #[test]
+    fn canvas_edits_use_the_actual_graph_instead_of_the_widget_hint() {
+        let mut document = Document::new();
+        let mut draft = Graph::new();
+        let revision = document.revision();
+        assert!(
+            !document
+                .edit_graph_with(&mut draft, |graph| {
+                    graph.nodes[0].pos = [101.0, 202.0];
+                    false
+                })
+                .unwrap()
+        );
+        assert_eq!(document.graph().nodes[0].pos, [101.0, 202.0]);
+        assert_eq!(document.revision(), revision + 1);
+        document.edit_graph_with(&mut draft, |_| true).unwrap();
+        assert_eq!(document.revision(), revision + 1);
+        document
+            .edit_graph(|graph| graph.nodes[0].pos = [303.0, 404.0])
+            .unwrap();
+        document
+            .edit_graph_with(&mut draft, |graph| {
+                assert_eq!(graph.nodes[0].pos, [303.0, 404.0])
+            })
+            .unwrap();
+        assert_eq!(document.revision(), revision + 2);
+    }
+
+    /// Invalid child port edits are rejected before they can spoil later saves or a subsequent canvas frame.
+    #[test]
+    fn rejected_canvas_edits_preserve_the_graph_and_revision() {
+        let (mut document, node, _) = two_children();
+        let before = document.encode().unwrap();
+        let revision = document.revision();
+        let mut draft = Graph::new();
+        assert!(
+            document
+                .edit_graph_with(&mut draft, |graph| {
+                    let NodeKind::Plugin(plugin) = &mut graph.node_mut(node).unwrap().kind else {
+                        unreachable!()
+                    };
+                    plugin.ports.add_param(17, "gain");
+                    plugin.ports.next_row_id = 0;
+                })
+                .is_err()
+        );
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.encode().unwrap(), before);
+        document
+            .edit_graph_with(&mut draft, |graph| {
+                let NodeKind::Plugin(plugin) = &graph.node(node).unwrap().kind else {
+                    unreachable!()
+                };
+                assert!(plugin.ports.params.is_empty());
+                graph.node_mut(node).unwrap().pos = [1.0, 2.0];
+            })
+            .unwrap();
+        assert_eq!(document.revision(), revision + 1);
+        assert!(Document::decode(&document.encode().unwrap()).is_ok());
     }
 
     /// A save snapshot can receive fresh child state without undoing UI edits made after the save began.

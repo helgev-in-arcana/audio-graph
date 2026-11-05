@@ -128,6 +128,16 @@ impl Patch {
             .ok_or("document is retained")?
             .edit_graph(edit)
     }
+    pub(crate) fn edit_graph_with<R>(
+        &mut self,
+        candidate: &mut Graph,
+        edit: impl FnOnce(&mut Graph) -> R,
+    ) -> Result<R, String> {
+        self.content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .edit_graph_with(candidate, edit)
+    }
     pub(crate) fn restore_error(&self) -> Option<&str> {
         match &self.content {
             DocumentState::Retained { reason, .. } => Some(reason),

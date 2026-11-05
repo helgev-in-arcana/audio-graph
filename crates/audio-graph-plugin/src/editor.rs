@@ -99,6 +99,7 @@ pub struct WrapperEditor {
     commands: Vec<Command>,
     view: View,
     graph_ui: GraphEditor,
+    graph_candidate: audio_graph_engine::Graph,
     /// The DAW's top-level window, so the sub-plugin's editor can be owned by
     /// it and stay in front. Null until `build`, and when standalone.
     daw_window: usize,
@@ -118,6 +119,7 @@ impl WrapperEditor {
             commands: Vec::new(),
             view: View::default(),
             graph_ui: GraphEditor::default(),
+            graph_candidate: audio_graph_engine::Graph::new(),
             daw_window: 0,
         }
     }
@@ -310,9 +312,15 @@ impl WrapperEditor {
             touched: &touched,
         };
 
-        let changed = patch
-            .edit_graph(|graph| self.graph_ui.ui(ui, graph, &context))
-            .unwrap_or(false);
+        let changed = match patch.edit_graph_with(&mut self.graph_candidate, |graph| {
+            self.graph_ui.ui(ui, graph, &context)
+        }) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.status.set(format!("graph edit: {error}"));
+                false
+            }
+        };
         drop(patch);
 
         // Anything the canvas could not do itself: loading a plugin, opening a
