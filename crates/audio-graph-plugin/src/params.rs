@@ -18,7 +18,12 @@ use nice_plug::prelude::*;
 #[derive(Default)]
 pub struct PersistedState {
     mailbox: parking_lot::Mutex<StateMailbox>,
-    capture: OnceLock<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+    capture: OnceLock<OwnerCapture>,
+}
+
+struct OwnerCapture {
+    thread: std::thread::ThreadId,
+    run: Box<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -80,7 +85,12 @@ impl PersistedState {
         capture: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) {
         assert!(
-            self.capture.set(Box::new(capture)).is_ok(),
+            self.capture
+                .set(OwnerCapture {
+                    thread: std::thread::current().id(),
+                    run: Box::new(capture),
+                })
+                .is_ok(),
             "state capture already installed"
         );
     }
@@ -89,6 +99,11 @@ impl PersistedState {
         let Some(capture) = self.capture.get() else {
             return;
         };
+        // A cache-only caller must not reserve capture and make an overlapping
+        // native owner save miss the child's latest state.
+        if std::thread::current().id() != capture.thread {
+            return;
+        }
         let received = {
             let mut mailbox = self.mailbox.lock();
             if mailbox.capturing
@@ -100,7 +115,7 @@ impl PersistedState {
             mailbox.received
         };
         let guard = CaptureGuard(self);
-        if let Some(json) = capture() {
+        if let Some(json) = (capture.run)() {
             let mut mailbox = self.mailbox.lock();
             if mailbox.received == received {
                 mailbox.json = json;
@@ -243,6 +258,46 @@ mod tests {
         });
         assert_eq!(state.map(Clone::clone), "captured");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// An overlapping cache-only save cannot suppress a native capture on the owner thread.
+    #[test]
+    fn a_non_owner_save_never_reserves_the_owner_capture() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let state = PersistedState::default();
+        state.replace("cached".into());
+        assert!(state.acknowledge(state.received().generation));
+        let owner = std::thread::current().id();
+        let (started, seen) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = parking_lot::Mutex::new(released);
+        let entered = started.clone();
+        state.install_capture(move || {
+            if std::thread::current().id() == owner {
+                return Some("fresh".into());
+            }
+            entered.send(true).unwrap();
+            released
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            None
+        });
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let json = state.map(Clone::clone);
+                started.send(false).unwrap();
+                json
+            });
+            let blocked = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            let owner_json = state.map(Clone::clone);
+            if blocked {
+                release.send(()).unwrap();
+            }
+            assert_eq!(worker.join().unwrap(), "cached");
+            assert_eq!(owner_json, "fresh");
+        });
     }
 
     /// Applying an earlier delivery cannot acknowledge a later preset, even when its bytes match.

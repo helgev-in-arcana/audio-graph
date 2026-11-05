@@ -1605,9 +1605,6 @@ impl Shared {
     }
 
     fn capture_state(&self) -> Option<String> {
-        if !self.on_main_thread() {
-            return None;
-        }
         let (epoch, revision, mut snapshot) = {
             let patch = self.capture_patch()?;
             match &patch.content {
