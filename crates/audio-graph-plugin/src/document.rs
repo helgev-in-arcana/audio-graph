@@ -35,8 +35,16 @@ pub struct Document {
 
 impl Document {
     pub fn new() -> Self {
+        Self::with_graph(Graph::default_patch())
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self::with_graph(Graph::new())
+    }
+
+    fn with_graph(graph: Graph) -> Self {
         Self {
-            graph: Graph::default_patch(),
+            graph,
             slots: vec![SavedSlot::default(); crate::SLOT_COUNT],
             children: BTreeMap::new(),
             settings: Settings::default(),
@@ -195,12 +203,6 @@ impl Document {
                 slot.binding = None;
             }
         }
-        self.changed();
-    }
-    pub(crate) fn clear(&mut self) {
-        self.graph = Graph::new();
-        self.children.clear();
-        self.slots.fill(SavedSlot::default());
         self.changed();
     }
     pub(crate) fn set_settings(&mut self, settings: Settings) {

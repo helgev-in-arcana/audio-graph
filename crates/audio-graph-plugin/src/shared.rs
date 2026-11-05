@@ -820,10 +820,11 @@ impl Shared {
                 }
             }
             GraphEdit::Clear | GraphEdit::Reset => {
-                let mut next = Document::new();
-                if matches!(edit, GraphEdit::Clear) {
-                    next.clear();
-                }
+                let next = if matches!(edit, GraphEdit::Clear) {
+                    Document::empty()
+                } else {
+                    Document::new()
+                };
                 self.restore_document(next);
             }
             GraphEdit::Publish => {}
@@ -1357,33 +1358,31 @@ impl Shared {
     pub fn adopt_default_patch(&self) {
         let mut patch = self.patch();
         let _ = patch.edit_graph(|graph| {
-            if graph.nodes.len() != 3 || graph.links.len() != 1 {
+            let initial = Graph::default_patch();
+            let [input, output, child] = graph.nodes.as_slice() else {
+                return;
+            };
+            if graph.nodes[..2] != initial.nodes
+                || graph.links != initial.links
+                || child.id != initial.next_node_id()
+                || !matches!(child.kind, NodeKind::Plugin(_))
+            {
                 return;
             }
-            let Some(plugin) = graph
-                .nodes
-                .iter()
-                .find(|node| matches!(node.kind, NodeKind::Plugin(_)))
-                .map(|node| node.id)
-            else {
+            let (input, output, plugin) = (input.id, output.id, child.id);
+            let Some(out_port) = child.kind.output_ports().first().map(|port| port.key) else {
                 return;
             };
-            let (input, output) = (graph.nodes[0].id, graph.nodes[1].id);
-            graph.links.clear();
-            let Some(port) = graph
-                .node(plugin)
-                .and_then(|node| node.kind.input_ports().first().map(|port| port.key))
-            else {
-                return;
-            };
-            graph.connect(input, audio_graph_engine::PortKey::Fixed(0), plugin, port);
-            let Some(port) = graph
-                .node(plugin)
-                .and_then(|node| node.kind.output_ports().first().map(|port| port.key))
-            else {
-                return;
-            };
-            graph.connect(plugin, port, output, audio_graph_engine::PortKey::Fixed(0));
+            let in_port = child.kind.input_ports().first().map(|port| port.key);
+            if graph.connect(
+                plugin,
+                out_port,
+                output,
+                audio_graph_engine::PortKey::Fixed(0),
+            ) && let Some(port) = in_port
+            {
+                graph.connect(input, audio_graph_engine::PortKey::Fixed(0), plugin, port);
+            }
         });
         drop(patch);
         self.publish_graph();

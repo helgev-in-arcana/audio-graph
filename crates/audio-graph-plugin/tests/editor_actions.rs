@@ -363,6 +363,26 @@ fn adoption_leaves_an_existing_graph_alone() {
     assert_eq!(shared.graph(), before);
 }
 
+/// Adding a child to a custom three-node layout never rewires the user's existing connection.
+#[test]
+fn adoption_requires_the_untouched_default_route() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let wrapper = audio_graph_plugin::Wrapper::default();
+    let shared = wrapper.shared();
+    let child = shared
+        .load(&harness::fixture_as_clap("adopt-custom-patch"))
+        .unwrap();
+    shared
+        .edit_graph_data(|graph| {
+            graph.links.clear();
+            connect(graph, child, 0, 1, 0);
+        })
+        .unwrap();
+    let before = shared.graph();
+    shared.adopt_default_patch();
+    assert_eq!(shared.graph(), before);
+}
+
 /// Verify that graph structure and parameters survive state serialization round trips.
 #[test]
 fn a_graph_survives_the_state_round_trip() {
