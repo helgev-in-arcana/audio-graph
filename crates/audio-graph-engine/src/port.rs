@@ -7,22 +7,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RowId(pub u32);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum PortKey {
-    Fixed(u16),
-    Row { id: RowId, role: u16 },
-}
-
-impl PortKey {
-    pub const fn row(id: RowId, role: u16) -> Self {
-        Self::Row { id, role }
-    }
-}
+pub(crate) use crate::identity::{PortKey, RowId};
 
 pub(crate) fn next_row(next: &mut u32) -> Option<RowId> {
     let following = next.checked_add(1)?;

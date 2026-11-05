@@ -28,21 +28,24 @@ mod compile;
 mod engine;
 mod graph;
 mod handoff;
+mod identity;
 mod ir;
 mod nodes;
 mod notes;
 mod persistence;
 mod port;
 
-pub use compile::{CompileEnv, CompileError, UnresolvedLink, UnresolvedReason, compile};
+pub use compile::{CompileEnv, CompileError, compile};
 pub use engine::{AudioContext, BlockContext, Engine, Granularity};
-pub use graph::{Endpoint, Graph, LineId, Link, Node, NodeId};
+pub use graph::{Endpoint, Graph, LineId, Link, Node};
 pub use handoff::Handoff;
+pub use identity::{NodeId, PortKey, RowId};
 pub use ir::{
     AudioMathOp, AudioOp, Buf, Chunking, DEFAULT_QUANTUM, Detect, Follow, MAX_AUDIO_DELAY_LINES,
     MAX_AUDIO_LANES, MAX_BUFFERS, MAX_CHANNELS, MAX_DELAY_LINES, MAX_DELAY_SECONDS,
     MAX_GRAPH_PARAMS, MAX_LFOS, MAX_REGISTERS, MathOp, NoteOp, Op, Operand, PreparedProgram,
-    Program, ProgramPublisher, QUANTUM_CHOICES, RateSpec, Reg, Waveform,
+    Program, ProgramPublisher, QUANTUM_CHOICES, RateSpec, Reg, UnresolvedLink, UnresolvedReason,
+    Waveform,
 };
 pub use nodes::persistence::{builtin_node_types, decode_node_data, encode_node_data};
 pub use nodes::{
@@ -62,7 +65,7 @@ pub use persistence::{
     NodeData, NodeDataError, NodeMigration, NodeTypeId, NodeTypeIdError, NodeTypeMetadata,
     migrate_node_data,
 };
-pub use port::{Port, PortKey, PortType, Remove, RowId};
+pub use port::{Port, PortType, Remove};
 
 #[cfg(test)]
 extern crate self as audio_graph_engine;

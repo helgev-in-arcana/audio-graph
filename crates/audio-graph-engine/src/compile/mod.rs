@@ -18,8 +18,8 @@ mod cx;
 mod notes;
 mod resolve;
 mod stages;
+pub use resolve::CompileEnv;
 use resolve::ResolvedGraph;
-pub use resolve::{CompileEnv, UnresolvedLink, UnresolvedReason};
 
 pub(crate) use cx::{AudioCx, DeclareCx, ParamCx};
 pub(crate) use notes::NoteCx;

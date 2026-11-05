@@ -9,9 +9,8 @@
 //! resources are moved into [`Engine`][crate::Engine], alongside LFO phases,
 //! delay rings and latches, so swapping a program preserves processing state.
 //!
-//! **Nothing in this module may reach back into the edit side**: no `use` of
-//! `graph`, `nodes` or `port` appears here or in its children. That is what
-//! keeps a `Program` independent of the editable graph's lifetime.
+//! The program owns its socket identities and link diagnostics so the editor
+//! can drop or replace its graph while this program is still running.
 
 mod audio_kernel;
 mod audio_op;
@@ -41,17 +40,23 @@ pub use note_op::{
 
 pub use tremolo::{MAX_TREMOLO_ROWS, MAX_TREMOLOS, TREMOLO_NOTES, TremoloSpec};
 
+pub(crate) use crate::identity::NodeId;
+use crate::identity::PortKey;
 pub use op::{Detect, Follow, MathOp, Op, Operand, RateSpec, Reg, Waveform};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
-/// Unique identifier for a node, persistent across graph recompilations.
-///
-/// Defined here rather than with the graph because a `Program` carries a few of
-/// them: an LFO's phase, a delay line's ring and a latch are matched to their
-/// node across a swap, so that recompiling — which happens on every drag of
-/// every control — does not restart an oscillator, empty a delay or forget which
-/// way a switch was thrown.
-pub type NodeId = u32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnresolvedReason {
+    MissingNode,
+    MissingPort,
+    UnavailableTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnresolvedLink {
+    pub link_index: usize,
+    pub reason: UnresolvedReason,
+}
 
 /// How many sub-plugin parameters one graph may drive directly.
 ///
@@ -307,6 +312,7 @@ pub struct Program {
     /// MIDI tremolo index → its node, carried across recompiles so neither
     /// the grid moves nor a note being cut is lost.
     pub(crate) tremolo_nodes: Vec<NodeId>,
+    pub(crate) unresolved_links: Vec<UnresolvedLink>,
     /// Param output socket → the register holding its value, in the order the
     /// outputs were bound.
     ///
@@ -314,8 +320,7 @@ pub struct Program {
     /// a socket is carrying: every register is written once per row and
     /// never reused, so after a block has run, the register named here still
     /// holds that socket's value from the last row.
-    pub(crate) unresolved_links: Vec<crate::UnresolvedLink>,
-    pub(crate) output_registers: Vec<((NodeId, crate::PortKey), Reg)>,
+    pub(crate) output_registers: Vec<((NodeId, PortKey), Reg)>,
 }
 
 /// A compiled program prepared for its publisher's receiving engine and sample
@@ -545,14 +550,15 @@ impl Program {
         self.latency
     }
 
-    /// Every param output socket this program computes, with the register
-    /// holding its value. See [`Engine::registers`][crate::Engine::registers]
-    /// for where to read it.
-    pub fn unresolved_links(&self) -> &[crate::UnresolvedLink] {
+    /// Link indices in the graph used to compile this program, for diagnostics on that graph.
+    pub fn unresolved_links(&self) -> &[UnresolvedLink] {
         &self.unresolved_links
     }
 
-    pub fn output_registers(&self) -> &[((NodeId, crate::PortKey), Reg)] {
+    /// Every param output socket this program computes, with the register
+    /// holding its value. See [`Engine::registers`][crate::Engine::registers]
+    /// for where to read it.
+    pub fn output_registers(&self) -> &[((NodeId, PortKey), Reg)] {
         &self.output_registers
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::graph::{Endpoint, Graph, Node, NodeId};
+use crate::ir::{UnresolvedLink, UnresolvedReason};
 use crate::nodes::NodeKind;
 use crate::port::{Port, PortKey, PortType};
 
@@ -10,19 +11,6 @@ use super::CompileError;
 pub struct CompileEnv<'a> {
     pub slot_count: usize,
     pub instances: &'a [(NodeId, u32)],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnresolvedReason {
-    MissingNode,
-    MissingPort,
-    UnavailableTarget,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnresolvedLink {
-    pub link_index: usize,
-    pub reason: UnresolvedReason,
 }
 
 #[derive(Debug, Clone, Copy)]

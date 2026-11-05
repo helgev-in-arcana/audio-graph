@@ -1,6 +1,6 @@
 //! The editable graph retains endpoints independently of their current layout.
 
-pub use crate::ir::NodeId;
+pub(crate) use crate::identity::NodeId;
 use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
 use crate::port::{PortKey, PortType};
 use serde::{Deserialize, Serialize};

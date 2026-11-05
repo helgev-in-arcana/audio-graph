@@ -66,7 +66,7 @@ pub const MAX_MERGE_INPUTS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoteStream {
     pub node: super::NodeId,
-    pub port: crate::PortKey,
+    pub port: super::PortKey,
     pub source: Option<NoteBuf>,
     pub kind: NoteStreamKind,
 }
