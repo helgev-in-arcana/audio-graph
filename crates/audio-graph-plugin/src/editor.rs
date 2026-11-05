@@ -59,7 +59,6 @@ enum Command {
 ///
 /// Shared behind a mutex so deferred command execution results can reach the UI
 /// on the subsequent frame.
-/// for it, and its result has to reach the next frame somehow.
 #[derive(Default, Clone)]
 struct Status(Arc<std::sync::Mutex<String>>);
 

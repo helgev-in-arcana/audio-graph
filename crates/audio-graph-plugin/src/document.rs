@@ -10,13 +10,13 @@ pub(crate) enum DocumentState {
 }
 
 impl DocumentState {
-    pub(crate) fn editable(&self) -> Option<&Document> {
+    pub fn editable(&self) -> Option<&Document> {
         match self {
             Self::Editable(document) => Some(document),
             Self::Retained { .. } => None,
         }
     }
-    pub(crate) fn editable_mut(&mut self) -> Option<&mut Document> {
+    pub fn editable_mut(&mut self) -> Option<&mut Document> {
         match self {
             Self::Editable(document) => Some(document),
             Self::Retained { .. } => None,

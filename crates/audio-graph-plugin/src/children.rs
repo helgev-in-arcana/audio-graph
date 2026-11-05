@@ -11,27 +11,27 @@ pub(crate) struct Children {
 }
 
 impl Children {
-    pub(crate) fn list(&self) -> Vec<(NodeId, InstanceId)> {
+    pub fn list(&self) -> Vec<(NodeId, InstanceId)> {
         self.instances
             .iter()
             .map(|(&node, &source)| (node, source))
             .collect()
     }
-    pub(crate) fn source(&self, node: NodeId) -> Option<InstanceId> {
+    pub fn source(&self, node: NodeId) -> Option<InstanceId> {
         self.instances.get(&node).copied()
     }
-    pub(crate) fn free_index(&self, host: &SubHost) -> Option<usize> {
+    pub fn free_index(&self, host: &SubHost) -> Option<usize> {
         (0..host.config().max_instances).find(|&i| !host.is_loaded(i))
     }
-    pub(crate) fn associate(&mut self, node: NodeId, source: InstanceId) {
+    pub fn associate(&mut self, node: NodeId, source: InstanceId) {
         self.instances.insert(node, source);
     }
-    pub(crate) fn remove(&mut self, node: NodeId, host: &mut SubHost) {
+    pub fn remove(&mut self, node: NodeId, host: &mut SubHost) {
         if let Some(source) = self.instances.remove(&node) {
             host.unload(source.index as usize);
         }
     }
-    pub(crate) fn clear(&mut self, host: &mut SubHost) {
+    pub fn clear(&mut self, host: &mut SubHost) {
         self.instances.clear();
         host.unload_all();
     }

@@ -1499,7 +1499,7 @@ impl Shared {
     pub fn shut_down(&self) {
         if !self.on_main_thread() {
             log::warn!(
-                "audio-graph: the plugin was destroyed off its main thread;                  its sub-plugins cannot be torn down"
+                "audio-graph: the plugin was destroyed off its main thread; its sub-plugins cannot be torn down"
             );
             return;
         }

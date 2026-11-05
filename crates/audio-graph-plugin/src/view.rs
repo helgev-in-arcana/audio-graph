@@ -23,19 +23,19 @@ use subhost_adapter::SubHost;
 #[derive(Default, Clone)]
 pub(crate) struct View {
     /// The [`Shared::generation`] the vectors below were built from.
-    pub(crate) generation: u64,
-    pub(crate) class: Option<(String, String)>,
-    pub(crate) loaded: bool,
-    pub(crate) params: Vec<ParamInfo>,
+    pub generation: u64,
+    pub class: Option<(String, String)>,
+    pub loaded: bool,
+    pub params: Vec<ParamInfo>,
     /// `(index, parameter name, currently resolved)`.
-    pub(crate) slots: Vec<(usize, String, bool)>,
+    pub slots: Vec<(usize, String, bool)>,
     /// One entry per instance slot, used by plugin nodes for rendering.
-    pub(crate) instances: Vec<InstanceView>,
-    pub(crate) instances_by_node: Vec<(audio_graph_engine::NodeId, subhost_adapter::InstanceId)>,
-    pub(crate) plugin_names: Vec<(audio_graph_engine::NodeId, String)>,
-    pub(crate) free_instance: Option<usize>,
+    pub instances: Vec<InstanceView>,
+    pub instances_by_node: Vec<(audio_graph_engine::NodeId, subhost_adapter::InstanceId)>,
+    pub plugin_names: Vec<(audio_graph_engine::NodeId, String)>,
+    pub free_instance: Option<usize>,
     /// Whether the sub-plugin supports per-voice modulation.
-    pub(crate) poly_modulation: bool,
+    pub poly_modulation: bool,
 }
 impl View {
     pub fn refresh_from(&mut self, published: &Self) {
@@ -60,7 +60,7 @@ impl View {
     ///
     /// Takes the host and nothing else, which is what keeps this module below
     /// both the state and the editor rather than between them.
-    pub(crate) fn rebuild(&mut self, host: &SubHost, generation: u64) {
+    pub fn rebuild(&mut self, host: &SubHost, generation: u64) {
         self.class = host.class(0).map(|c| (c.name.clone(), c.vendor.clone()));
         self.loaded = host.is_loaded(0);
         self.poly_modulation = host.capabilities(0).poly_modulation;
