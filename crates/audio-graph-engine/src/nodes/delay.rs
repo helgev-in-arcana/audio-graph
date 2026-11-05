@@ -55,7 +55,17 @@ pub struct DelayRead {
     pub time: f64,
 }
 
-crate::nodes::persistence::impl_codec!(DelayWrite);
+fn validate_delay_type(ty: PortType) -> Result<(), String> {
+    match ty {
+        PortType::Param => Ok(()),
+        PortType::Audio { channels } => super::persistence::audio_channels(channels),
+        PortType::Note => Err("note delay lines are unsupported".into()),
+    }
+}
+
+crate::nodes::persistence::impl_codec!(DelayWrite, |node: &DelayWrite| {
+    validate_delay_type(node.ty)
+});
 
 impl DelayWrite {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -66,7 +76,7 @@ impl DelayWrite {
 
 impl Node for DelayWrite {
     fn title(&self) -> String {
-        format!("Delay {} write", self.line + 1)
+        format!("Delay {} write", u64::from(self.line) + 1)
     }
 
     fn input_ports(&self) -> Vec<Port> {
@@ -121,7 +131,10 @@ impl DelayWrite {
     }
 }
 
-crate::nodes::persistence::impl_codec!(DelayRead);
+crate::nodes::persistence::impl_codec!(DelayRead, |node: &DelayRead| {
+    validate_delay_type(node.ty)?;
+    super::persistence::finite([node.max_time, node.time])
+});
 
 impl DelayRead {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -132,7 +145,7 @@ impl DelayRead {
 
 impl Node for DelayRead {
     fn title(&self) -> String {
-        format!("Delay {} read", self.line + 1)
+        format!("Delay {} read", u64::from(self.line) + 1)
     }
 
     /// The single input port controls the delay time via a parameter signal.

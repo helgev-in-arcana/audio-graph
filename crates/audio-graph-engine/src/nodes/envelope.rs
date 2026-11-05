@@ -50,7 +50,9 @@ impl Default for EnvelopeFollower {
     }
 }
 
-crate::nodes::persistence::impl_codec!(EnvelopeFollower);
+crate::nodes::persistence::impl_codec!(EnvelopeFollower, |node: &EnvelopeFollower| {
+    super::persistence::finite([node.attack, node.release])
+});
 
 impl EnvelopeFollower {
     pub const TYPE_ID: crate::NodeTypeId =

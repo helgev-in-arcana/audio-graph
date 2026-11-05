@@ -34,7 +34,9 @@ pub struct MidiDelay {
     pub sync: bool,
 }
 
-crate::nodes::persistence::impl_codec!(MidiDelay);
+crate::nodes::persistence::impl_codec!(MidiDelay, |node: &MidiDelay| {
+    super::persistence::finite([node.seconds])
+});
 
 impl MidiDelay {
     pub const TYPE_ID: crate::NodeTypeId =

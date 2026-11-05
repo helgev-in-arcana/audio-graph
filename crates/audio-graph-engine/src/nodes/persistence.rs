@@ -47,6 +47,42 @@ macro_rules! impl_codec {
 
 pub(crate) use impl_codec;
 
+pub(super) fn finite(values: impl IntoIterator<Item = f64>) -> Result<(), String> {
+    if values.into_iter().all(f64::is_finite) {
+        Ok(())
+    } else {
+        Err("numeric settings must be finite".into())
+    }
+}
+
+pub(super) fn audio_channels(channels: u16) -> Result<(), String> {
+    if (1..=crate::MAX_CHANNELS).contains(&usize::from(channels)) {
+        Ok(())
+    } else {
+        Err(format!("invalid audio channel count {channels}"))
+    }
+}
+
+pub(super) fn midi_values(
+    field: &str,
+    values: impl IntoIterator<Item = u8>,
+    maximum: u8,
+) -> Result<(), String> {
+    if let Some(value) = values.into_iter().find(|&value| value > maximum) {
+        Err(format!("{field} {value} exceeds MIDI maximum {maximum}"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn row_count(count: usize, min: usize, max: usize) -> Result<(), String> {
+    if (min..=max).contains(&count) {
+        Ok(())
+    } else {
+        Err(format!("row count {count} is outside {min}..={max}"))
+    }
+}
+
 pub(crate) fn validate_row_ids(
     next: u32,
     ids: impl IntoIterator<Item = crate::port::RowId>,
@@ -115,6 +151,17 @@ macro_rules! codecs {
         /// Hosted plugin data belongs to the product that owns its native state.
         pub fn builtin_node_types() -> &'static [NodeTypeMetadata] {
             NODE_TYPES
+        }
+
+        impl NodeKind {
+            /// Checks the persistent settings without serializing the node or loading a child.
+            pub fn validate_settings(&self) -> Result<(), String> {
+                match self {
+                    $(NodeKind::$node(value) => value.validate(),)+
+                    NodeKind::NoteIn => Ok(()),
+                    NodeKind::Plugin(plugin) => plugin.ports.validate(),
+                }
+            }
         }
 
         pub fn decode_node_data(saved: NodeData) -> Result<NodeKind, NodeDataError> {

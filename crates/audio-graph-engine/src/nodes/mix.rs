@@ -66,6 +66,13 @@ pub struct MixRow {
 }
 
 crate::nodes::persistence::impl_codec!(Mix, |node: &Mix| {
+    super::persistence::audio_channels(node.channels)?;
+    super::persistence::row_count(node.rows.len(), 1, Mix::ROW_LIMIT)?;
+    for row in &node.rows {
+        if !row.gain.is_finite() || !(db_to_linear(row.gain) as f32).is_finite() {
+            return Err("mix gain must have a finite audio amplitude".into());
+        }
+    }
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         node.rows.iter().map(|row| row.id),
@@ -73,6 +80,8 @@ crate::nodes::persistence::impl_codec!(Mix, |node: &Mix| {
 });
 
 impl Mix {
+    const ROW_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION / 2;
+
     pub fn new(channels: u16, gains: impl IntoIterator<Item = f64>) -> Self {
         let rows: Vec<_> = gains
             .into_iter()
@@ -243,6 +252,9 @@ impl Node for Mix {
     }
 
     fn add_input(&mut self) {
+        if self.rows.len() >= Self::ROW_LIMIT {
+            return;
+        }
         if let Some(id) = next_row(&mut self.next_row_id) {
             self.rows.push(MixRow { id, gain: 0.0 });
         }

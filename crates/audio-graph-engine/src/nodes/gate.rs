@@ -46,7 +46,10 @@ pub struct Gate {
     pub fade_out_ms: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Gate);
+crate::nodes::persistence::impl_codec!(Gate, |node: &Gate| {
+    super::persistence::audio_channels(node.channels)?;
+    super::persistence::finite([node.threshold, node.fade_in_ms, node.fade_out_ms])
+});
 
 impl Gate {
     /// Whether the gain has any distance to travel in time, and so whether the

@@ -215,12 +215,12 @@ pub(crate) fn line_control(ui: &mut egui::Ui, line: &mut u32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label("line");
-        let mut shown = *line + 1;
+        let mut shown = u64::from(*line) + 1;
         if ui
             .add(egui::DragValue::new(&mut shown).range(1..=16))
             .changed()
         {
-            *line = shown.max(1) - 1;
+            *line = (shown.max(1) - 1) as u32;
             changed = true;
         }
     });

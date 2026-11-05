@@ -20,7 +20,7 @@ mod stages;
 pub use resolve::CompileEnv;
 use resolve::ResolvedGraph;
 
-pub(crate) use cx::{AudioCx, DeclareCx, ParamCx};
+pub(crate) use cx::{AudioCx, DeclareCx, MAX_GATED_OUTPUTS, ParamCx};
 pub(crate) use notes::NoteCx;
 
 use crate::graph::{Graph, LineId, NodeId};

@@ -137,7 +137,11 @@ impl TremoloKernel {
     }
 }
 
-crate::nodes::persistence::impl_codec!(AudioTremolo);
+crate::nodes::persistence::impl_codec!(AudioTremolo, |node: &AudioTremolo| {
+    super::persistence::audio_channels(node.channels)?;
+    node.keys.validate()?;
+    super::persistence::finite([node.fade_in_ms, node.fade_out_ms])
+});
 
 impl AudioTremolo {
     pub const TYPE_ID: crate::NodeTypeId =

@@ -24,7 +24,9 @@ pub struct RangeMap {
     pub clamp: bool,
 }
 
-crate::nodes::persistence::impl_codec!(RangeMap);
+crate::nodes::persistence::impl_codec!(RangeMap, |node: &RangeMap| {
+    super::persistence::finite([node.in_lo, node.in_hi, node.out_lo, node.out_hi])
+});
 
 impl RangeMap {
     pub const TYPE_ID: crate::NodeTypeId =

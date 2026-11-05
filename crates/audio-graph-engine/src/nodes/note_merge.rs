@@ -21,6 +21,7 @@ pub struct NoteMerge {
 }
 
 crate::nodes::persistence::impl_codec!(NoteMerge, |node: &NoteMerge| {
+    super::persistence::row_count(node.inputs.len(), 2, MAX_MERGE_INPUTS)?;
     crate::nodes::persistence::validate_row_ids(node.next_row_id, node.inputs.iter().copied())
 });
 
@@ -82,6 +83,9 @@ impl Node for NoteMerge {
     }
 
     fn add_input(&mut self) {
+        if self.inputs.len() >= MAX_MERGE_INPUTS {
+            return;
+        }
         if let Some(id) = next_row(&mut self.next_row_id) {
             self.inputs.push(id);
         }

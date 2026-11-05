@@ -235,6 +235,173 @@ fn non_finite_settings_are_not_serialized() {
     }
 }
 
+fn beta_payload(id: NodeTypeId) -> NodeData {
+    fixtures(id)
+        .into_iter()
+        .find(|(_, node)| node.data_version == 1)
+        .unwrap()
+        .1
+}
+
+/// Patch data cannot redirect an unrepresentable bus or slot by truncating its index.
+#[test]
+fn io_operands_have_architecture_independent_bounds() {
+    for (id, field) in [
+        (AudioIn::TYPE_ID, "bus"),
+        (AudioOut::TYPE_ID, "bus"),
+        (SlotIn::TYPE_ID, "slot"),
+    ] {
+        let mut record = beta_payload(id);
+        record.data[field] = json!(u16::MAX);
+        assert!(decode_node_data(record.clone()).is_ok());
+        record.data[field] = json!(u32::from(u16::MAX) + 1);
+        assert!(matches!(
+            decode_node_data(record),
+            Err(NodeDataError::InvalidData { .. })
+        ));
+    }
+    let mut graph = Graph::new();
+    let slot = graph.add(
+        NodeKind::SlotIn(SlotIn {
+            slot: usize::from(u16::MAX) + 1,
+        }),
+        [0.0; 2],
+    );
+    graph.node_mut(slot).unwrap().always_on = true;
+    assert!(matches!(
+        compile(
+            &graph,
+            CompileEnv {
+                slot_count: usize::from(u16::MAX) + 2,
+                instances: &[]
+            }
+        ),
+        Err(CompileError::BadSlot { .. })
+    ));
+}
+
+/// Individual audio sockets fit a signal bus, and delay lines only accept supported signal types.
+#[test]
+fn audio_node_payloads_reject_invalid_widths_and_delay_types() {
+    for id in [
+        AudioIn::TYPE_ID,
+        AudioOut::TYPE_ID,
+        Mix::TYPE_ID,
+        Gate::TYPE_ID,
+        AudioMath::TYPE_ID,
+        AudioTremolo::TYPE_ID,
+    ] {
+        for channels in [0, 1, 2, 3] {
+            let mut record = beta_payload(id);
+            record.data["channels"] = json!(channels);
+            assert_eq!(
+                decode_node_data(record).is_ok(),
+                (1..=2).contains(&channels),
+                "{id}: {channels}"
+            );
+        }
+    }
+    for id in [DelayRead::TYPE_ID, DelayWrite::TYPE_ID] {
+        for (ty, valid) in [
+            (json!("Note"), false),
+            (json!("Param"), true),
+            (json!({"Audio":{"channels": 0}}), false),
+            (json!({"Audio":{"channels": 1}}), true),
+            (json!({"Audio":{"channels": 2}}), true),
+            (json!({"Audio":{"channels": 3}}), false),
+        ] {
+            let mut record = beta_payload(id);
+            record.data["ty"] = ty;
+            assert_eq!(decode_node_data(record).is_ok(), valid);
+        }
+    }
+}
+
+/// A saved MIDI selector cannot alias a different controller or a key outside the keyboard.
+#[test]
+fn midi_selectors_accept_the_last_valid_value_and_reject_the_next() {
+    for (id, path, max) in [
+        (CcIn::TYPE_ID, "/channel", 15),
+        (CcIn::TYPE_ID, "/cc", 127),
+        (ParamToCc::TYPE_ID, "/channel", 15),
+        (ParamToCc::TYPE_ID, "/cc", 127),
+        (KeySplit::TYPE_ID, "/bands/0/high", 127),
+        (KeySwitch::TYPE_ID, "/rows/0/key", 127),
+        (KeyParam::TYPE_ID, "/rows/0/key", 127),
+        (NoteMute::TYPE_ID, "/keys/0", 127),
+        (NoteFilter::TYPE_ID, "/channels/0", 15),
+        (NoteFilter::TYPE_ID, "/controllers/0", 127),
+        (AudioTremolo::TYPE_ID, "/keys/rows/0/key", 127),
+        (MidiTremolo::TYPE_ID, "/keys/stop_key", 127),
+    ] {
+        for value in [max, max + 1] {
+            let mut record = beta_payload(id);
+            *record.data.pointer_mut(path).unwrap() = json!(value);
+            assert_eq!(
+                decode_node_data(record).is_ok(),
+                value == max,
+                "{id}: {path}"
+            );
+        }
+    }
+}
+
+/// Saved rows may exceed editor limits but cannot exceed the addresses or runtime storage they require.
+#[test]
+fn dynamic_rows_use_their_signal_domain_bounds() {
+    for (id, field, min, max) in [
+        (Mix::TYPE_ID, "/rows", 1, 128),
+        (Switch::TYPE_ID, "/cases", 0, 254),
+        (KeyParam::TYPE_ID, "/rows", 0, 255),
+        (KeySwitch::TYPE_ID, "/rows", 0, 128),
+        (KeySplit::TYPE_ID, "/bands", 0, 255),
+        (NoteMerge::TYPE_ID, "/inputs", 2, 8),
+        (MidiTremolo::TYPE_ID, "/keys/rows", 0, 8),
+        (AudioTremolo::TYPE_ID, "/keys/rows", 0, 8),
+    ] {
+        for count in [0, 1, min, max, max + 1] {
+            let mut record = beta_payload(id);
+            let has_row_ids = record.data.get("next_row_id").is_some();
+            let rows = record
+                .data
+                .pointer_mut(field)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            let template = rows[0].clone();
+            *rows = (1..=count)
+                .map(|row_id| {
+                    let mut row = template.clone();
+                    if id == NoteMerge::TYPE_ID {
+                        row = json!(row_id);
+                    } else if has_row_ids {
+                        row["id"] = json!(row_id);
+                    }
+                    row
+                })
+                .collect();
+            if has_row_ids {
+                record.data["next_row_id"] = json!(count + 1);
+            }
+            assert_eq!(
+                decode_node_data(record).is_ok(),
+                (min..=max).contains(&count),
+                "{id}: {count}"
+            );
+        }
+    }
+}
+
+/// Gain outside the slider range remains valid as long as a sample can represent the linear amplitude.
+#[test]
+fn mix_gains_are_limited_by_representation_instead_of_slider_range() {
+    for (gain, valid) in [(80.0, true), (-1000.0, true), (10_000.0, false)] {
+        let mut record = beta_payload(Mix::TYPE_ID);
+        record.data["rows"][0]["gain"] = json!(gain);
+        assert_eq!(decode_node_data(record).is_ok(), valid);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct First {

@@ -62,6 +62,14 @@ pub struct Case {
 }
 
 crate::nodes::persistence::impl_codec!(Switch, |node: &Switch| {
+    super::persistence::row_count(node.cases.len(), 0, Switch::CASE_LIMIT)?;
+    super::persistence::finite(
+        std::iter::once(node.base).chain(
+            node.cases
+                .iter()
+                .flat_map(|case| [case.threshold, case.value]),
+        ),
+    )?;
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         node.cases.iter().map(|row| row.id),
@@ -69,6 +77,8 @@ crate::nodes::persistence::impl_codec!(Switch, |node: &Switch| {
 });
 
 impl Switch {
+    const CASE_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 2;
+
     pub fn new(base: f64, cases: impl IntoIterator<Item = (f64, f64)>) -> Self {
         let cases: Vec<_> = cases
             .into_iter()
@@ -262,6 +272,9 @@ impl Node for Switch {
     }
 
     fn add_input(&mut self) {
+        if self.cases.len() >= Self::CASE_LIMIT {
+            return;
+        }
         let threshold = self.cases.last().map_or(0.5, |row| row.threshold + 0.5);
         if let Some(id) = next_row(&mut self.next_row_id) {
             self.cases.push(Case {

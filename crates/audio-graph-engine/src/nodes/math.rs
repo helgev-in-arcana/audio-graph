@@ -20,7 +20,9 @@ pub struct Math {
     pub b: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Math);
+crate::nodes::persistence::impl_codec!(Math, |node: &Math| {
+    super::persistence::finite([node.b])
+});
 
 impl Math {
     pub const TYPE_ID: crate::NodeTypeId =

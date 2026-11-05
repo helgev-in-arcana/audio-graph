@@ -27,7 +27,9 @@ pub struct NoteMute {
     pub keys: Vec<u8>,
 }
 
-crate::nodes::persistence::impl_codec!(NoteMute);
+crate::nodes::persistence::impl_codec!(NoteMute, |node: &NoteMute| {
+    super::persistence::midi_values("key", node.keys.iter().copied(), 127)
+});
 
 impl NoteMute {
     pub const TYPE_ID: crate::NodeTypeId =

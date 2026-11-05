@@ -96,6 +96,8 @@ pub struct KeyRow {
 }
 
 crate::nodes::persistence::impl_codec!(KeySwitch, |node: &KeySwitch| {
+    super::persistence::row_count(node.rows.len(), 0, crate::compile::MAX_GATED_OUTPUTS)?;
+    super::persistence::midi_values("key", node.rows.iter().map(|row| row.key), 127)?;
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         node.rows.iter().map(|row| row.id),
@@ -294,7 +296,13 @@ impl Node for KeySwitch {
     fn add_output(&mut self) {
         // A semitone up from the last one: a bank of key switches is a run of
         // adjacent keys far more often than it is not.
-        let key = self.rows.last().map_or(24, |row| row.key.saturating_add(1));
+        if self.rows.len() >= crate::compile::MAX_GATED_OUTPUTS {
+            return;
+        }
+        let key = self
+            .rows
+            .last()
+            .map_or(24, |row| row.key.saturating_add(1).min(127));
         if let Some(id) = next_row(&mut self.next_row_id) {
             self.rows.push(KeyRow { id, key });
         }

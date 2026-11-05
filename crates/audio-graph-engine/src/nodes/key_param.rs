@@ -88,6 +88,9 @@ pub struct ValueRow {
 }
 
 crate::nodes::persistence::impl_codec!(KeyParam, |node: &KeyParam| {
+    super::persistence::row_count(node.rows.len(), 0, KeyParam::ROW_LIMIT)?;
+    super::persistence::midi_values("key", node.rows.iter().map(|row| row.key), 127)?;
+    super::persistence::finite(node.rows.iter().map(|row| row.value))?;
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         node.rows.iter().map(|row| row.id),
@@ -95,6 +98,8 @@ crate::nodes::persistence::impl_codec!(KeyParam, |node: &KeyParam| {
 });
 
 impl KeyParam {
+    const ROW_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 1;
+
     pub fn new(
         mode: KeyParamMode,
         values: impl IntoIterator<Item = (u8, f64)>,
@@ -330,7 +335,13 @@ impl Node for KeyParam {
     fn add_input(&mut self) {
         // A semitone up from the last: a bank of key switches is a run of
         // adjacent keys far more often than it is not.
-        let key = self.rows.last().map_or(24, |row| row.key.saturating_add(1));
+        if self.rows.len() >= Self::ROW_LIMIT {
+            return;
+        }
+        let key = self
+            .rows
+            .last()
+            .map_or(24, |row| row.key.saturating_add(1).min(127));
         if let Some(id) = next_row(&mut self.next_row_id) {
             self.rows.push(ValueRow {
                 id,

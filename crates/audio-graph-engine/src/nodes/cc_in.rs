@@ -54,7 +54,11 @@ impl Default for CcIn {
     }
 }
 
-crate::nodes::persistence::impl_codec!(CcIn);
+crate::nodes::persistence::impl_codec!(CcIn, |node: &CcIn| {
+    super::persistence::midi_values("channel", node.channel, 15)?;
+    super::persistence::midi_values("controller", [node.cc], 127)?;
+    super::persistence::finite([node.initial])
+});
 
 impl CcIn {
     pub const TYPE_ID: crate::NodeTypeId =

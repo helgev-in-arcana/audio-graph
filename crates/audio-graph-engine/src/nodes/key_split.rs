@@ -22,11 +22,10 @@ const TOP_KEY: u8 = 127;
 /// taken out, which is what makes a keyboard split one node rather than a key
 /// mute per layer with the same numbers typed into each of them twice.
 ///
-/// The bands meet and do not overlap. The first runs down from 127, the last
-/// runs down to 0, and each of the others from its own key to one below the
-/// next, so every key on the keyboard leaves exactly one output and no key
-/// leaves two. The first output has no key of its own for that reason: 127 is
-/// not a setting, it is where the keyboard ends.
+/// With descending splits every key leaves one output. The first band starts
+/// at 127, the last ends at 0, and each boundary separates two adjacent bands.
+/// A saved list in another order uses those same boundaries for each output;
+/// it can contain both empty and overlapping bands.
 ///
 /// One band is allowed, and is the whole keyboard on one socket. The count
 /// falls out of the splits with no floor under it — `n` splits are `n + 1`
@@ -64,6 +63,12 @@ pub struct SplitBand {
 }
 
 crate::nodes::persistence::impl_codec!(KeySplit, |node: &KeySplit| {
+    super::persistence::row_count(node.bands.len(), 0, KeySplit::SPLIT_LIMIT)?;
+    super::persistence::midi_values(
+        "band high key",
+        node.bands.iter().map(|row| row.high),
+        TOP_KEY,
+    )?;
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         std::iter::once(node.first_band).chain(node.bands.iter().map(|row| row.id)),
@@ -71,6 +76,8 @@ crate::nodes::persistence::impl_codec!(KeySplit, |node: &KeySplit| {
 });
 
 impl KeySplit {
+    const SPLIT_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 1;
+
     pub fn new(splits: impl IntoIterator<Item = u8>) -> Self {
         let bands: Vec<_> = splits
             .into_iter()
@@ -167,6 +174,7 @@ impl Node for KeySplit {
         let Some((low, high)) = self.band(port) else {
             return 0;
         };
+        let high = high.min(TOP_KEY);
         if low > high {
             return u128::MAX;
         }
@@ -243,6 +251,9 @@ impl Node for KeySplit {
     }
 
     fn add_output(&mut self) {
+        if self.bands.len() >= Self::SPLIT_LIMIT {
+            return;
+        }
         let high = match self.bands.last() {
             Some(row) if row.high > 0 => row.high.saturating_sub(12),
             Some(_) => return,
@@ -300,6 +311,14 @@ mod tests {
                 .count();
             assert_eq!(taking, 1, "key {key} left {taking} outputs");
         }
+    }
+
+    /// A directly constructed band outside the keyboard cannot wrap its mask onto playable keys.
+    #[test]
+    fn keys_outside_the_keyboard_cannot_wrap_a_shift() {
+        let node = KeySplit::new([140, 130]);
+        assert_eq!(node.note_mute(1), u128::MAX);
+        assert_eq!(node.note_mute(2), 0);
     }
 
     /// A node with one band is a wire, and says so by muting nothing — the

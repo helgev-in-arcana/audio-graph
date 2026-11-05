@@ -34,7 +34,11 @@ use crate::ir::{
 /// *input* socket by it. A gate belongs to an output, and a node has both.
 /// Adding this rather than widening the key keeps every existing lookup as it
 /// was.
-const OUTPUT_SOCKET: u8 = 128;
+const OUTPUT_SOCKET: u8 = (crate::port::MAX_PORTS_PER_DIRECTION / 2) as u8;
+
+/// Gated outputs occupy the upper half of the node's byte-sized lane key space.
+pub(crate) const MAX_GATED_OUTPUTS: usize =
+    crate::port::MAX_PORTS_PER_DIRECTION - OUTPUT_SOCKET as usize;
 
 use crate::compile::notes::Notes;
 use crate::nodes::NodeKind;
@@ -366,14 +370,16 @@ impl<'a> ParamCx<'a> {
         }
     }
 
-    pub(crate) fn check_slot(&self, slot: usize) -> Result<(), CompileError> {
-        if slot >= self.slot_count {
-            return Err(CompileError::BadSlot {
-                node: self.id,
-                slot,
-            });
+    pub fn slot_index(&self, slot: usize) -> Result<u16, CompileError> {
+        if slot < self.slot_count
+            && let Ok(index) = u16::try_from(slot)
+        {
+            return Ok(index);
         }
-        Ok(())
+        Err(CompileError::BadSlot {
+            node: self.id,
+            slot,
+        })
     }
 
     /// Drives one of a sub-plugin's own parameters from `reg`.
@@ -424,7 +430,7 @@ impl<'a> ParamCx<'a> {
                 .checked_add(port)
                 .ok_or(CompileError::TooLarge {
                     what: "gated output ports",
-                    limit: 128,
+                    limit: MAX_GATED_OUTPUTS,
                 })?,
             reg,
         )

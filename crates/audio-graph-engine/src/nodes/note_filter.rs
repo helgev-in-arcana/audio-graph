@@ -76,7 +76,10 @@ fn mask<const N: u32>(named: &[u8], mode: FilterMode) -> u128 {
     }
 }
 
-crate::nodes::persistence::impl_codec!(NoteFilter);
+crate::nodes::persistence::impl_codec!(NoteFilter, |node: &NoteFilter| {
+    super::persistence::midi_values("channel", node.channels.iter().copied(), 15)?;
+    super::persistence::midi_values("controller", node.controllers.iter().copied(), 127)
+});
 
 impl NoteFilter {
     pub const TYPE_ID: crate::NodeTypeId =

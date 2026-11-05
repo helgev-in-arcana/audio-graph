@@ -15,7 +15,9 @@ pub struct Constant {
     pub value: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Constant);
+crate::nodes::persistence::impl_codec!(Constant, |node: &Constant| {
+    super::persistence::finite([node.value])
+});
 
 impl Constant {
     pub const TYPE_ID: crate::NodeTypeId =

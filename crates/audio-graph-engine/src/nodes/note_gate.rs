@@ -21,7 +21,9 @@ pub struct NoteGate {
     pub invert: bool,
 }
 
-crate::nodes::persistence::impl_codec!(NoteGate);
+crate::nodes::persistence::impl_codec!(NoteGate, |node: &NoteGate| {
+    super::persistence::finite([node.threshold])
+});
 
 impl NoteGate {
     pub const TYPE_ID: crate::NodeTypeId =

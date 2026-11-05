@@ -14,7 +14,7 @@ use crate::port::{Port, PortKey, PortType};
 #[serde(deny_unknown_fields)]
 pub struct AudioIn {
     #[serde(rename = "bus")]
-    pub bus: usize,
+    pub bus: u16,
     #[serde(rename = "channels")]
     pub channels: u16,
 }
@@ -24,13 +24,13 @@ pub struct AudioIn {
 #[serde(deny_unknown_fields)]
 pub struct AudioOut {
     #[serde(rename = "bus")]
-    pub bus: usize,
+    pub bus: u16,
     #[serde(rename = "channels")]
     pub channels: u16,
 }
 
 /// Constructs a port for an audio bus, marking non-zero bus indices as auxiliary ports.
-fn bus_port(name: &'static str, bus: usize, channels: u16) -> Port {
+fn bus_port(name: &'static str, bus: u16, channels: u16) -> Port {
     let port = Port::new(PortKey::Fixed(0), name, PortType::Audio { channels });
     if bus == 0 { port } else { port.aux() }
 }
@@ -39,7 +39,9 @@ fn bus_port(name: &'static str, bus: usize, channels: u16) -> Port {
 // The audio pass walks the same topological order as the parameter pass and emits
 // their half.
 
-crate::nodes::persistence::impl_codec!(AudioIn);
+crate::nodes::persistence::impl_codec!(AudioIn, |node: &AudioIn| {
+    super::persistence::audio_channels(node.channels)
+});
 
 impl AudioIn {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -50,7 +52,7 @@ impl AudioIn {
 
 impl Node for AudioIn {
     fn title(&self) -> String {
-        format!("Audio In {}", self.bus + 1)
+        format!("Audio In {}", u32::from(self.bus) + 1)
     }
 
     fn input_ports(&self) -> Vec<Port> {
@@ -63,10 +65,7 @@ impl Node for AudioIn {
 
     fn compile_audio(&self, cx: &mut AudioCx) -> Result<(), CompileError> {
         let out = cx.alloc(self.channels, cx.readers())?;
-        cx.emit(AudioOp::Input {
-            out,
-            bus: self.bus as u16,
-        });
+        cx.emit(AudioOp::Input { out, bus: self.bus });
         cx.produce(0, out, 0);
         Ok(())
     }
@@ -92,17 +91,17 @@ impl AudioIn {
 
 /// The bus picker both audio nodes share.
 #[cfg(feature = "ui")]
-fn bus_control(ui: &mut egui::Ui, bus: &mut usize) -> bool {
+fn bus_control(ui: &mut egui::Ui, bus: &mut u16) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label("bus");
         // Display as 1-based index (1: Main, 2: Sidechain).
-        let mut shown = *bus as u32 + 1;
+        let mut shown = u32::from(*bus) + 1;
         if ui
             .add(egui::DragValue::new(&mut shown).range(1..=2))
             .changed()
         {
-            *bus = (shown - 1) as usize;
+            *bus = (shown - 1) as u16;
             changed = true;
         }
         ui.weak(if *bus == 0 { "main" } else { "sidechain" });
@@ -110,7 +109,9 @@ fn bus_control(ui: &mut egui::Ui, bus: &mut usize) -> bool {
     changed
 }
 
-crate::nodes::persistence::impl_codec!(AudioOut);
+crate::nodes::persistence::impl_codec!(AudioOut, |node: &AudioOut| {
+    super::persistence::audio_channels(node.channels)
+});
 
 impl AudioOut {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -121,7 +122,7 @@ impl AudioOut {
 
 impl Node for AudioOut {
     fn title(&self) -> String {
-        format!("Audio Out {}", self.bus + 1)
+        format!("Audio Out {}", u32::from(self.bus) + 1)
     }
 
     fn input_ports(&self) -> Vec<Port> {
@@ -138,7 +139,7 @@ impl Node for AudioOut {
             cx.consume(buf);
             cx.emit(AudioOp::Output {
                 a: buf,
-                bus: self.bus as u16,
+                bus: self.bus,
             });
         }
         Ok(())

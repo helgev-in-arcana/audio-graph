@@ -19,7 +19,11 @@ pub struct SlotIn {
     pub slot: usize,
 }
 
-crate::nodes::persistence::impl_codec!(SlotIn);
+crate::nodes::persistence::impl_codec!(SlotIn, |node: &SlotIn| {
+    u16::try_from(node.slot)
+        .map(|_| ())
+        .map_err(|_| "slot index exceeds the runtime operand".to_owned())
+});
 
 impl SlotIn {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -42,12 +46,9 @@ impl Node for SlotIn {
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
-        cx.check_slot(self.slot)?;
+        let slot = cx.slot_index(self.slot)?;
         let out = cx.alloc()?;
-        cx.emit(Op::Slot {
-            out,
-            slot: self.slot as u16,
-        });
+        cx.emit(Op::Slot { out, slot });
         cx.bind_output(0, out);
         Ok(())
     }

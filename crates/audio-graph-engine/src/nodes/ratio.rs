@@ -33,11 +33,11 @@ impl Ratio {
     /// only a hand-edited patch can hold — split evenly rather than dividing
     /// by zero.
     pub fn share(self) -> f64 {
-        let whole = self.first + self.second;
-        if whole == 0 {
+        let whole = f64::from(self.first) + f64::from(self.second);
+        if whole == 0.0 {
             return 0.5;
         }
-        f64::from(self.first) / f64::from(whole)
+        f64::from(self.first) / whole
     }
 }
 
@@ -53,5 +53,6 @@ mod tests {
         assert_eq!(Ratio::new(3, 1).share(), 0.75);
         assert_eq!(Ratio::new(1, 0).share(), 1.0);
         assert_eq!(Ratio::new(0, 0).share(), 0.5);
+        assert_eq!(Ratio::new(u32::MAX, u32::MAX).share(), 0.5);
     }
 }

@@ -43,7 +43,10 @@ impl Default for ParamToCc {
 pub(crate) const VALUE_PORT: u8 = 0;
 pub(crate) const NOTES_PORT: u8 = 1;
 
-crate::nodes::persistence::impl_codec!(ParamToCc);
+crate::nodes::persistence::impl_codec!(ParamToCc, |node: &ParamToCc| {
+    super::persistence::midi_values("channel", [node.channel], 15)?;
+    super::persistence::midi_values("controller", [node.cc], 127)
+});
 
 impl ParamToCc {
     pub const TYPE_ID: crate::NodeTypeId =

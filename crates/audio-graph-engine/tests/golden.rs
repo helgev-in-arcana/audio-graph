@@ -194,11 +194,11 @@ fn param_sink(graph: &mut Graph) -> NodeId {
     )
 }
 
-fn audio_in(graph: &mut Graph, bus: usize, channels: u16) -> NodeId {
+fn audio_in(graph: &mut Graph, bus: u16, channels: u16) -> NodeId {
     graph.add(NodeKind::AudioIn(AudioIn { bus, channels }), [0.0, 0.0])
 }
 
-fn audio_out(graph: &mut Graph, bus: usize, channels: u16) -> NodeId {
+fn audio_out(graph: &mut Graph, bus: u16, channels: u16) -> NodeId {
     graph.add(NodeKind::AudioOut(AudioOut { bus, channels }), [0.0, 0.0])
 }
 

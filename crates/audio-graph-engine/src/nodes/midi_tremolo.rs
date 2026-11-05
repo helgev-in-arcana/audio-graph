@@ -29,7 +29,7 @@ pub struct MidiTremolo {
     pub mute_keys: bool,
 }
 
-crate::nodes::persistence::impl_codec!(MidiTremolo);
+crate::nodes::persistence::impl_codec!(MidiTremolo, |node: &MidiTremolo| { node.keys.validate() });
 
 impl MidiTremolo {
     pub const TYPE_ID: crate::NodeTypeId =

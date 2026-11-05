@@ -53,6 +53,15 @@ pub struct TremoloKeys {
 }
 
 impl TremoloKeys {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        super::persistence::row_count(self.rows.len(), 0, MAX_TREMOLO_ROWS)?;
+        super::persistence::midi_values(
+            "key",
+            self.rows.iter().map(|row| row.key).chain([self.stop_key]),
+            127,
+        )
+    }
+
     pub(crate) fn spec(&self) -> TremoloSpec {
         let rows = self.rows.len().min(MAX_TREMOLO_ROWS);
         let mut keys = [0; MAX_TREMOLO_ROWS];

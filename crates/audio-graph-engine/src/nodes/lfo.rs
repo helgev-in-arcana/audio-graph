@@ -37,7 +37,13 @@ pub enum Rate {
     Beats(Beats),
 }
 
-crate::nodes::persistence::impl_codec!(Lfo);
+crate::nodes::persistence::impl_codec!(Lfo, |node: &Lfo| {
+    let hz = match node.rate {
+        Rate::Hz(rate) => Some(rate),
+        Rate::Beats(_) => None,
+    };
+    super::persistence::finite([node.phase, node.depth, node.offset].into_iter().chain(hz))
+});
 
 impl Lfo {
     pub const TYPE_ID: crate::NodeTypeId =

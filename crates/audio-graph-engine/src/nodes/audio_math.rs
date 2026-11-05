@@ -27,7 +27,9 @@ pub struct AudioMath {
     pub op: AudioMathOp,
 }
 
-crate::nodes::persistence::impl_codec!(AudioMath);
+crate::nodes::persistence::impl_codec!(AudioMath, |node: &AudioMath| {
+    super::persistence::audio_channels(node.channels)
+});
 
 impl AudioMath {
     fn ty(&self) -> PortType {
