@@ -121,6 +121,10 @@ impl AudioOut {
 }
 
 impl Node for AudioOut {
+    fn is_sink(&self) -> bool {
+        true
+    }
+
     fn title(&self) -> String {
         format!("Audio Out {}", u32::from(self.bus) + 1)
     }

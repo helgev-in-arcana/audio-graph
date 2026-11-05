@@ -128,7 +128,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     let sinks: Vec<NodeId> = graph
         .nodes
         .iter()
-        .filter(|n| n.kind.output_ports().is_empty() || n.always_on)
+        .filter(|n| n.always_on || n.kind.is_sink())
         .map(|n| n.id)
         .collect();
 
@@ -383,6 +383,32 @@ mod tests {
         let program = compile(&Graph::new(), SLOTS).unwrap();
         assert!(program.is_empty());
         assert_eq!(program.registers, 0);
+    }
+
+    /// A note router with no destinations cannot activate an otherwise disconnected note cycle.
+    #[test]
+    fn an_empty_key_switch_is_only_a_root_when_marked_always_on() {
+        use crate::{KeySwitch, KeySwitchMode, NoteMerge};
+        let mut graph = Graph::default_patch();
+        let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+        let first = graph.add(NodeKind::NoteMerge(NoteMerge::new(2)), [0.0; 2]);
+        let second = graph.add(NodeKind::NoteMerge(NoteMerge::new(2)), [0.0; 2]);
+        let router = graph.add(
+            NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Select, [], false)),
+            [0.0; 2],
+        );
+        assert!(graph.connect_at(notes, 0, first, 0));
+        assert!(graph.connect_at(first, 0, second, 0));
+        assert!(graph.connect_at(second, 0, first, 1));
+        assert!(graph.connect_at(first, 0, router, 0));
+        let program = compile(&graph, SLOTS).unwrap();
+        assert!(!program.is_empty());
+        assert!(program.note_ops.is_empty());
+        graph.node_mut(router).unwrap().always_on = true;
+        assert!(matches!(
+            compile(&graph, SLOTS),
+            Err(CompileError::Cycle { .. })
+        ));
     }
 
     #[test]

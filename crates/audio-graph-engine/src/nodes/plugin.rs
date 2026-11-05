@@ -260,6 +260,13 @@ impl Plugin {
 }
 
 impl Node for Plugin {
+    fn is_sink(&self) -> bool {
+        self.ports
+            .outputs
+            .iter()
+            .all(|row| !self.ports.output_available(row.bus))
+    }
+
     fn title(&self) -> String {
         "Plugin".into()
     }

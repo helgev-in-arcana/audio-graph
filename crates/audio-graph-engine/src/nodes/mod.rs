@@ -97,6 +97,11 @@ pub(crate) trait Node {
     fn input_ports(&self) -> Vec<Port>;
     fn output_ports(&self) -> Vec<Port>;
 
+    /// A sink consumes its inputs even when no downstream socket needs its output.
+    fn is_sink(&self) -> bool {
+        false
+    }
+
     /// Says what has to be booked before anything is emitted — today, delay
     /// lines. Runs over the whole graph before either half compiles.
     fn declare(&self, cx: &mut DeclareCx) -> Result<(), CompileError> {
@@ -424,9 +429,13 @@ impl NodeKind {
         for_kind!(self, node => node.input_ports())
     }
 
-    /// This kind's output sockets, in order. Empty for a sink node.
+    /// This kind's output sockets, in order.
     pub fn output_ports(&self) -> Vec<Port> {
         for_kind!(self, node => node.output_ports())
+    }
+
+    pub(crate) fn is_sink(&self) -> bool {
+        for_kind!(self, node => node.is_sink())
     }
 
     pub fn title(&self) -> String {

@@ -75,6 +75,10 @@ impl DelayWrite {
 }
 
 impl Node for DelayWrite {
+    fn is_sink(&self) -> bool {
+        true
+    }
+
     fn title(&self) -> String {
         format!("Delay {} write", u64::from(self.line) + 1)
     }
