@@ -104,7 +104,8 @@ impl Node for Lfo {
                 .add(
                     egui::DragValue::new(&mut self.phase)
                         .speed(0.01)
-                        .range(0.0..=1.0),
+                        .range(0.0..=1.0)
+                        .clamp_existing_to_range(false),
                 )
                 .changed();
         });
@@ -114,7 +115,8 @@ impl Node for Lfo {
                 .add(
                     egui::DragValue::new(&mut self.depth)
                         .speed(0.01)
-                        .range(-1.0..=1.0),
+                        .range(-1.0..=1.0)
+                        .clamp_existing_to_range(false),
                 )
                 .changed();
             ui.label("centre");
@@ -122,7 +124,8 @@ impl Node for Lfo {
                 .add(
                     egui::DragValue::new(&mut self.offset)
                         .speed(0.01)
-                        .range(-1.0..=1.0),
+                        .range(-1.0..=1.0)
+                        .clamp_existing_to_range(false),
                 )
                 .changed();
         });

@@ -887,6 +887,50 @@ mod tests {
         );
     }
 
+    /// Drawing the delay controls must preserve saved values outside their drag ranges.
+    #[test]
+    fn viewing_delay_settings_preserves_their_saved_times() {
+        let mut midi = MidiDelay {
+            seconds: -1.0,
+            beats: Beats::new(1, 1),
+            sync: false,
+        };
+        let mut context = widgets::NodeUi {
+            node: 0,
+            plugin_name: None,
+            instance: None,
+            slot_count: 32,
+            bindings: &[],
+            live: &[],
+            inputs: &[],
+            poly_modulation: false,
+            quantum: 32,
+            resolution: 32,
+            sample_rate: 48_000.0,
+            instances: &[],
+            touched: &[],
+            learning: None,
+            actions: Vec::new(),
+        };
+        for (max_time, time) in [(15.0, -1.0), (-1.0, 0.25)] {
+            let mut read = DelayRead {
+                line: 0,
+                ty: PortType::STEREO,
+                max_time,
+                time,
+            };
+            egui::__run_test_ui(|ui| {
+                read.controls(ui, &mut context);
+                read.input_control(ui, 0, false, &mut context);
+                midi.input_control(ui, 1, false, &mut context);
+            });
+            assert_eq!(
+                (read.max_time, read.time, midi.seconds),
+                (max_time, time, -1.0)
+            );
+        }
+    }
+
     /// A group at its floor keeps its remove button, greyed. Dropping the
     /// button instead moves every other control on that row by its width, and
     /// it does so on the click that took the second-to-last socket away — the

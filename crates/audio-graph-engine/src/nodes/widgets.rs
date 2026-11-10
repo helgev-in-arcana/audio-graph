@@ -217,7 +217,11 @@ pub(crate) fn line_control(ui: &mut egui::Ui, line: &mut u32) -> bool {
         ui.label("line");
         let mut shown = u64::from(*line) + 1;
         if ui
-            .add(egui::DragValue::new(&mut shown).range(1..=16))
+            .add(
+                egui::DragValue::new(&mut shown)
+                    .range(1..=16)
+                    .clamp_existing_to_range(false),
+            )
             .changed()
         {
             *line = (shown.max(1) - 1) as u32;
@@ -237,7 +241,11 @@ pub(crate) fn slot_picker(ui: &mut egui::Ui, slot: &mut usize, cx: &NodeUi<'_>) 
         // a user binds the wrong control.
         let mut shown = *slot + 1;
         if ui
-            .add(egui::DragValue::new(&mut shown).range(1..=slots))
+            .add(
+                egui::DragValue::new(&mut shown)
+                    .range(1..=slots)
+                    .clamp_existing_to_range(false),
+            )
             .changed()
         {
             *slot = shown.clamp(1, slots) - 1;
@@ -349,6 +357,7 @@ pub(crate) fn rate_control(ui: &mut egui::Ui, rate: &mut Rate) -> bool {
                         egui::DragValue::new(hz)
                             .speed(0.05)
                             .range(0.0..=40.0)
+                            .clamp_existing_to_range(false)
                             .suffix(" Hz"),
                     )
                     .changed();
@@ -392,7 +401,8 @@ fn beats_parts(
         .add(
             egui::DragValue::new(&mut beats.num)
                 .speed(0.1)
-                .range(1..=Beats::MAX_NUM),
+                .range(1..=Beats::MAX_NUM)
+                .clamp_existing_to_range(false),
         )
         .on_hover_text("beats")
         .changed();
@@ -435,7 +445,8 @@ pub(crate) fn ratio_control(ui: &mut egui::Ui, ratio: &mut Ratio) -> bool {
         .add(
             egui::DragValue::new(&mut ratio.first)
                 .speed(0.1)
-                .range(first_floor..=Ratio::MAX),
+                .range(first_floor..=Ratio::MAX)
+                .clamp_existing_to_range(false),
         )
         .changed();
     ui.label(":");
@@ -444,7 +455,8 @@ pub(crate) fn ratio_control(ui: &mut egui::Ui, ratio: &mut Ratio) -> bool {
         .add(
             egui::DragValue::new(&mut ratio.second)
                 .speed(0.1)
-                .range(second_floor..=Ratio::MAX),
+                .range(second_floor..=Ratio::MAX)
+                .clamp_existing_to_range(false),
         )
         .changed();
     changed

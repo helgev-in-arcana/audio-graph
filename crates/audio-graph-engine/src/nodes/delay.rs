@@ -32,8 +32,8 @@ pub struct DelayWrite {
 /// Reads from the designated delay buffer at a specified delay time. Multiple
 /// read nodes can reference the same line for multi-tap delays.
 ///
-/// `time` is in seconds and is clamped at runtime to a minimum floor: one
-/// sub-block for an audio line, one parameter row for a parameter line.
+/// `time` is in seconds. Audio reads reserve the current chunk and two
+/// interpolation samples. Parameter reads see the value written by a previous row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelayRead {
@@ -41,7 +41,7 @@ pub struct DelayRead {
     pub line: LineId,
     #[serde(rename = "ty")]
     pub ty: PortType,
-    /// The maximum delay time in seconds.
+    /// Requested ring duration in seconds. Readers on the same line share the largest request.
     ///
     /// A ring buffer is allocated during activation because allocating on the audio
     /// thread is forbidden. Therefore, `max_time` cannot be automatable, as changing
@@ -219,17 +219,14 @@ impl Node for DelayRead {
     fn controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
         let mut changed = line_control(ui, &mut self.line);
         let floor = self.floor(cx);
-        if self.time < floor {
-            self.time = floor;
-            changed = true;
-        }
         ui.horizontal(|ui| {
             ui.label("max (s)");
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut self.max_time)
                         .speed(0.01)
-                        .range(0.01..=2.0),
+                        .range(0.01..=2.0)
+                        .clamp_existing_to_range(false),
                 )
                 .changed();
         });
@@ -240,8 +237,6 @@ impl Node for DelayRead {
     }
 
     /// The delay time, on the row of the socket that sweeps it.
-    ///
-    /// Holds the delay time at or above [`DelayRead::floor`].
     #[cfg(feature = "ui")]
     fn input_control(
         &mut self,
@@ -254,25 +249,19 @@ impl Node for DelayRead {
             return false;
         }
         let floor = self.floor(cx);
-        let max_time = self.max_time;
-        let time = &mut self.time;
-        let mut changed = false;
-        if *time < floor {
-            *time = floor;
-            changed = true;
-        }
-        changed
-            | fallback(ui, connected, cx.input(port), time, |ui, time| {
-                ui.add(
-                    egui::DragValue::new(time)
-                        .speed(0.001)
-                        .range(floor..=max_time)
-                        .fixed_decimals(decimals::SECONDS)
-                        .suffix(" s"),
-                )
-                .on_hover_text("wire this socket to sweep it — the pitch moves with it")
-                .changed()
-            })
+        let ceiling = self.max_time.max(floor);
+        fallback(ui, connected, cx.input(port), &mut self.time, |ui, time| {
+            ui.add(
+                egui::DragValue::new(time)
+                    .speed(0.001)
+                    .range(floor..=ceiling)
+                    .clamp_existing_to_range(false)
+                    .fixed_decimals(decimals::SECONDS)
+                    .suffix(" s"),
+            )
+            .on_hover_text("wire this socket to sweep it — the pitch moves with it")
+            .changed()
+        })
     }
 }
 

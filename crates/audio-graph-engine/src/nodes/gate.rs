@@ -185,7 +185,12 @@ impl Node for Gate {
             ui.horizontal(|ui| {
                 ui.label(label);
                 changed |= ui
-                    .add(egui::DragValue::new(value).speed(0.1).range(0.0..=1000.0))
+                    .add(
+                        egui::DragValue::new(value)
+                            .speed(0.1)
+                            .range(0.0..=1000.0)
+                            .clamp_existing_to_range(false),
+                    )
                     .on_hover_text("zero switches hard, which clicks on anything loud")
                     .changed();
             });

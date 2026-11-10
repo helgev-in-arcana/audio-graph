@@ -98,13 +98,21 @@ fn bus_control(ui: &mut egui::Ui, bus: &mut u16) -> bool {
         // Display as 1-based index (1: Main, 2: Sidechain).
         let mut shown = u32::from(*bus) + 1;
         if ui
-            .add(egui::DragValue::new(&mut shown).range(1..=2))
+            .add(
+                egui::DragValue::new(&mut shown)
+                    .range(1..=2)
+                    .clamp_existing_to_range(false),
+            )
             .changed()
         {
             *bus = (shown - 1) as u16;
             changed = true;
         }
-        ui.weak(if *bus == 0 { "main" } else { "sidechain" });
+        ui.weak(match *bus {
+            0 => "main",
+            1 => "sidechain",
+            _ => "aux",
+        });
     });
     changed
 }

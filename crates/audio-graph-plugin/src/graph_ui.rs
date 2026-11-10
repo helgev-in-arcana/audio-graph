@@ -1761,6 +1761,53 @@ mod tests {
         canvas.frame(Vec::new());
     }
 
+    /// Opening the editor preserves saved settings outside the ranges offered for dragging.
+    #[test]
+    fn idle_frames_preserve_accepted_settings_outside_widget_ranges() {
+        use audio_graph_engine::{Beats, DelayWrite, PortType, Rate, Ratio, catalogue};
+
+        let mut examples = vec![NodeKind::DelayWrite(DelayWrite {
+            line: 123,
+            ty: PortType::Param,
+        })];
+        for (_, _, mut kind) in catalogue() {
+            match &mut kind {
+                NodeKind::AudioIn(n) => n.bus = 40,
+                NodeKind::AudioOut(n) => n.bus = 40,
+                NodeKind::SlotIn(n) => n.slot = 40,
+                NodeKind::Lfo(n) => {
+                    n.rate = Rate::Hz(50.0);
+                    n.phase = 2.25;
+                    n.depth = 3.0;
+                    n.offset = -2.0;
+                }
+                NodeKind::KeySplit(n) => *n = audio_graph_engine::KeySplit::new([40, 80]),
+                NodeKind::AudioTremolo(n) => {
+                    n.keys.share = Ratio::new(32, 1);
+                    n.keys.rows[0].step = Beats::new(96, 4);
+                    n.fade_in_ms = 1500.0;
+                }
+                NodeKind::EnvelopeFollower(n) => n.release = 5.0,
+                NodeKind::Gate(n) => n.fade_out_ms = 1500.0,
+                _ => continue,
+            }
+            examples.push(kind);
+        }
+
+        let mut rewritten = Vec::new();
+        for kind in examples {
+            kind.validate_settings().unwrap();
+            let mut canvas = Canvas::new();
+            canvas.graph = Graph::new();
+            let id = canvas.graph.add(kind.clone(), [40.0, 40.0]);
+            canvas.frame(Vec::new());
+            if canvas.graph.node(id).unwrap().kind != kind {
+                rewritten.push(kind.title());
+            }
+        }
+        assert!(rewritten.is_empty(), "idle drawing changed {rewritten:?}");
+    }
+
     /// The zoom is clamped, and the clamp is not a place the pan can get stuck:
     /// spinning the wheel at the limit must not keep moving the view.
     #[test]

@@ -134,7 +134,12 @@ impl Node for EnvelopeFollower {
             ui.horizontal(|ui| {
                 ui.label(label);
                 changed |= ui
-                    .add(egui::DragValue::new(value).speed(0.005).range(0.0..=most))
+                    .add(
+                        egui::DragValue::new(value)
+                            .speed(0.005)
+                            .range(0.0..=most)
+                            .clamp_existing_to_range(false),
+                    )
                     .changed();
             });
         }

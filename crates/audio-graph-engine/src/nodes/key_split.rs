@@ -228,7 +228,11 @@ impl Node for KeySplit {
         ui.horizontal(|ui| {
             let mut value = i32::from(row.high);
             if ui
-                .add(egui::DragValue::new(&mut value).range(i32::from(floor)..=i32::from(ceiling)))
+                .add(
+                    egui::DragValue::new(&mut value)
+                        .range(i32::from(floor)..=i32::from(ceiling))
+                        .clamp_existing_to_range(false),
+                )
                 .on_hover_text("the highest key of this band; it runs down to one above the next")
                 .changed()
             {
