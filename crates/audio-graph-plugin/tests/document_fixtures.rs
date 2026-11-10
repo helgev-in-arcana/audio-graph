@@ -152,6 +152,103 @@ fn invalid_native_widths_retain_the_original_project() {
     }
 }
 
+fn missing_child_with_sockets(
+    inputs: usize,
+    outputs: usize,
+) -> (WrapperState, audio_graph_engine::NodeId) {
+    let mut state: WrapperState = serde_json::from_str(MISSING).unwrap();
+    let child = state
+        .graph
+        .nodes
+        .iter_mut()
+        .find(|node| node.type_uuid == Plugin::TYPE_ID)
+        .unwrap();
+    let ports = &mut child.data["ports"];
+    let mut next = ports["next_row_id"].as_u64().unwrap();
+    // The fixture already has two audio inputs, one note input, and two selected outputs.
+    let params = ports["params"].as_array_mut().unwrap();
+    while params.len() + 3 < inputs {
+        params.push(serde_json::json!({"row_id": next, "id": 1000 + next, "name": "parameter"}));
+        next += 1;
+    }
+    for bus in ports["audio_out"].as_array().unwrap().len()..outputs {
+        ports["audio_out"].as_array_mut().unwrap().push(2.into());
+        ports["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id": next, "bus": bus}));
+        next += 1;
+    }
+    ports["next_row_id"] = next.into();
+    let id = child.id;
+    (state, id)
+}
+
+/// An archived full input and output bank reloads and compiles with and without a native occupant.
+#[test]
+fn published_plugin_socket_counts_round_trip() {
+    use audio_graph_engine::{CompileEnv, NodeTypeId, compile};
+    #[derive(serde::Deserialize)]
+    struct AcceptedPorts {
+        type_uuid: NodeTypeId,
+        data_version: u32,
+        accepted_visible_inputs: usize,
+        accepted_visible_outputs: usize,
+    }
+    let published: AcceptedPorts = serde_json::from_str(include_str!(
+        "../../../compatibility/fixtures/boundaries/plugin-v1.json"
+    ))
+    .unwrap();
+    let (state, id) = missing_child_with_sockets(
+        published.accepted_visible_inputs,
+        published.accepted_visible_outputs,
+    );
+    let child = state.graph.nodes.iter().find(|node| node.id == id).unwrap();
+    assert_eq!(child.type_uuid, published.type_uuid);
+    assert_eq!(child.data_version, published.data_version);
+    let json = serde_json::to_string(&state).unwrap();
+    let saved = Document::decode(&json).unwrap().encode().unwrap();
+    let doc = Document::decode(&saved).unwrap();
+    let graph = doc.graph();
+    let kind = &graph.node(id).unwrap().kind;
+    assert_eq!(kind.input_ports().len(), published.accepted_visible_inputs);
+    assert_eq!(
+        kind.output_ports().len(),
+        published.accepted_visible_outputs
+    );
+    for instances in [&[][..], &[(id, 0)][..]] {
+        compile(
+            graph,
+            CompileEnv {
+                slot_count: 32,
+                instances,
+            },
+        )
+        .unwrap();
+    }
+}
+
+/// An oversized active port bank preserves the entire delivered project, even if the child is missing.
+#[test]
+fn unaddressable_plugin_sockets_retain_the_original_document() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for (inputs, outputs) in [(257, 2), (5, 257)] {
+        let (state, _) = missing_child_with_sockets(inputs, outputs);
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        let mut wrapper = Wrapper::default();
+        wrapper.wrapper_params().state.replace(json.clone());
+        wrapper
+            .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+            .unwrap();
+        assert!(
+            wrapper.shared().restore_error().is_some(),
+            "{inputs} inputs, {outputs} outputs"
+        );
+        wrapper.store_state();
+        assert_eq!(wrapper.wrapper_params().state.current(), json);
+    }
+}
+
 /// Distinct parameter rows may intentionally drive the same native parameter.
 #[test]
 fn duplicate_parameter_targets_keep_their_distinct_rows() {

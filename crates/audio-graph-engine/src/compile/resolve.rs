@@ -61,8 +61,16 @@ impl<'a> ResolvedGraph<'a> {
             if !ids.insert(node.id) {
                 return Err(invalid("duplicate node identity"));
             }
-            if matches!(node.kind, NodeKind::Plugin(_)) && !assigned.contains(&node.id) {
-                continue;
+            if let NodeKind::Plugin(plugin) = &node.kind {
+                if !assigned.contains(&node.id) {
+                    continue;
+                }
+                if plugin.ports.validate_socket_counts().is_err() {
+                    return Err(CompileError::TooLarge {
+                        what: "ports in one direction",
+                        limit: MAX_PORTS_PER_DIRECTION,
+                    });
+                }
             }
             nodes.push(node);
             let inputs = node.kind.input_ports();

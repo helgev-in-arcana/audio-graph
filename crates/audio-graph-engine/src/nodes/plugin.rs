@@ -5,7 +5,7 @@ use crate::ir::{AudioOp, Buf, MAX_AUX_BUSES};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{CAUTION, NodeAction, NodeUi, shorten};
-use crate::port::{Port, PortKey, PortType, RowId, next_row};
+use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType, RowId, next_row};
 use serde::{Deserialize, Serialize};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
@@ -77,20 +77,70 @@ impl PluginPorts {
     }
 
     pub fn validate_native_layout(layout: &plugin_host::IoLayout) -> Result<(), String> {
-        Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())
+        Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())?;
+        let audio_inputs = layout.inputs.iter().filter(|bus| bus.channels > 0).count();
+        Self::check_socket_counts(audio_inputs + usize::from(layout.accepts_notes), 0)
+    }
+
+    fn check_socket_counts(inputs: usize, outputs: usize) -> Result<(), String> {
+        for (direction, count) in [("input", inputs), ("output", outputs)] {
+            if count > MAX_PORTS_PER_DIRECTION {
+                return Err(format!(
+                    "plugin has {count} visible {direction} sockets; the limit is {MAX_PORTS_PER_DIRECTION}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_widths(mut widths: impl Iterator<Item = u16>) -> Result<(), String> {
+        if widths.any(|width| usize::from(width) > crate::MAX_CHANNELS) {
+            Err("native audio buses must be absent, mono or stereo".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn input_sockets(&self) -> usize {
+        self.input_count() + usize::from(self.accepts_notes) + self.params.len()
+    }
+
+    fn selected_output_count(&self, widths: &[u16]) -> usize {
+        self.outputs
+            .iter()
+            .filter(|row| {
+                widths
+                    .get(usize::from(row.bus))
+                    .is_some_and(|&width| width > 0)
+            })
+            .count()
+    }
+
+    pub(crate) fn validate_socket_counts(&self) -> Result<(), String> {
+        Self::check_socket_counts(
+            self.input_sockets(),
+            self.selected_output_count(&self.audio_out),
+        )
+    }
+
+    fn can_add_param(&self) -> bool {
+        self.next_row_id < u32::MAX && self.input_sockets() < MAX_PORTS_PER_DIRECTION
+    }
+
+    fn can_add_output_row(&self) -> bool {
+        self.next_row_id < u32::MAX
+            && self.selected_output_count(&self.audio_out) < MAX_PORTS_PER_DIRECTION
     }
 
     pub fn validate(&self) -> Result<(), String> {
         Self::check_bus_counts(self.audio_in.len(), self.audio_out.len())?;
-        if self
-            .audio_in
-            .iter()
-            .map(|row| row.channels)
-            .chain(self.audio_out.iter().copied())
-            .any(|width| usize::from(width) > crate::MAX_CHANNELS)
-        {
-            return Err("native audio buses must be absent, mono or stereo".into());
-        }
+        self.validate_socket_counts()?;
+        Self::check_widths(
+            self.audio_in
+                .iter()
+                .map(|row| row.channels)
+                .chain(self.audio_out.iter().copied()),
+        )?;
         if self
             .audio_in
             .iter()
@@ -128,7 +178,11 @@ impl PluginPorts {
         latency: u32,
     ) -> Result<Self, String> {
         Self::check_bus_counts(audio_in.len(), audio_out.len())?;
+        let audio_inputs = audio_in.iter().filter(|&&width| width > 0).count();
+        Self::check_socket_counts(audio_inputs + usize::from(accepts_notes), 0)?;
+        Self::check_widths(audio_in.iter().chain(audio_out).copied())?;
         let mut ports = Self {
+            audio_in: Vec::with_capacity(audio_in.len()),
             audio_out: audio_out.to_vec(),
             accepts_notes,
             latency,
@@ -146,19 +200,14 @@ impl PluginPorts {
         if let Some(bus) = audio_out.iter().position(|&channels| channels > 0) {
             ports.show_output(bus.try_into().expect("too many output buses"));
         }
-        ports.validate()?;
         Ok(ports)
     }
 
     pub fn from_layout(layout: &plugin_host::IoLayout, latency: u32) -> Result<Self, String> {
         Self::validate_native_layout(layout)?;
         // A zero-width bus still occupies its native ordinal, which saved rows reference.
-        let widths = |buses: &[plugin_host::BusInfo]| {
-            buses
-                .iter()
-                .map(|bus| bus.channels.min(crate::MAX_CHANNELS as u16))
-                .collect::<Vec<_>>()
-        };
+        let widths =
+            |buses: &[plugin_host::BusInfo]| buses.iter().map(native_width).collect::<Vec<_>>();
         Self::new(
             &widths(&layout.inputs),
             &widths(&layout.outputs),
@@ -168,6 +217,9 @@ impl PluginPorts {
     }
 
     pub fn add_param(&mut self, id: u32, name: impl Into<String>) -> bool {
+        if !self.can_add_param() {
+            return false;
+        }
         let Some(row_id) = next_row(&mut self.next_row_id) else {
             return false;
         };
@@ -180,7 +232,10 @@ impl PluginPorts {
     }
 
     pub fn show_output(&mut self, bus: u16) -> bool {
-        if !self.output_available(bus) || self.outputs.iter().any(|row| row.bus == bus) {
+        if !self.can_add_output_row()
+            || !self.output_available(bus)
+            || self.outputs.iter().any(|row| row.bus == bus)
+        {
             return false;
         }
         let Some(id) = next_row(&mut self.next_row_id) else {
@@ -246,6 +301,10 @@ impl PluginPorts {
         self.accepts_notes = discovered.accepts_notes;
         self.latency = discovered.latency;
     }
+}
+
+fn native_width(bus: &plugin_host::BusInfo) -> u16 {
+    bus.channels.min(crate::MAX_CHANNELS as u16)
 }
 
 fn out_name(bus: u16) -> String {
@@ -522,7 +581,11 @@ impl Node for Plugin {
         let single = out_buses.len() == 1;
         let readers = cx.readers();
         let output = cx.alloc_avoiding(out_total, if single { readers } else { 1 }, &[input])?;
-        let notes = cx.note_source_of(self.ports.input_count() as u8);
+        let notes = if self.ports.accepts_notes {
+            cx.note_source_of(self.ports.input_count() as u8)
+        } else {
+            None
+        };
         cx.emit(AudioOp::Plugin {
             instance: cx.instance(),
             input,
@@ -652,7 +715,9 @@ impl Node for Plugin {
             && touch.edit != 0
             && touch.edit != since
         {
-            if !self.ports.params.iter().any(|port| port.id == touch.param) {
+            if self.ports.can_add_param()
+                && !self.ports.params.iter().any(|port| port.id == touch.param)
+            {
                 let name = view
                     .params
                     .iter()
@@ -664,7 +729,8 @@ impl Node for Plugin {
             cx.act(NodeAction::StopLearning);
         }
         if ui
-            .add(
+            .add_enabled(
+                armed.is_some() || self.ports.can_add_param(),
                 egui::Button::new("Learn")
                     .small()
                     .selected(armed.is_some())
@@ -813,17 +879,21 @@ impl Node for Plugin {
     /// they are added the way parameter sockets are.
     #[cfg(feature = "ui")]
     fn add_output_label(&self) -> Option<&'static str> {
-        (self.ports.shown_outputs().len()
-            < self
-                .ports
-                .audio_out
-                .iter()
-                .filter(|&&width| width > 0)
-                .count())
+        (self.ports.can_add_output_row()
+            && self.ports.selected_output_count(&self.ports.audio_out)
+                < self
+                    .ports
+                    .audio_out
+                    .iter()
+                    .filter(|&&width| width > 0)
+                    .count())
         .then_some("a socket for another output bus")
     }
 
     fn add_output(&mut self) {
+        if !self.ports.can_add_output_row() {
+            return;
+        }
         let shown = self.ports.shown_outputs();
         // The lowest bus not already on a socket, so adding twice gives two
         // different buses rather than two of the same.
@@ -850,7 +920,9 @@ impl Node for Plugin {
     /// picks what it drives from a dropdown.
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        Some("a socket for another parameter")
+        self.ports
+            .can_add_param()
+            .then_some("a socket for another parameter")
     }
 
     fn add_input(&mut self) {
