@@ -4638,6 +4638,15 @@ fn hear_blocks(
     from: usize,
     events: &[Vec<Event>],
 ) -> (Vec<(usize, Event)>, Vec<Vec<Ended>>) {
+    hear_blocks_at_rate(engine, from, events, RATE)
+}
+
+fn hear_blocks_at_rate(
+    engine: &mut Engine,
+    from: usize,
+    events: &[Vec<Event>],
+    sample_rate: f64,
+) -> (Vec<(usize, Event)>, Vec<Vec<Ended>>) {
     const FRAMES: u32 = 64;
     let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
     let mut schedule = SlotSchedule::new(width, FRAMES, 32).unwrap();
@@ -4655,7 +4664,7 @@ fn hear_blocks(
                 resolution: 32,
                 quantum: 32,
             },
-            RATE,
+            sample_rate,
             120.0,
             &[],
             &mut daw_out,
@@ -4710,6 +4719,20 @@ fn a_midi_delay_hands_the_stream_on_later() {
     blocks[0] = vec![note_on(64, 0)];
     let (heard, _) = hear_blocks(&mut engine, 0, &blocks);
     assert_eq!(notes_only(&heard), vec![(375, "on", 64)]);
+}
+
+/// Negative MIDI delay is immediate, and a saved delay longer than the editor range keeps its deadline.
+#[test]
+fn midi_delay_preserves_deadlines_outside_the_drag_range() {
+    for (seconds, expected) in [(-1.0, 3), (90.0, 723)] {
+        let mut engine = Engine::new();
+        engine.prepare(64, &[]);
+        load(&mut engine, &delayed_synth(seconds, false));
+        let mut blocks = vec![Vec::new(); 12];
+        blocks[0] = vec![note_on(60, 3)];
+        let (heard, _) = hear_blocks_at_rate(&mut engine, 0, &blocks, 8.0);
+        assert_eq!(notes_only(&heard), vec![(expected, "on", 60)]);
+    }
 }
 
 /// Shortening the time with a note in flight does not let its note-off

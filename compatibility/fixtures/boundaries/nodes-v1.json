@@ -1,0 +1,26 @@
+{
+  "data_version": 1,
+  "row_counts": [
+    { "uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7", "path": "/rows", "accepted": [1, 9, 128] },
+    { "uuid": "9353fde1-402d-4147-88dd-33e2031ad4df", "path": "/cases", "accepted": [0, 254] },
+    { "uuid": "de870b7f-c040-4aca-92d5-de5df26feab8", "path": "/rows", "accepted": [0, 255] },
+    { "uuid": "51b9554b-4d1a-49de-ad0e-0c138a67fbad", "path": "/rows", "accepted": [0, 128] },
+    { "uuid": "473a615e-4d3c-41df-ad8d-34b029cb502e", "path": "/bands", "accepted": [0, 255] },
+    { "uuid": "f70ca1ea-6c16-4e35-bc24-34903f3fdcea", "path": "/inputs", "accepted": [2, 8] },
+    { "uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee", "path": "/keys/rows", "accepted": [0, 8] },
+    { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/keys/rows", "accepted": [0, 8] }
+  ],
+  "field_values": [
+    { "uuid": "70a58625-7a69-4a10-a3c4-43e42a66961f", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "187ebac1-4ae5-4189-8946-94493f77c92a", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "1fd8ed7d-26de-465e-af4c-bcd5b15c34f6", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "a78e0350-d212-4917-9ee3-2941850b67fb", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/channels", "accepted": [1, 2] },
+    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/ty/Audio/channels", "accepted": [1, 2] },
+    { "uuid": "cf14e529-35a0-4460-b5a2-a5d074076090", "path": "/ty/Audio/channels", "accepted": [1, 2] },
+    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/max_time", "accepted": [-1.0, 0.0, 15.0] },
+    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/time", "accepted": [-1.0, 0.0, 15.0] },
+    { "uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae", "path": "/seconds", "accepted": [-1.0, 0.0, 90.0] }
+  ]
+}

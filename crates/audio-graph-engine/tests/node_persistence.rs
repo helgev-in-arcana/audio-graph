@@ -346,6 +346,97 @@ fn midi_selectors_accept_the_last_valid_value_and_reject_the_next() {
     }
 }
 
+fn resize_saved_rows(record: &mut NodeData, field: &str, count: usize) {
+    let has_row_ids = record.data.get("next_row_id").is_some();
+    let rows = record
+        .data
+        .pointer_mut(field)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    let template = rows[0].clone();
+    *rows = (1..=count)
+        .map(|row_id| {
+            let mut row = template.clone();
+            if row.is_number() {
+                row = json!(row_id);
+            } else if has_row_ids {
+                row["id"] = json!(row_id);
+            }
+            row
+        })
+        .collect();
+    if has_row_ids {
+        record.data["next_row_id"] = json!(count + 1);
+    }
+}
+
+/// Every archived boundary example must keep loading, even when the current reader accepts more.
+#[test]
+fn published_node_boundaries_remain_readable() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Field<T> {
+        uuid: NodeTypeId,
+        path: String,
+        accepted: Vec<T>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Boundaries {
+        data_version: u32,
+        row_counts: Vec<Field<usize>>,
+        field_values: Vec<Field<Value>>,
+    }
+    let cases: Boundaries = serde_json::from_str(include_str!(
+        "../../../compatibility/fixtures/boundaries/nodes-v1.json"
+    ))
+    .unwrap();
+    let original = |id: NodeTypeId| {
+        let path = fixture_root()
+            .join(id.to_string())
+            .join(format!("v{}.json", cases.data_version));
+        let record: NodeData = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            (record.type_uuid, record.data_version),
+            (id, cases.data_version)
+        );
+        record
+    };
+    let check = |record: NodeData, field: &str| {
+        let node = decode_node_data(record.clone())
+            .unwrap_or_else(|error| panic!("{} {field}: {error}", record.type_uuid));
+        let current = encode_node_data(&node).unwrap();
+        if current.data_version == record.data_version {
+            assert_eq!(current, record, "{field}");
+        }
+    };
+    for case in cases.row_counts {
+        for count in case.accepted {
+            let mut record = original(case.uuid);
+            resize_saved_rows(&mut record, &case.path, count);
+            assert_eq!(
+                record
+                    .data
+                    .pointer(&case.path)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+            check(record, &case.path);
+        }
+    }
+    for case in cases.field_values {
+        for value in case.accepted {
+            let mut record = original(case.uuid);
+            *record.data.pointer_mut(&case.path).unwrap() = value;
+            check(record, &case.path);
+        }
+    }
+}
+
 /// Saved rows may exceed editor limits but cannot exceed the addresses or runtime storage they require.
 #[test]
 fn dynamic_rows_use_their_signal_domain_bounds() {
@@ -361,28 +452,7 @@ fn dynamic_rows_use_their_signal_domain_bounds() {
     ] {
         for count in [0, 1, min, max, max + 1] {
             let mut record = beta_payload(id);
-            let has_row_ids = record.data.get("next_row_id").is_some();
-            let rows = record
-                .data
-                .pointer_mut(field)
-                .unwrap()
-                .as_array_mut()
-                .unwrap();
-            let template = rows[0].clone();
-            *rows = (1..=count)
-                .map(|row_id| {
-                    let mut row = template.clone();
-                    if id == NoteMerge::TYPE_ID {
-                        row = json!(row_id);
-                    } else if has_row_ids {
-                        row["id"] = json!(row_id);
-                    }
-                    row
-                })
-                .collect();
-            if has_row_ids {
-                record.data["next_row_id"] = json!(count + 1);
-            }
+            resize_saved_rows(&mut record, field, count);
             assert_eq!(
                 decode_node_data(record).is_ok(),
                 (min..=max).contains(&count),
