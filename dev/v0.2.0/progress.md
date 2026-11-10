@@ -3,7 +3,7 @@
 基準：68a8fe14c30a60e1cc5e64a5a4c040e5b1e1d29c。実装承認・検証：2026-11-01。
 作業ブランチ：`codex/v0.2.0-compatibility`。
 
-以下は `7c33026` 時点の初回検証の記録。最初のレビューと修正は [review.md](review.md)、Argon・Sonnetの指摘ごとの判断とその後の検証は [review-followup.md](review-followup.md) を参照。
+以下は `7c33026` 時点の初回検証の記録。最初のレビューは [review.md](review.md)、Argon・Sonnetの初回指摘への対応は [review-followup.md](review-followup.md)、再レビューでの修正・残った設計判断・最新の検証結果は [review-decisions.md](review-decisions.md) を参照。
 
 設計は[plan.md](plan.md)、現状調査は[compatibility-audit.md](compatibility-audit.md)、議論途中の案は[design-notes.md](design-notes.md)。利用者向けの方針は[保存互換性](../../docs/compatibility.md)に記載した。
 

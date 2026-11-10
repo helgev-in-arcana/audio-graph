@@ -1617,8 +1617,7 @@ impl Shared {
     /// Serialise the sub-plugin, the slot table and the graph into the
     /// persisted field.
     ///
-    /// Called after every edit made from the editor, so whenever the DAW
-    /// decides to save the project there is something current waiting for it.
+    /// Calls from outside the native owner thread leave the committed cache in place.
     pub fn store_state(&self) {
         self.params.state.capture_now();
     }

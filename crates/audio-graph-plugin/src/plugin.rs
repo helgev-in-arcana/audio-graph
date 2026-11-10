@@ -241,8 +241,8 @@ impl Wrapper {
 
     /// Write the wrapper's state back into the persisted field.
     ///
-    /// Called whenever the sub-plugin or the slot table changes, so the DAW has
-    /// something current to save whenever it decides to.
+    /// The native owner thread captures the current document. Other threads keep
+    /// the previously committed cache (see [`Shared::store_state`]).
     pub fn store_state(&self) {
         self.shared.store_state();
     }
