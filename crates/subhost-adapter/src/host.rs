@@ -72,6 +72,38 @@ struct Loaded {
     reference: SubPluginRef,
 }
 
+/// Holds the previous occupant until the caller accepts the new one's configuration.
+#[must_use = "drop to accept the installed instance, or roll it back"]
+pub struct Replacement {
+    installed: InstanceId,
+    previous: Option<MainThread<Loaded>>,
+    latency: u32,
+}
+
+impl Replacement {
+    pub fn installed(&self) -> InstanceId {
+        self.installed
+    }
+
+    /// A stale token or a token from another host cannot displace the current occupant.
+    pub fn rollback(self, host: &mut SubHost) -> Result<(), Self> {
+        let index = self.installed.index as usize;
+        let occupant = host
+            .instances
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(MainThread::try_get);
+        if occupant.is_none_or(|loaded| loaded.source != self.installed) {
+            return Err(self);
+        }
+        host.instances[index] = self.previous;
+        host.latencies[index] = self.latency;
+        host.slots.unresolve(self.installed.index);
+        host.resolve_instance_slots(index);
+        Ok(())
+    }
+}
+
 impl SubHost {
     pub fn new(context: Arc<dyn SubHostContext>, config: SubHostConfig) -> SubHost {
         SubHost {
@@ -290,6 +322,19 @@ impl SubHost {
         state: Option<&[u8]>,
         prepare: impl FnOnce(&mut dyn SubPluginMain) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.replace_prepared(instance, path, class_id, state, prepare)
+            .map(|(_, prepared)| prepared)
+    }
+
+    /// Keeps the stopped predecessor alive while the caller validates related state outside the host.
+    pub fn replace_prepared<T>(
+        &mut self,
+        instance: usize,
+        path: &Path,
+        class_id: Option<&str>,
+        state: Option<&[u8]>,
+        prepare: impl FnOnce(&mut dyn SubPluginMain) -> Result<T, String>,
+    ) -> Result<(Replacement, T), String> {
         self.reserve(instance)?;
         let source =
             InstanceId::new(u32::try_from(instance).map_err(|_| "instance index overflow")?);
@@ -303,24 +348,26 @@ impl SubHost {
             Self::apply_state(&mut plugin, bytes)?;
         }
         let prepared = prepare(&mut plugin)?;
-
         let reference = plugin.reference();
 
         // Only after the new one is known good, so a failed load leaves the
         // user with what they had rather than with nothing.
-        self.unload(instance);
-        self.slots.resolve_against(
-            instance as u32,
-            &reference.id,
-            SubPluginMain::params(&plugin),
-        );
-
-        self.instances[instance] = Some(MainThread::new(Loaded {
+        let previous = self.instances[instance].replace(MainThread::new(Loaded {
             source,
             plugin,
             reference,
         }));
-        Ok(prepared)
+        let latency = std::mem::take(&mut self.latencies[instance]);
+        self.slots.unresolve(source.index);
+        self.resolve_instance_slots(instance);
+        Ok((
+            Replacement {
+                installed: source,
+                previous,
+                latency,
+            },
+            prepared,
+        ))
     }
 
     /// Reconfiguring a stopped child must also refresh any parameter bindings derived from it.

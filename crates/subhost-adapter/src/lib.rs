@@ -30,7 +30,8 @@ mod slots;
 pub use context::{InstanceId, SubHostContext};
 pub use events::{InstanceEvent, InstanceEventSink};
 pub use host::{
-    BoundInstances, SubHost, SubHostConfig, SubHostProcessor, SubHostProcessors, SubPluginRef,
+    BoundInstances, Replacement, SubHost, SubHostConfig, SubHostProcessor, SubHostProcessors,
+    SubPluginRef,
 };
 pub use instances::{AudioChunk, AudioInstances, InstanceIo, NoInstances, ParamTarget};
 pub use schedule::{

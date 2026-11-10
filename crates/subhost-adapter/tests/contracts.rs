@@ -92,6 +92,41 @@ fn native_state_capture_is_fallible_and_retryable() {
     assert!(host.reference(0).is_none());
 }
 
+/// A rejected replacement restores its exact native occupant and cannot roll back a different host or generation.
+#[test]
+fn replacement_rollback_is_bound_to_the_installed_lifetime() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("replacement-generations");
+    let mut owner = host();
+    let mut other = host();
+    owner.load(0, &path, None).unwrap();
+    other.load(0, &path, None).unwrap();
+    let original = owner.source(0).unwrap();
+    let unrelated = other.source(0).unwrap();
+    owner.set_sub_param(0, ParamId(0), 1.75).unwrap();
+    owner.bind_slot(0, 0, ParamId(0)).unwrap();
+    let state = owner.save_instance_state(0).unwrap();
+    let (replacement, ()) = owner
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    assert_eq!(owner.source(0), Some(replacement.installed()));
+    assert_ne!(owner.source(0), Some(original));
+    let replacement = replacement.rollback(&mut other).expect_err("foreign token");
+    assert_eq!(other.source(0), Some(unrelated));
+    assert!(replacement.rollback(&mut owner).is_ok());
+    assert_eq!(owner.source(0), Some(original));
+    assert_eq!(owner.save_instance_state(0).unwrap(), state);
+    assert_eq!(owner.slots().resolved(0).unwrap().id, ParamId(0));
+
+    let (stale, ()) = owner
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    owner.load(0, &path, None).unwrap();
+    let latest = owner.source(0).unwrap();
+    assert!(stale.rollback(&mut owner).is_err());
+    assert_eq!(owner.source(0), Some(latest));
+}
+
 /// Invalid preparation is rejected before native activation and remains retryable.
 #[test]
 fn activation_validates_lanes_and_instance_io() {
