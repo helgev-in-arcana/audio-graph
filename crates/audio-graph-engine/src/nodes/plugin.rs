@@ -216,6 +216,38 @@ impl PluginPorts {
         )
     }
 
+    /// Whether refreshing these validated ports would preserve their rows, widths and note input.
+    pub fn matches_native_layout(&self, layout: &plugin_host::IoLayout) -> bool {
+        if self.accepts_notes != layout.accepts_notes
+            || !self
+                .audio_out
+                .iter()
+                .copied()
+                .eq(layout.outputs.iter().map(native_width))
+            || (self.outputs.is_empty() && self.audio_out.iter().any(|&width| width > 0))
+        {
+            return false;
+        }
+        let mut previous = None;
+        let mut represented = 0;
+        for row in &self.audio_in {
+            if previous.is_some_and(|bus| bus >= row.bus) {
+                return false;
+            }
+            previous = Some(row.bus);
+            if let Some(bus) = layout.inputs.get(usize::from(row.bus)) {
+                let width = native_width(bus);
+                if row.channels != width || row.available != (width > 0) {
+                    return false;
+                }
+                represented += 1;
+            } else if row.available {
+                return false;
+            }
+        }
+        represented == layout.inputs.len()
+    }
+
     pub fn add_param(&mut self, id: u32, name: impl Into<String>) -> bool {
         if !self.can_add_param() {
             return false;
@@ -279,27 +311,57 @@ impl PluginPorts {
             .is_some_and(|&channels| channels > 0)
     }
 
-    pub(crate) fn refresh(&mut self, discovered: Self) {
-        for row in &mut self.audio_in {
+    /// Refreshes native metadata while retaining the row identities referenced by saved wires.
+    pub fn refreshed(&self, discovered: Self) -> Result<Self, String> {
+        Self::check_bus_counts(discovered.audio_in.len(), discovered.audio_out.len())?;
+        let initial_output = if self.outputs.is_empty() {
+            discovered.available_outputs().next()
+        } else {
+            None
+        };
+        Self::check_socket_counts(
+            discovered.input_count() + usize::from(discovered.accepts_notes) + self.params.len(),
+            self.selected_output_count(&discovered.audio_out)
+                + usize::from(initial_output.is_some()),
+        )?;
+
+        self.validate()?;
+        discovered.validate()?;
+        let mut next_row_id = self.next_row_id;
+        let mut inputs = self.audio_in.clone();
+        inputs.sort_unstable_by_key(|row| row.bus);
+        let previous = inputs.len();
+        for row in &mut inputs {
             row.available = false;
         }
         for found in discovered.audio_in {
-            if let Some(row) = self.audio_in.iter_mut().find(|row| row.bus == found.bus) {
+            if let Ok(index) = inputs[..previous].binary_search_by_key(&found.bus, |row| row.bus) {
+                let row = &mut inputs[index];
                 row.channels = found.channels;
-                row.available = found.available && found.channels > 0;
-            } else if let Some(id) = next_row(&mut self.next_row_id) {
-                self.audio_in.push(InputBus { id, ..found });
+                row.available = found.available;
+            } else {
+                let id =
+                    next_row(&mut next_row_id).ok_or("plugin port row identities exhausted")?;
+                inputs.push(InputBus { id, ..found });
             }
         }
-        self.audio_in.sort_by_key(|row| row.bus);
-        self.audio_out = discovered.audio_out;
-        if self.outputs.is_empty()
-            && let Some(bus) = self.audio_out.iter().position(|&channels| channels > 0)
-        {
-            self.show_output(bus.try_into().expect("too many output buses"));
+        if inputs.len() > previous {
+            inputs.sort_unstable_by_key(|row| row.bus);
         }
-        self.accepts_notes = discovered.accepts_notes;
-        self.latency = discovered.latency;
+        let mut outputs = self.outputs.clone();
+        if let Some(bus) = initial_output {
+            let id = next_row(&mut next_row_id).ok_or("plugin port row identities exhausted")?;
+            outputs.push(OutputPort { id, bus });
+        }
+        Ok(Self {
+            audio_in: inputs,
+            audio_out: discovered.audio_out,
+            accepts_notes: discovered.accepts_notes,
+            params: self.params.clone(),
+            latency: discovered.latency,
+            outputs,
+            next_row_id,
+        })
     }
 }
 

@@ -1,9 +1,9 @@
-use crate::state::{PluginRecord, PluginReference, base64_decode};
+use crate::state::{PluginRecord, base64_decode};
 use audio_graph_engine::{NodeId, PluginPorts};
 use plugin_host::{MetadataUpdate, SubPluginMain};
 use std::collections::BTreeMap;
 use std::path::Path;
-use subhost_adapter::{InstanceId, SubHost};
+use subhost_adapter::{InstanceId, Replacement, SubHost};
 
 #[derive(Default)]
 pub(crate) struct Children {
@@ -23,9 +23,6 @@ impl Children {
     pub fn free_index(&self, host: &SubHost) -> Option<usize> {
         (0..host.config().max_instances).find(|&i| !host.is_loaded(i))
     }
-    pub fn associate(&mut self, node: NodeId, source: InstanceId) {
-        self.instances.insert(node, source);
-    }
     pub fn remove(&mut self, node: NodeId, host: &mut SubHost) {
         if let Some(source) = self.instances.remove(&node) {
             host.unload(source.index as usize);
@@ -35,30 +32,24 @@ impl Children {
         self.instances.clear();
         host.unload_all();
     }
-    pub fn load_new(
+    pub fn finish_replacement(
         &mut self,
         host: &mut SubHost,
-        path: &Path,
-    ) -> Result<(InstanceId, PluginReference, PluginPorts), String> {
-        let index = self.free_index(host).ok_or("no free plugin instance")?;
-        Self::load_at(host, index, path, None, None)
-    }
-    pub fn load_at(
-        host: &mut SubHost,
-        index: usize,
-        path: &Path,
-        class_id: Option<&str>,
-        state: Option<&[u8]>,
-    ) -> Result<(InstanceId, PluginReference, PluginPorts), String> {
-        let ports = host.load_prepared(index, path, class_id, state, Self::prepare_ports)?;
-        Ok((
-            host.source(index).ok_or("loaded child has no identity")?,
-            PluginReference::from_native(
-                host.reference(index)
-                    .ok_or("loaded child has no reference")?,
-            ),
-            ports,
-        ))
+        replacement: Replacement,
+        accepted: Result<NodeId, String>,
+    ) -> Result<NodeId, String> {
+        match accepted {
+            Ok(node) => {
+                self.instances.insert(node, replacement.installed());
+                Ok(node)
+            }
+            Err(error) => {
+                replacement
+                    .rollback(host)
+                    .map_err(|_| format!("{error}; the native slot changed before rollback"))?;
+                Err(error)
+            }
+        }
     }
     pub fn prepare_ports(plugin: &mut dyn SubPluginMain) -> Result<PluginPorts, String> {
         let (layout, latency) = Self::prepare_layout(plugin)?;
@@ -93,13 +84,10 @@ impl Children {
         Ok((layout, plugin.latency_samples()))
     }
     pub fn restore(
-        &mut self,
-        host: &mut SubHost,
-        node: NodeId,
         record: &PluginRecord,
         known: &[plugin_scan::catalogue::Module],
-    ) -> Result<PluginPorts, String> {
-        let index = self.free_index(host).ok_or("no free plugin instance")?;
+        mut load: impl FnMut(&Path, &str, Option<&[u8]>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let reference = record.reference.native();
         let paths = plugin_scan::reference_candidates(&reference, known);
         let state = record
@@ -112,11 +100,8 @@ impl Children {
             if plugin_host::Format::from_path(&path) != Some(reference.format) {
                 continue;
             }
-            match Self::load_at(host, index, &path, Some(&reference.id), state.as_deref()) {
-                Ok((source, _, ports)) => {
-                    self.associate(node, source);
-                    return Ok(ports);
-                }
+            match load(&path, &reference.id, state.as_deref()) {
+                Ok(()) => return Ok(()),
                 Err(problem) => error = problem,
             }
         }

@@ -183,12 +183,22 @@ impl Document {
         ports: PluginPorts,
     ) -> Result<(), String> {
         let child = self.children.get_mut(&node).ok_or("no plugin node")?;
+        self.graph.update_plugin_ports(node, ports)?;
         *child = PluginRecord {
             reference,
             state: None,
         };
-        self.graph.update_plugin_ports(node, ports);
         self.changed();
+        Ok(())
+    }
+    pub(crate) fn refresh_ports(
+        &mut self,
+        node: NodeId,
+        discovered: PluginPorts,
+    ) -> Result<(), String> {
+        if self.graph.update_plugin_ports(node, discovered)? {
+            self.changed();
+        }
         Ok(())
     }
     pub(crate) fn remove_node(&mut self, node: NodeId) {

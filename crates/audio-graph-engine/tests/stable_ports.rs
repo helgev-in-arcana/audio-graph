@@ -317,7 +317,9 @@ fn first_discovery_allocates_the_initial_output_row() {
     ports.add_param(7, "parameter before loading");
     let parameter = ports.params[0].row_id;
     let node = graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2]);
-    graph.update_plugin_ports(node, PluginPorts::new(&[2], &[2], false, 0).unwrap());
+    graph
+        .update_plugin_ports(node, PluginPorts::new(&[2], &[2], false, 0).unwrap())
+        .unwrap();
     let NodeKind::Plugin(plugin) = &graph.node(node).unwrap().kind else {
         unreachable!()
     };

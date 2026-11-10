@@ -297,6 +297,7 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
+static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
 
 /// How many times `clap_entry.init` has been called without a matching
 /// `deinit`.
@@ -313,6 +314,7 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
     };
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
+    SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
     ENTRY_DEPTH.fetch_add(1, Ordering::AcqRel);
     true
 }
@@ -1268,6 +1270,11 @@ unsafe extern "C" fn audio_ports_count(plugin: *const clap_plugin, is_input: boo
     {
         // The final ordinal is one greater than a stored u16 bus identifier can represent.
         u32::from(u16::MAX) + 2
+    } else if is_input
+        && SINGLE_INPUT_UNTIL_RESCAN.load(Ordering::Acquire)
+        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.wide_metadata)
+    {
+        1
     } else {
         2
     }

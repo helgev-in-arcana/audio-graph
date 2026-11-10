@@ -371,12 +371,9 @@ impl Shared {
     /// Any thread. Held only for as long as it takes to read or edit — the
     /// editor takes it for a frame, the main thread to compile.
     ///
-    /// # Never together with the others
-    /// No two of `main`, `patch` and `audio` are ever held at once anywhere in
-    /// this crate; where a function needs two of them it takes them in
-    /// sequence, and several say so at the point where it would have been
-    /// easier not to. That is a stronger property than a lock order and a
-    /// cheaper one to check, so it is the one to keep.
+    /// Native preparation, document acceptance, and native release take their
+    /// respective guards in sequence so editing and native callbacks never wait
+    /// for one another while holding both main and patch.
     pub fn patch(&self) -> PatchGuard<'_> {
         let guard = self.patch.lock();
         self.patch_owner
@@ -408,10 +405,8 @@ impl Shared {
     /// Everything in the snapshot comes from the sub-plugin host, which is why
     /// the editor cannot simply read it: on X11 the editor is not on the thread
     /// the host is bound to.
-    /// The one place two of this type's locks are held at once — `main` and
-    /// then `view`. Both are taken with `try_`, so the pair cannot wait on
-    /// anything and a turn that cannot have them is simply skipped; the tick
-    /// comes round again.
+    /// Taking both `main` and `view` with `try_` lets a busy editor keep its
+    /// previous snapshot until the next tick.
     pub(crate) fn publish_view(&self) {
         let (names, slots) = {
             let patch = self.patch();
@@ -735,31 +730,63 @@ impl Shared {
             }
         }
         self.suspend();
-        let result = (|| {
-            let (source, reference, ports) = {
-                let mut main = self.main();
-                let MainState { host, children, .. } = &mut *main;
-                children.load_new(host, path)?
-            };
-            let added = {
-                let mut patch = self.patch();
-                patch
-                    .content
-                    .editable_mut()
-                    .ok_or_else(|| "document is retained".to_string())
-                    .and_then(|document| document.add_plugin(reference, ports, pos))
-            };
-            let node = match added {
-                Ok(node) => node,
-                Err(error) => {
-                    self.main().host.unload(source.index as usize);
-                    return Err(error);
-                }
-            };
-            self.main().children.associate(node, source);
-            Ok(node)
-        })();
+        let result = self.load_child(None, path, None, None, |document, reference, ports| {
+            document.add_plugin(reference, ports, pos)
+        });
         self.finish_child_edit(result)
+    }
+    fn load_child(
+        &self,
+        node: Option<NodeId>,
+        path: &Path,
+        class_id: Option<&str>,
+        state: Option<&[u8]>,
+        accept: impl FnOnce(&mut Document, PluginReference, PluginPorts) -> Result<NodeId, String>,
+    ) -> Result<NodeId, String> {
+        let (replacement, reference, ports) = {
+            let mut main = self.main();
+            let index = node
+                .and_then(|node| main.children.source(node))
+                .map(|source| source.index as usize)
+                .or_else(|| main.children.free_index(&main.host))
+                .ok_or("no free plugin instance")?;
+            let (replacement, ports) = main.host.replace_prepared(
+                index,
+                path,
+                class_id,
+                state,
+                Children::prepare_ports,
+            )?;
+            let reference = PluginReference::from_native(
+                main.host
+                    .reference(index)
+                    .expect("prepared child occupies its reserved slot"),
+            );
+            (replacement, reference, ports)
+        };
+        let accepted = self
+            .patch()
+            .content
+            .editable_mut()
+            .ok_or_else(|| "document is retained".to_string())
+            .and_then(|document| accept(document, reference, ports));
+        let mut main = self.main();
+        let MainState { host, children, .. } = &mut *main;
+        children.finish_replacement(host, replacement, accepted)
+    }
+    fn restore_child(
+        &self,
+        node: NodeId,
+        record: &PluginRecord,
+        known: &[plugin_scan::catalogue::Module],
+    ) -> Result<(), String> {
+        Children::restore(record, known, |path, id, state| {
+            self.load_child(Some(node), path, Some(id), state, |document, _, ports| {
+                document.refresh_ports(node, ports)?;
+                Ok(node)
+            })
+            .map(|_| ())
+        })
     }
     fn finish_child_edit<T>(&self, result: Result<T, String>) -> Result<T, String> {
         self.configure_slots();
@@ -993,25 +1020,18 @@ impl Shared {
             return Err("no plugin node".into());
         }
         self.suspend();
-        let result = (|| {
-            let (source, reference, ports) = {
-                let mut main = self.main();
-                let index = main
-                    .children
-                    .source(node)
-                    .map(|source| source.index as usize)
-                    .or_else(|| main.children.free_index(&main.host))
-                    .ok_or("no free plugin instance")?;
-                Children::load_at(&mut main.host, index, path, None, None)?
-            };
-            self.patch()
-                .content
-                .editable_mut()
-                .ok_or("document is retained")?
-                .replace_plugin(node, reference, ports)?;
-            self.main().children.associate(node, source);
-            Ok(())
-        })();
+        let result = self
+            .load_child(
+                Some(node),
+                path,
+                None,
+                None,
+                |document, reference, ports| {
+                    document.replace_plugin(node, reference, ports)?;
+                    Ok(node)
+                },
+            )
+            .map(|_| ());
         self.finish_child_edit(result)
     }
 
@@ -1047,18 +1067,12 @@ impl Shared {
             return Ok(0);
         }
         self.suspend();
-        let mut restored = Vec::new();
+        let mut restored = 0;
         let mut problems = Vec::new();
-        {
-            let mut main = self.main();
-            let MainState { host, children, .. } = &mut *main;
-            for (node, record) in missing {
-                match children.restore(host, node, &record, known) {
-                    Ok(ports) => restored.push((node, ports)),
-                    Err(error) => {
-                        problems.push(format!("{}: {error}", record.reference.display_name))
-                    }
-                }
+        for (node, record) in missing {
+            match self.restore_child(node, &record, known) {
+                Ok(()) => restored += 1,
+                Err(error) => problems.push(format!("{}: {error}", record.reference.display_name)),
             }
         }
         if !problems.is_empty() {
@@ -1068,13 +1082,7 @@ impl Shared {
                 &problems.join("; "),
             );
         }
-        let count = restored.len();
-        let edited = self.patch().edit_graph(|graph| {
-            for (node, ports) in restored {
-                graph.update_plugin_ports(node, ports);
-            }
-        });
-        self.finish_child_edit(edited.map(|()| count))
+        self.finish_child_edit(Ok(restored))
     }
 
     /// Restores a sub-plugin's state with no processor concurrently using its configuration.
@@ -1128,36 +1136,30 @@ impl Shared {
                             .prepare_instance(source.index as usize, Children::prepare_ports)
                     })
             };
-            let ports = match loaded {
-                Ok(ports) => ports,
+            let accepted = loaded.and_then(|ports| {
+                let mut patch = self.patch();
+                let document = patch.content.editable_mut().ok_or("document is retained")?;
+                document.refresh_ports(node, ports)?;
+                document.set_child_state(node, data)
+            });
+            match accepted {
+                Ok(()) => Ok(()),
                 Err(error) => {
-                    let restored = {
+                    {
                         let mut main = self.main();
                         let MainState { host, children, .. } = &mut *main;
                         children.remove(node, host);
-                        children.restore(host, node, &original, &[])
-                    };
-                    let error = match restored {
-                        Ok(ports) => {
-                            self.patch()
-                                .edit_graph(|graph| graph.update_plugin_ports(node, ports))?;
-                            error
-                        }
+                    }
+                    let error = match self.restore_child(node, &original, &[]) {
+                        Ok(()) => error,
                         Err(problem) => {
                             format!("{error}; restoring the previous state failed: {problem}")
                         }
                     };
                     self.report_error(self.document_generation(), ErrorSource::State, &error);
-                    return Err(error);
+                    Err(error)
                 }
-            };
-            let mut patch = self.patch();
-            patch.edit_graph(|graph| graph.update_plugin_ports(node, ports))?;
-            patch
-                .content
-                .editable_mut()
-                .ok_or("document is retained")?
-                .set_child_state(node, data)
+            }
         })();
         self.finish_child_edit(result)
     }
@@ -1281,76 +1283,88 @@ impl Shared {
     }
 
     fn prepare_stopped_children(&self) -> Result<(), String> {
-        let mut refreshed = Vec::new();
+        let mut pending = Vec::new();
         let mut unavailable = Vec::new();
-        {
-            let mut main = self.main();
-            let MainState { host, children, .. } = &mut *main;
-            for (node, source) in children.list() {
-                let (layout, latency) =
-                    host.prepare_instance(source.index as usize, Children::prepare_layout)?;
-                match PluginPorts::from_layout(&layout, latency) {
-                    Ok(ports) => refreshed.push((node, ports)),
-                    Err(error) => unavailable.push((node, format!("plugin node {node}: {error}"))),
+        for (node, source) in self.child_instances() {
+            let layout = self
+                .main()
+                .host
+                .prepare_instance(source.index as usize, Children::prepare_layout);
+            let (layout, latency) = match layout {
+                Ok(layout) => layout,
+                Err(error) => {
+                    pending.push(format!("plugin node {node}: {error}"));
+                    continue;
                 }
-            }
-            for (node, _) in &unavailable {
-                children.remove(*node, host);
+            };
+            if let Err(error) = PluginPorts::from_layout(&layout, latency)
+                .and_then(|ports| self.accept_ports(node, ports))
+            {
+                let mut main = self.main();
+                let MainState { host, children, .. } = &mut *main;
+                children.remove(node, host);
+                unavailable.push(format!("plugin node {node}: {error}"));
             }
         }
         if !unavailable.is_empty() {
             self.report_error(
                 self.document_generation(),
                 ErrorSource::State,
-                &unavailable
-                    .into_iter()
-                    .map(|(_, reason)| reason)
-                    .collect::<Vec<_>>()
-                    .join("; "),
+                &unavailable.join("; "),
             );
         }
-        if refreshed.is_empty() {
-            return Ok(());
+        if pending.is_empty() {
+            Ok(())
+        } else {
+            Err(pending.join("; "))
         }
-        self.patch().edit_graph(|graph| {
-            for (node, ports) in refreshed {
-                graph.update_plugin_ports(node, ports);
-            }
-        })
     }
 
     /// Complete descriptor changes before publishing a graph that depends on them.
     pub fn refresh_metadata(&self) -> Result<(), String> {
         use plugin_host::MetadataUpdate;
-        let result = self.main().host.refresh_metadata();
-        let update = match result {
-            Ok(update) => update,
-            Err(error) => {
-                self.suspend();
-                return Err(error);
+        if !self.main().rebind_required {
+            let update = self.main().host.refresh_metadata();
+            match update {
+                Ok(MetadataUpdate::Unchanged) => return Ok(()),
+                Ok(MetadataUpdate::Refreshed) if !self.native_layout_changed() => {
+                    self.changed();
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.suspend();
+                    return Err(error);
+                }
             }
-        };
-        let rebuild = {
-            let main = self.main();
-            update == MetadataUpdate::NeedsDeactivation
-                || main.rebind_required
-                || (update == MetadataUpdate::Refreshed
-                    && (main.config.is_none()
-                        || main.children.list().iter().any(|(_, source)| {
-                            let layout = main.host.io_layout(source.index as usize);
-                            PluginPorts::validate_native_layout(&layout).is_err()
-                        })))
-        };
-        if rebuild {
-            self.suspend();
-            self.prepare_stopped_children()?;
-            self.configure_slots();
-            self.resume()?;
-            self.changed();
-        } else if update == MetadataUpdate::Refreshed {
-            self.changed();
         }
-        Ok(())
+        self.suspend();
+        let prepared = self.prepare_stopped_children();
+        self.configure_slots();
+        self.changed();
+        prepared?;
+        self.resume()
+    }
+
+    fn native_layout_changed(&self) -> bool {
+        let layouts: Vec<_> = {
+            let main = self.main();
+            main.children
+                .list()
+                .into_iter()
+                .map(|(node, source)| (node, main.host.io_layout(source.index as usize)))
+                .collect()
+        };
+        let patch = self.patch();
+        let Some(graph) = patch.graph() else {
+            return false;
+        };
+        layouts.into_iter().any(|(node, layout)| {
+            let Some(NodeKind::Plugin(plugin)) = graph.node(node).map(|node| &node.kind) else {
+                return true;
+            };
+            !plugin.ports.matches_native_layout(&layout)
+        })
     }
 
     /// A single newly added child replaces the untouched default through-connection.
@@ -1456,8 +1470,14 @@ impl Shared {
             return Ok(());
         };
         let ports = PluginPorts::from_layout(&layout, latency)?;
+        self.accept_ports(node, ports)
+    }
+    fn accept_ports(&self, node: NodeId, ports: PluginPorts) -> Result<(), String> {
         self.patch()
-            .edit_graph(|graph| graph.update_plugin_ports(node, ports))
+            .content
+            .editable_mut()
+            .ok_or("document is retained")?
+            .refresh_ports(node, ports)
     }
 
     pub fn unload(&self) {

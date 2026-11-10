@@ -309,14 +309,24 @@ impl Graph {
         true
     }
 
-    pub fn update_plugin_ports(&mut self, id: NodeId, discovered: PluginPorts) {
-        if let Some(Node {
+    pub fn update_plugin_ports(
+        &mut self,
+        id: NodeId,
+        discovered: PluginPorts,
+    ) -> Result<bool, String> {
+        let Some(Node {
             kind: NodeKind::Plugin(plugin),
             ..
         }) = self.node_mut(id)
-        {
-            plugin.ports.refresh(discovered);
+        else {
+            return Err(format!("node {id} is not a hosted plugin"));
+        };
+        let updated = plugin.ports.refreshed(discovered)?;
+        if updated == plugin.ports {
+            return Ok(false);
         }
+        plugin.ports = updated;
+        Ok(true)
     }
 
     pub fn pending_link_count(&self, id: NodeId) -> usize {
@@ -438,10 +448,14 @@ mod tests {
         );
         let sidechain = graph.node(plugin).unwrap().kind.input_ports()[1].key;
         graph.connect(source, PortKey::Fixed(0), plugin, sidechain);
-        graph.update_plugin_ports(plugin, PluginPorts::new(&[2], &[2], false, 0).unwrap());
+        graph
+            .update_plugin_ports(plugin, PluginPorts::new(&[2], &[2], false, 0).unwrap())
+            .unwrap();
         assert_eq!(graph.links.len(), 1);
         assert_eq!(graph.pending_link_count(plugin), 1);
-        graph.update_plugin_ports(plugin, PluginPorts::new(&[2, 2], &[2], false, 0).unwrap());
+        graph
+            .update_plugin_ports(plugin, PluginPorts::new(&[2, 2], &[2], false, 0).unwrap())
+            .unwrap();
         assert_eq!(graph.pending_link_count(plugin), 0);
         assert_eq!(graph.links[0].to.port, sidechain);
         assert_eq!(
