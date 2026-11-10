@@ -822,16 +822,70 @@ pub fn catalogue() -> Vec<(NodeGroup, &'static str, NodeKind)> {
     out
 }
 
-/// The rule every growable group follows, checked on all of them at once.
-///
-/// It is one rule about the canvas rather than one about any node, and the
-/// nodes are where it is actually spelled — so the place to state it is where
-/// the set of nodes is, and a node added without it fails here rather than in
-/// somebody's hands.
 #[cfg(all(test, feature = "ui"))]
 mod tests {
     use super::*;
-    use crate::port::Remove;
+    use crate::port::{PortType, Remove};
+
+    /// Outputless catalogue nodes run without a downstream reader, except for a router with no destinations.
+    #[test]
+    fn every_catalogue_sink_is_a_compilation_root() {
+        use std::collections::BTreeSet;
+        let mut kinds: Vec<_> = catalogue().into_iter().map(|(_, _, kind)| kind).collect();
+        let mut delays = crate::Graph::new();
+        for ty in [PortType::Param, PortType::STEREO] {
+            delays.add_delay(ty, [0.0; 2]);
+        }
+        kinds.extend(delays.nodes.into_iter().map(|node| node.kind));
+        let mut ports = PluginPorts::new(&[], &[2], false, 0).unwrap();
+        kinds.push(NodeKind::Plugin(Plugin {
+            ports: ports.clone(),
+        }));
+        ports.audio_out[0] = 0;
+        kinds.push(NodeKind::Plugin(Plugin { ports }));
+        kinds.push(NodeKind::Plugin(Plugin {
+            ports: PluginPorts::default(),
+        }));
+        kinds.push(NodeKind::KeySwitch(KeySwitch::new(
+            KeySwitchMode::Select,
+            [],
+            false,
+        )));
+        kinds.push(NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Select,
+            [],
+            false,
+        )));
+
+        let mut seen = BTreeSet::new();
+        for kind in kinds {
+            let id = match &kind {
+                NodeKind::Plugin(_) => Plugin::TYPE_ID,
+                _ => crate::encode_node_data(&kind).unwrap().type_uuid,
+            };
+            seen.insert(id);
+            let empty_router =
+                matches!(&kind, NodeKind::KeySwitch(switch) if switch.rows.is_empty());
+            let outputless = kind.output_ports().is_empty();
+            if empty_router {
+                assert!(outputless && !kind.is_sink());
+            } else if outputless {
+                assert!(kind.is_sink(), "{} has no execution root", kind.title());
+            } else if matches!(kind, NodeKind::Plugin(_)) {
+                assert!(!kind.is_sink());
+            }
+        }
+        let creatable = crate::builtin_node_types()
+            .iter()
+            .filter(|metadata| metadata.creatable)
+            .map(|metadata| metadata.type_uuid)
+            .chain([Plugin::TYPE_ID])
+            .collect();
+        assert_eq!(
+            seen, creatable,
+            "a registered node has no catalogue representative"
+        );
+    }
 
     /// A group at its floor keeps its remove button, greyed. Dropping the
     /// button instead moves every other control on that row by its width, and
