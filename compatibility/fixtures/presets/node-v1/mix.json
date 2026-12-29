@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "type_uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7",
+  "data_version": 1,
+  "always_on": true,
+  "data": {
+    "channels": 2,
+    "rows": [
+      { "id": 0, "gain": -6.0 },
+      { "id": 4, "gain": 0.0 }
+    ],
+    "next_row_id": 9
+  }
+}

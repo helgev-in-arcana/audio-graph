@@ -1,4 +1,6 @@
 mod base64;
+mod files;
+mod recovery;
 use crate::document::Document;
 pub use audio_graph_engine::PluginIdentity;
 use audio_graph_engine::{
@@ -6,7 +8,9 @@ use audio_graph_engine::{
     NodeTypeId, Plugin, PluginPorts, PortKey, decode_node_data, encode_node_data,
 };
 pub use base64::{base64_decode, base64_encode};
+pub use files::*;
 use plugin_host::Format;
+pub use recovery::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub const STATE_VERSION: u32 = 2;
@@ -40,10 +44,14 @@ fn migrate_document(
         if matches.next().is_some() {
             return Err(format!("duplicate document migration from {version}"));
         }
-        value = (step.migrate)(value)?;
+        value = (step.migrate)(value)
+            .map_err(|e| format!("document migration {version} -> {}: {e}", version + 1))?;
         if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(version) + 1)
         {
-            return Err("document migration did not advance exactly one version".into());
+            return Err(format!(
+                "document migration {version} -> {} did not advance exactly one version",
+                version + 1
+            ));
         }
     }
     Ok(value)
@@ -386,7 +394,13 @@ fn unique_json(json: &str) -> Result<serde_json::Value, String> {
                     mut map: A,
                 ) -> Result<Unique, A::Error> {
                     let mut values = serde_json::Map::new();
-                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+                    while let Some(key) = map.next_key::<String>()? {
+                        // With raw_value enabled, deserializing a Value again can
+                        // replace this entire object with JSON from the string.
+                        if key == "$serde_json::private::RawValue" {
+                            return Err(serde::de::Error::custom(format!("reserved key {key}")));
+                        }
+                        let Unique(value) = map.next_value()?;
                         if values.insert(key.clone(), value).is_some() {
                             return Err(serde::de::Error::custom(format!("duplicate key {key}")));
                         }

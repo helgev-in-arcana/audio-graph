@@ -33,9 +33,9 @@ pub use params::{SlotParam, WrapperParams};
 pub use plugin::{Wrapper, WrapperKind};
 pub use shared::{GraphEdit, MainState, Shared};
 pub use state::{
-    GraphState, NodeRecord, PluginData, PluginIdentity, PluginReference, STATE_VERSION,
-    SavedBinding, SavedEndpoint, SavedLink, SavedSlot, Settings, WrapperState, base64_decode,
-    base64_encode,
+    FailureStage, GraphState, NodeDecision, NodePreset, NodeRecord, PluginData, PluginIdentity,
+    PluginReference, Recovery, RecoveryNode, STATE_VERSION, SavedBinding, SavedEndpoint, SavedLink,
+    SavedSlot, Settings, WrapperState, base64_decode, base64_encode, write_new_file,
 };
 pub use touched::Touched;
 

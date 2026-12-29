@@ -187,7 +187,12 @@ pub fn migrate_node_data(
                 "more than one migration from data version {data_version}"
             )));
         }
-        data = (step.migrate)(data).map_err(&invalid)?;
+        data = (step.migrate)(data).map_err(|message| {
+            invalid(format!(
+                "migration {data_version} -> {} failed: {message}",
+                data_version + 1
+            ))
+        })?;
         if !data.is_object() {
             return Err(invalid(format!(
                 "migration from data version {data_version} did not produce an object"

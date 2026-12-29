@@ -310,6 +310,78 @@ impl Default for Document {
     }
 }
 
+impl Document {
+    pub fn insert_preset(
+        &mut self,
+        preset: &crate::NodePreset,
+        pos: [f32; 2],
+    ) -> Result<NodeId, String> {
+        let mut origin = Self::empty();
+        let id = origin.graph.add(preset.kind.clone(), pos);
+        origin.graph.node_mut(id).unwrap().always_on = preset.always_on;
+        if let Some(child) = &preset.child {
+            origin.children.insert(id, child.clone());
+        }
+        Ok(self.insert_group(&origin, &[id], [0.0; 2])?[0])
+    }
+
+    /// A paste owns its own delay lines even if the original file originated in this document.
+    /// Only wires with both ends in the selection follow the new placements.
+    pub fn insert_group(
+        &mut self,
+        source: &Self,
+        selection: &[NodeId],
+        offset: [f32; 2],
+    ) -> Result<Vec<NodeId>, String> {
+        let mut candidate = self.clone();
+        let mut ids = BTreeMap::new();
+        let mut lines = BTreeMap::new();
+        let mut added = Vec::with_capacity(selection.len());
+        for &old in selection {
+            let node = source.graph.node(old).ok_or("missing source node")?;
+            let pos = [node.pos[0] + offset[0], node.pos[1] + offset[1]];
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err("invalid insertion position".into());
+            }
+            let mut kind = node.kind.clone();
+            let line = match &mut kind {
+                NodeKind::DelayRead(d) => Some(&mut d.line),
+                NodeKind::DelayWrite(d) => Some(&mut d.line),
+                _ => None,
+            };
+            if let Some(line) = line {
+                *line = *lines
+                    .entry(*line)
+                    .or_insert_with(audio_graph_engine::DelayLineId::new);
+            }
+            let id = candidate
+                .graph
+                .try_add(kind, pos)
+                .ok_or("node identities exhausted")?;
+            if ids.insert(old, id).is_some() {
+                return Err("duplicate selection".into());
+            }
+            candidate.graph.node_mut(id).unwrap().always_on = node.always_on;
+            if let Some(child) = source.child(old) {
+                candidate.children.insert(id, child.clone());
+            }
+            added.push(id);
+        }
+        for &link in &source.graph.links {
+            if let (Some(&from), Some(&to)) = (ids.get(&link.from.node), ids.get(&link.to.node)) {
+                let mut copied = link;
+                copied.from.node = from;
+                copied.to.node = to;
+                candidate.graph.links.push(copied);
+            }
+        }
+        candidate.graph.validate()?;
+        candidate.changed();
+        *self = candidate;
+        Ok(added)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
