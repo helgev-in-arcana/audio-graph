@@ -85,6 +85,7 @@ pub struct PendingRequests {
     /// The plugin wants `on_main_thread` called.
     pub callback: bool,
     pub flush: bool,
+    pub dirty: bool,
     /// The plugin wants processing started again after a `Sleep`.
     pub process: bool,
     /// Its parameter list or values changed; the raw CLAP rescan flags.
@@ -126,6 +127,7 @@ pub(crate) struct HostShim {
     restart: AtomicBool,
     callback: AtomicBool,
     flush: AtomicBool,
+    pub(crate) dirty: Arc<AtomicBool>,
     process: AtomicBool,
     param_rescan: AtomicU32,
     latency: AtomicBool,
@@ -204,6 +206,7 @@ impl HostShim {
             restart: AtomicBool::new(false),
             callback: AtomicBool::new(false),
             flush: AtomicBool::new(false),
+            dirty: Arc::default(),
             process: AtomicBool::new(false),
             param_rescan: AtomicU32::new(0),
             latency: AtomicBool::new(false),
@@ -243,6 +246,7 @@ impl HostShim {
             restart: self.restart.swap(false, Ordering::AcqRel),
             callback: self.callback.swap(false, Ordering::AcqRel),
             flush: self.flush.swap(false, Ordering::AcqRel),
+            dirty: self.dirty.swap(false, Ordering::AcqRel),
             process: self.process.swap(false, Ordering::AcqRel),
             param_rescan: self.param_rescan.swap(0, Ordering::AcqRel),
             latency: self.latency.swap(false, Ordering::AcqRel),
@@ -502,8 +506,10 @@ static HOST_STATE: clap_host_state = clap_host_state {
     mark_dirty: Some(mark_dirty),
 };
 
-unsafe extern "C" fn mark_dirty(_host: *const clap_host) {
-    // Plugin state is queried directly on save; no separate dirty flag is tracked.
+unsafe extern "C" fn mark_dirty(host: *const clap_host) {
+    if let Some(shim) = unsafe { shim(host) } {
+        shim.dirty.store(true, Ordering::Release);
+    }
 }
 
 // --- clap.gui -------------------------------------------------------------
@@ -715,4 +721,33 @@ unsafe extern "C" fn tail_changed(_host: *const clap_host) {
     // The graph never trims a tail: a plugin node runs whenever the program
     // reaches it, so the length of its ring-out changes nothing the host has to
     // recompute.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Non-parameter edits are coalesced per instance until the owner drains them.
+    #[test]
+    fn state_extension_records_one_pending_change() {
+        struct Host;
+        impl HostContext for Host {
+            fn host_name(&self) -> &str {
+                "test"
+            }
+            fn request_restart(&self, _: plugin_host_api::RestartReason) {}
+        }
+
+        let host = HostShim::new(Arc::new(Host));
+        assert!(!host.take_requests().dirty);
+        unsafe {
+            let state =
+                get_extension(host.raw(), CLAP_EXT_STATE.as_ptr()).cast::<clap_host_state>();
+            let notify = state.as_ref().unwrap().mark_dirty.unwrap();
+            notify(host.raw());
+            notify(host.raw());
+        }
+        assert!(host.take_requests().dirty);
+        assert!(!host.take_requests().dirty);
+    }
 }

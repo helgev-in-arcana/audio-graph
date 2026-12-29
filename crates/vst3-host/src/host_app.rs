@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vst3::Steinberg::Vst::{
@@ -343,6 +343,7 @@ impl IMessageTrait for HostMessage {
 pub struct ComponentHandler {
     pending: Arc<Mutex<Vec<(plugin_host_api::ParamId, f64)>>>,
     edits: RefCell<Vec<(plugin_host_api::ParamId, f64)>>,
+    dirty: AtomicBool,
     restart: AtomicI32,
 }
 
@@ -353,12 +354,17 @@ impl ComponentHandler {
         ComWrapper::new(ComponentHandler {
             pending,
             edits: RefCell::new(Vec::new()),
+            dirty: AtomicBool::new(false),
             restart: AtomicI32::new(0),
         })
     }
 
     pub fn take_restart_requests(&self) -> i32 {
         self.restart.swap(0, Ordering::AcqRel)
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     pub fn queue_edit(&self, id: plugin_host_api::ParamId, normalized: f64) -> bool {
@@ -409,7 +415,11 @@ impl IComponentHandlerTrait for ComponentHandler {
 }
 
 impl IComponentHandler2Trait for ComponentHandler {
-    unsafe fn setDirty(&self, _state: vst3::Steinberg::TBool) -> tresult {
+    unsafe fn setDirty(&self, state: vst3::Steinberg::TBool) -> tresult {
+        // Saving a child preset cannot clear an unsaved edit in the parent project.
+        if state != 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
         kResultOk
     }
 
@@ -429,6 +439,21 @@ impl IComponentHandler2Trait for ComponentHandler {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+
+    /// A child's own save cannot retract a change the project has yet to see.
+    #[test]
+    fn dirty_requests_survive_a_child_save_until_the_next_tick() {
+        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        unsafe {
+            handler.setDirty(0);
+            assert!(!handler.take_dirty());
+            handler.setDirty(1);
+            handler.setDirty(1);
+            handler.setDirty(0);
+        }
+        assert!(handler.take_dirty());
+        assert!(!handler.take_dirty());
+    }
 
     /// Taking one batch does not erase requests recorded afterwards.
     #[test]

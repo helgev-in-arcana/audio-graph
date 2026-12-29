@@ -198,14 +198,20 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
     use std::sync::Mutex;
     use subhost_adapter::{InstanceEventSink, InstanceId, SubHostContext};
     #[derive(Default)]
-    struct Recording(Mutex<Vec<(InstanceId, ParamId, f64)>>);
+    struct Recording {
+        edits: Mutex<Vec<(InstanceId, ParamId, f64)>>,
+        changes: Mutex<Vec<InstanceId>>,
+    }
     impl SubHostContext for Recording {
         fn host_name(&self) -> &str {
             "source test"
         }
         fn request_restart(&self, _: InstanceId, _: RestartReason) {}
         fn param_edited(&self, source: InstanceId, id: ParamId, value: f64) {
-            self.0.lock().unwrap().push((source, id, value));
+            self.edits.lock().unwrap().push((source, id, value));
+        }
+        fn state_changed(&self, source: InstanceId) {
+            self.changes.lock().unwrap().push(source);
         }
     }
     let _thread = plugin_host::init_thread().unwrap();
@@ -221,7 +227,7 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
         host.tick_editors();
     }
     assert_eq!(
-        *context.0.lock().unwrap(),
+        *context.edits.lock().unwrap(),
         [
             (sources[0], ParamId(0), 0.375),
             (sources[1], ParamId(0), 0.375)
@@ -243,6 +249,10 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
         sources
     );
     assert_eq!(sink.events()[0].event, sink.events()[1].event);
+    assert!(context.changes.lock().unwrap().is_empty());
+    host.tick_editors();
+    host.tick_editors();
+    assert_eq!(*context.changes.lock().unwrap(), sources);
 
     host.set_sub_param(0, ParamId(5), 12.0).unwrap();
     run_bound(&mut old, 0, &mut sink);

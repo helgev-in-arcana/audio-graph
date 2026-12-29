@@ -3,12 +3,12 @@
 use std::ffi::c_void;
 
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_END, CLAP_EVENT_NOTE_EXPRESSION,
-    CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_GESTURE_BEGIN,
-    CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE,
-    CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN,
-    CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VIBRATO,
-    CLAP_NOTE_EXPRESSION_VOLUME, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_END,
+    CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_MOD,
+    CLAP_EVENT_PARAM_VALUE, CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION,
+    CLAP_NOTE_EXPRESSION_PAN, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING,
+    CLAP_NOTE_EXPRESSION_VIBRATO, CLAP_NOTE_EXPRESSION_VOLUME, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
     CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
     CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
     CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_note,
@@ -488,10 +488,11 @@ pub(crate) struct OutputEvents {
 }
 
 impl OutputEvents {
-    pub(crate) fn decoded(&self) -> impl Iterator<Item = Event> + '_ {
-        self.events
-            .iter()
-            .filter_map(|event| unsafe { decode(event) })
+    pub(crate) fn decoded(&self) -> impl Iterator<Item = (Event, bool)> + '_ {
+        self.events.iter().filter_map(|raw| unsafe {
+            let recordable = raw.header.flags & CLAP_EVENT_DONT_RECORD == 0;
+            Some((decode(raw)?, recordable))
+        })
     }
 
     pub(crate) fn overflowed(&self) -> bool {
@@ -518,15 +519,35 @@ impl OutputEvents {
         &raw const self.raw
     }
 
-    /// Move everything the plugin emitted into the core's sink.
-    pub(crate) fn drain_into(&mut self, sink: &mut EventSink) {
+    /// Detect edits before pushing into the bounded sink so overflow cannot
+    /// hide an edit. Read-only meters and MIDI-derived feedback are not edits.
+    pub(crate) fn drain_into(
+        &mut self,
+        sink: &mut EventSink,
+        writable: impl Fn(ParamId) -> bool,
+    ) -> bool {
         if self.overflowed {
             sink.mark_overflow();
         }
-        for event in self.decoded() {
+        let mut edited = false;
+        for (event, recordable) in self.decoded() {
+            if !edited
+                && recordable
+                && let Event::Param(ParamEvent::SetValue {
+                    id,
+                    target: Target::Global,
+                    value,
+                    ..
+                }) = event
+                && value.is_finite()
+                && writable(id)
+            {
+                edited = true;
+            }
             sink.push(event);
         }
         self.events.clear();
+        edited
     }
 }
 
@@ -704,6 +725,35 @@ mod tests {
         });
         let raw = encode(&event).expect("encodable");
         assert_eq!(unsafe { decode(&raw) }, Some(event));
+    }
+
+    /// Meter output, per-voice changes and MIDI feedback cannot keep a project dirty.
+    #[test]
+    fn only_recordable_global_edits_mark_state_changed_even_when_the_sink_is_full() {
+        let mut output = OutputEvents::new(4);
+        let mut sink = EventSink::with_capacity(3);
+        let param = |id, target| {
+            encode(&Event::Param(ParamEvent::SetValue {
+                id: ParamId(id),
+                target,
+                value: 0.25,
+                sample_offset: 0,
+            }))
+            .unwrap()
+        };
+        let writable = |id| id == ParamId(1);
+        let mut feedback = param(1, Target::Global);
+        feedback.header.flags = CLAP_EVENT_DONT_RECORD;
+        output.events.extend([
+            param(2, Target::Global),
+            param(1, Target::NoteId(1)),
+            feedback,
+        ]);
+        assert!(!output.drain_into(&mut sink, writable));
+        assert_eq!(sink.events().len(), 3);
+        output.events.push(param(1, Target::Global));
+        assert!(output.drain_into(&mut sink, writable));
+        assert!(sink.overflowed());
     }
 
     #[test]

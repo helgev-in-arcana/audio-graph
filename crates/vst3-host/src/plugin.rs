@@ -114,6 +114,9 @@ impl Vst3Plugin {
             kIoChanged, kIoTitlesChanged, kLatencyChanged, kParamTitlesChanged, kParamValuesChanged,
         };
         let mut flags = self.instance.get()._handler.take_restart_requests();
+        if self.instance.get()._handler.take_dirty() {
+            self.context.state_changed();
+        }
         // Some plugins announce a latency change from every activation, with
         // the latency they already had. Believing it means deactivating to
         // read the new number, and reactivating announces it again: a restart

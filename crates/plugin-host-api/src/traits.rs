@@ -62,6 +62,10 @@ pub trait HostContext: Send + Sync {
     fn param_edited(&self, id: ParamId, plain: f64) {
         let _ = (id, plain);
     }
+
+    /// A change to persist that was not delivered through `param_edited`.
+    /// The backend coalesces notifications until its next main-thread tick.
+    fn state_changed(&self) {}
 }
 
 /// Why a plugin wants to be restarted.

@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -401,6 +402,9 @@ impl ClapPlugin {
 
     /// Act on everything the plugin asked for since the last tick.
     fn apply(&mut self, requests: PendingRequests) {
+        if requests.dirty {
+            self.context.state_changed();
+        }
         if requests.flush {
             // Active plugins exchange these values in the next process call.
             self.flush_params(true);
@@ -598,18 +602,26 @@ impl ClapPlugin {
         let in_raw = input.as_raw();
         let out_raw = output.as_raw();
         unsafe { flush(self.instance.get().plugin, in_raw, out_raw) };
-        let notify = |id, value| {
+        let notify = |id, value: f64, recordable: bool| {
             self.flushed
                 .borrow_mut()
                 .retain(|(old, plain)| *old != id || *plain == value);
-            self.context.param_edited(id, value);
+            if recordable
+                && value.is_finite()
+                && self
+                    .params
+                    .iter()
+                    .any(|p| p.id == id && !p.flags.contains(ParamFlags::READONLY))
+            {
+                self.context.param_edited(id, value);
+            }
         };
         if output.overflowed() {
             for value in self.snapshot().values {
-                notify(value.id, value.plain);
+                notify(value.id, value.plain, true);
             }
         } else {
-            for event in output.decoded() {
+            for (event, recordable) in output.decoded() {
                 if let Event::Param(plugin_host_api::ParamEvent::SetValue {
                     id,
                     value,
@@ -617,7 +629,7 @@ impl ClapPlugin {
                     ..
                 }) = event
                 {
-                    notify(id, value);
+                    notify(id, value, recordable);
                 }
             }
         }
@@ -1121,8 +1133,8 @@ fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
     })
 }
 
-/// Audio-thread half. Holds the instance pointer and nothing the main thread
-/// touches except the edit queue, which it only ever *tries* to lock.
+/// The audio thread only tries to lock the edit queue. Changes in the opposite
+/// direction share one atomic flag with the main thread.
 pub struct ClapProcessor {
     plugin: *const clap_plugin,
     config: AudioConfig,
@@ -1145,6 +1157,7 @@ pub struct ClapProcessor {
 
     in_events: InputEvents,
     out_events: OutputEvents,
+    dirty: Arc<AtomicBool>,
     pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
 
     /// Samples processed since activation, which is what CLAP's `steady_time`
@@ -1189,6 +1202,7 @@ impl ClapProcessor {
             // ahead of it.
             in_events: InputEvents::new(config.max_input_events as usize + MAX_EVENTS_PER_BLOCK),
             out_events: OutputEvents::new(MAX_EVENTS_PER_BLOCK),
+            dirty: Arc::clone(&instance.get().host.dirty),
             pending_edits,
             steady_time: 0,
             ranges,
@@ -1202,28 +1216,38 @@ impl ClapProcessor {
 /// CLAP events carry plain values only, so a normalized one is mapped here, on
 /// the audio thread: linearly across the range, and to the nearest step for a
 /// stepped parameter, which is what a CLAP host's automation lane does.
-struct Ranges(Vec<(ParamId, f64, f64, bool)>);
+struct Ranges(Vec<(ParamId, f64, f64, ParamFlags)>);
 
 impl Ranges {
     fn of(params: &[ParamInfo]) -> Ranges {
         let mut ranges: Vec<_> = params
             .iter()
-            .map(|p| (p.id, p.min, p.max, p.flags.contains(ParamFlags::STEPPED)))
+            .map(|p| (p.id, p.min, p.max, p.flags))
             .collect();
         ranges.sort_unstable_by_key(|r| r.0);
         Ranges(ranges)
+    }
+
+    fn writable(&self, id: ParamId) -> bool {
+        self.0
+            .binary_search_by_key(&id, |r| r.0)
+            .is_ok_and(|index| !self.0[index].3.contains(ParamFlags::READONLY))
     }
 
     /// The plain value `normalized` stands for, or `None` for an id the
     /// plugin did not declare or a value that is not a number.
     fn plain(&self, id: ParamId, normalized: f64) -> Option<f64> {
         let index = self.0.binary_search_by_key(&id, |r| r.0).ok()?;
-        let (_, min, max, stepped) = self.0[index];
+        let (_, min, max, flags) = self.0[index];
         if !normalized.is_finite() {
             return None;
         }
         let plain = min + normalized.clamp(0.0, 1.0) * (max - min);
-        Some(if stepped { plain.round() } else { plain })
+        Some(if flags.contains(ParamFlags::STEPPED) {
+            plain.round()
+        } else {
+            plain
+        })
     }
 }
 
@@ -1370,7 +1394,12 @@ impl SubPluginProcessor for ClapProcessor {
         };
 
         self.steady_time += i64::from(frames);
-        self.out_events.drain_into(out_events);
+        if self
+            .out_events
+            .drain_into(out_events, |id| self.ranges.writable(id))
+        {
+            self.dirty.store(true, Ordering::Release);
+        }
 
         match status {
             CLAP_PROCESS_ERROR => {
@@ -1735,12 +1764,16 @@ mod tests {
         let ranges = Ranges::of(&[
             param(7, -12.0, 12.0, ParamFlags::STEPPED),
             param(2, 20.0, 220.0, ParamFlags::NONE),
+            param(3, 0.0, 1.0, ParamFlags::READONLY),
         ]);
+        assert!(ranges.writable(ParamId(7)));
+        assert!(!ranges.writable(ParamId(3)));
+        assert!(!ranges.writable(ParamId(4)));
         assert_eq!(ranges.plain(ParamId(2), 0.25), Some(70.0));
         assert_eq!(ranges.plain(ParamId(2), 2.0), Some(220.0));
         assert_eq!(ranges.plain(ParamId(7), 0.52), Some(0.0));
         assert_eq!(ranges.plain(ParamId(7), 1.0), Some(12.0));
-        assert_eq!(ranges.plain(ParamId(3), 0.5), None);
+        assert_eq!(ranges.plain(ParamId(4), 0.5), None);
         assert_eq!(ranges.plain(ParamId(2), f64::NAN), None);
     }
 
