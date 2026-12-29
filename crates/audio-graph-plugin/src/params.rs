@@ -65,6 +65,17 @@ impl PersistedState {
         self.mailbox.lock().received
     }
 
+    /// Updating the cache in the same critical section as the generation check
+    /// prevents an older recovery window from overwriting a newly delivered preset.
+    pub(crate) fn commit_recovery(&self, receipt: u64, json: String) -> Result<(), String> {
+        let mut mailbox = self.mailbox.lock();
+        if mailbox.received != receipt || mailbox.applied != Some(receipt) || mailbox.capturing {
+            return Err("The host state changed or a save is in progress.".into());
+        }
+        mailbox.json = json;
+        Ok(())
+    }
+
     pub(crate) fn acknowledge(&self, generation: u64) -> bool {
         let mut mailbox = self.mailbox.lock();
         if mailbox.received != generation {
@@ -99,34 +110,36 @@ impl PersistedState {
         );
     }
 
-    pub(crate) fn capture_now(&self) {
-        let Some(capture) = self.capture.get() else {
-            return;
-        };
-        // A cache-only caller must not reserve capture and make an overlapping
-        // native owner save miss the child's latest state.
+    pub(crate) fn exclusive_capture<T>(&self, run: impl FnOnce(u64) -> T) -> Option<T> {
+        let capture = self.capture.get()?;
         if std::thread::current().id() != capture.thread {
-            return;
+            return None;
         }
         let received = {
             let mut mailbox = self.mailbox.lock();
             if mailbox.capturing
                 || (mailbox.received != 0 && mailbox.applied != Some(mailbox.received))
             {
-                return;
+                return None;
             }
             mailbox.capturing = true;
             mailbox.received
         };
-        let guard = CaptureGuard(self);
-        if let Some(json) = (capture.run)() {
-            let mut mailbox = self.mailbox.lock();
-            if mailbox.received == received {
-                mailbox.json = json;
-                mailbox.applied = Some(received);
+        let _guard = CaptureGuard(self);
+        Some(run(received))
+    }
+
+    pub(crate) fn capture_now(&self) {
+        self.exclusive_capture(|received| {
+            let capture = self.capture.get().expect("installed capture");
+            if let Some(json) = (capture.run)() {
+                let mut mailbox = self.mailbox.lock();
+                if mailbox.received == received {
+                    mailbox.json = json;
+                    mailbox.applied = Some(received);
+                }
             }
-        }
-        drop(guard);
+        });
     }
 }
 

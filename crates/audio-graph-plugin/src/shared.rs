@@ -30,7 +30,9 @@
 //!   whatsoever. This is the path every graph edit takes, so it is the one that
 //!   had to be free.
 
+mod recovery;
 mod replacement;
+pub(crate) use recovery::ExportStamp;
 use std::array;
 use std::cell::{RefCell, RefMut};
 use std::path::{Path, PathBuf};
@@ -53,6 +55,12 @@ use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubH
 
 use crate::params::WrapperParams;
 use crate::view::View;
+
+#[derive(Default)]
+struct ChildCapture {
+    updates: Vec<(NodeId, Vec<u8>)>,
+    failures: Vec<(NodeId, String)>,
+}
 
 type SlotBindings = Vec<(Option<String>, Option<(NodeId, SavedBinding)>)>;
 
@@ -143,7 +151,7 @@ impl Patch {
     }
     pub(crate) fn restore_error(&self) -> Option<&str> {
         match &self.content {
-            DocumentState::Retained { reason, .. } => Some(reason),
+            DocumentState::Retained { recovery, .. } => Some(recovery.reason()),
             _ => None,
         }
     }
@@ -817,14 +825,19 @@ impl Shared {
             self.on_main_thread(),
             "graph lifecycle edits require the main thread"
         );
-        {
+        let retained = {
             let patch = self.patch();
-            if patch.document != document
-                || (patch.content.editable().is_none()
-                    && !matches!(edit, GraphEdit::Clear | GraphEdit::Reset))
-            {
+            if patch.document != document {
                 return Ok(false);
             }
+            patch.content.editable().is_none()
+        };
+        if retained {
+            if !matches!(edit, GraphEdit::Reset) {
+                return Ok(false);
+            }
+            self.commit_recovery(document, Document::new())?;
+            return Ok(true);
         }
         match edit {
             GraphEdit::AddPlugin { path, pos } => {
@@ -1576,14 +1589,16 @@ impl Shared {
 
     pub fn restore_error(&self) -> Option<String> {
         match &self.patch().content {
-            DocumentState::Retained { reason, .. } => Some(reason.clone()),
+            DocumentState::Retained { recovery, .. } => Some(recovery.reason().to_owned()),
             _ => None,
         }
     }
 
     pub(crate) fn restore_document(&self, document: Document) {
-        self.request_reset();
         self.suspend();
+        // An old block must finish before the reset is armed, or it could
+        // consume the request and refill delay history for the next patch.
+        self.request_reset();
         {
             let mut main = self.main();
             let MainState { host, children, .. } = &mut *main;
@@ -1608,9 +1623,9 @@ impl Shared {
         self.changed();
     }
 
-    pub(crate) fn retain_state(&self, json: &str, error: String) {
-        self.request_reset();
+    pub(crate) fn retain_state(&self, json: &str, error: String, receipt: u64) {
         self.suspend();
+        self.request_reset();
         {
             let mut main = self.main();
             let MainState { host, children, .. } = &mut *main;
@@ -1618,16 +1633,14 @@ impl Shared {
         }
         let mut notifications = Notifications::default();
         notifications.report(ErrorSource::State, &error);
+        let recovery = Arc::new(crate::Recovery::graph(json.as_bytes(), error));
         let mut patch = self.patch();
         let epoch = patch
             .document
             .checked_add(1)
             .expect("document epoch exhausted");
         *patch = Patch {
-            content: DocumentState::Retained {
-                original: json.into(),
-                reason: error,
-            },
+            content: DocumentState::Retained { recovery, receipt },
             document: epoch,
             compile_error: None,
             notifications,
@@ -1650,46 +1663,52 @@ impl Shared {
         self.params.state.capture_now();
     }
 
+    fn capture_children(&self, selected: Option<NodeId>) -> Option<ChildCapture> {
+        let mut capture = ChildCapture::default();
+        let mut main = self.try_main()?;
+        let children = main.children.list();
+        for &(node, source) in &children {
+            if selected.is_some_and(|id| id != node) {
+                continue;
+            }
+            let index = source.index as usize;
+            if main.host.source(index) != Some(source) {
+                return None;
+            }
+            match main.host.save_instance_state(index) {
+                Ok(bytes) => capture.updates.push((node, bytes)),
+                Err(error) => {
+                    let name = &main.host.reference(index)?.display_name;
+                    capture.failures.push((node, format!("{name}: {error}")));
+                }
+            }
+        }
+        if children.iter().any(|&(node, source)| {
+            main.children.source(node) != Some(source)
+                || main.host.source(source.index as usize) != Some(source)
+        }) {
+            return None;
+        }
+        Some(capture)
+    }
+
     fn capture_state(&self) -> Option<String> {
         let (epoch, revision, mut snapshot) = {
             let patch = self.capture_patch()?;
             match &patch.content {
-                DocumentState::Retained { original, .. } => return Some(original.clone()),
+                DocumentState::Retained { recovery, .. } => {
+                    return Some(
+                        String::from_utf8(recovery.original().to_owned())
+                            .expect("the DAW delivers UTF-8"),
+                    );
+                }
                 DocumentState::Editable(document) => {
                     (patch.document, document.revision(), document.clone())
                 }
             }
         };
-        let mut updates = Vec::new();
-        let mut errors = Vec::new();
-        {
-            let mut main = self.try_main()?;
-            for (node, source) in main.children.list() {
-                if main.host.source(source.index as usize) != Some(source) {
-                    continue;
-                }
-                match main.host.save_instance_state(source.index as usize) {
-                    Ok(bytes) => updates.push((node, source, bytes)),
-                    Err(error) => errors.push(error),
-                }
-            }
-        }
-        {
-            let main = self.try_main()?;
-            if updates.iter().any(|(node, source, _)| {
-                main.children.source(*node) != Some(*source)
-                    || main.host.source(source.index as usize) != Some(*source)
-            }) {
-                return None;
-            }
-        }
-        if !snapshot.apply_snapshots(
-            revision,
-            updates
-                .iter()
-                .map(|(node, _, bytes)| (*node, bytes.clone()))
-                .collect(),
-        ) {
+        let ChildCapture { updates, failures } = self.capture_children(None)?;
+        if !snapshot.apply_snapshots(revision, updates.clone()) {
             return None;
         }
         let result = snapshot.encode();
@@ -1698,14 +1717,9 @@ impl Shared {
             return None;
         }
         let document = patch.content.editable_mut()?;
-        document.apply_snapshots(
-            revision,
-            updates
-                .into_iter()
-                .map(|(node, _, bytes)| (node, bytes))
-                .collect(),
-        );
-        if !errors.is_empty() {
+        document.apply_snapshots(revision, updates);
+        if !failures.is_empty() {
+            let errors: Vec<_> = failures.into_iter().map(|(_, message)| message).collect();
             patch
                 .notifications
                 .report(ErrorSource::State, &errors.join("; "));

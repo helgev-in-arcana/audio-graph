@@ -185,7 +185,8 @@ impl Wrapper {
         let document = match document {
             Ok(document) => document,
             Err(error) => {
-                self.shared.retain_state(&received.json, error);
+                self.shared
+                    .retain_state(&received.json, error, received.generation);
                 self.params.state.acknowledge(received.generation);
                 return false;
             }

@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 
 pub(crate) enum DocumentState {
     Editable(Document),
-    Retained { original: String, reason: String },
+    Retained {
+        recovery: std::sync::Arc<crate::Recovery>,
+        receipt: u64,
+    },
 }
 
 impl DocumentState {

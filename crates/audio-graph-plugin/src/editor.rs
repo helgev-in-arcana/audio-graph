@@ -30,6 +30,7 @@
 //! everything else over. That is what makes one code path correct on every
 //! platform rather than one path per platform.
 
+mod files;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,11 +44,12 @@ use crate::view::View;
 
 /// Action requested by the UI to be executed after the current frame finishes.
 enum Command {
+    Files(files::Action),
     EditGraph(u64, GraphEdit),
     OpenSub(u64, audio_graph_engine::NodeId),
     CloseSub(u64, audio_graph_engine::NodeId),
-    SetQuantum(u32),
-    SetResolution(u32),
+    SetQuantum(u64, u32),
+    SetResolution(u64, u32),
     /// Load the sub-plugins the project names but could not find, from the
     /// catalogue a scan just finished.
     FindMissing(Vec<plugin_scan::catalogue::Module>),
@@ -93,6 +95,7 @@ pub struct WrapperEditor {
     folder_input: String,
 
     status: Status,
+    files: files::FilePanel,
 
     /// Filled while drawing, drained at the end of the same `ui` call.
     commands: Vec<Command>,
@@ -115,6 +118,7 @@ impl WrapperEditor {
             folders_open: false,
             folder_input: String::new(),
             status: Status::default(),
+            files: files::FilePanel::default(),
             commands: Vec::new(),
             view: View::default(),
             graph_ui: GraphEditor::default(),
@@ -278,13 +282,11 @@ impl WrapperEditor {
         }) {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        if let Some(error) = patch.restore_error() {
-            ui.heading("Saved graph could not be opened");
-            ui.label(error);
-            ui.label("The saved data is preserved. Load a compatible preset or replace it with a new graph.");
-            if ui.button("Replace with a new graph").clicked() {
-                self.commands
-                    .push(Command::EditGraph(document, GraphEdit::Reset));
+        if patch.restore_error().is_some() {
+            drop(patch);
+            if let Some((epoch, report)) = self.shared.recovery() {
+                self.files
+                    .recovery(ui, &self.shared, epoch, &report, &mut self.commands);
             }
             return;
         }
@@ -530,7 +532,10 @@ impl WrapperEditor {
                 .clicked()
                 && current != choice
             {
-                self.commands.push(Command::SetResolution(choice));
+                self.commands.push(Command::SetResolution(
+                    self.shared.document_generation(),
+                    choice,
+                ));
             }
         }
 
@@ -547,7 +552,10 @@ impl WrapperEditor {
                 .clicked()
                 && current != choice
             {
-                self.commands.push(Command::SetQuantum(choice));
+                self.commands.push(Command::SetQuantum(
+                    self.shared.document_generation(),
+                    choice,
+                ));
             }
         }
 
@@ -599,6 +607,7 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
         // draws from a snapshot rather than from the lock.
         shared.changed();
         match command {
+            Command::Files(action) => action.run(shared),
             Command::EditGraph(document, edit) => match shared.edit_graph(document, edit) {
                 Ok(true) => status.set("graph applied"),
                 Ok(false) => {}
@@ -611,12 +620,18 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
                 shared.request_reset();
                 status.set("state reset");
             }
-            Command::SetQuantum(quantum) => {
+            Command::SetQuantum(epoch, quantum) => {
+                if epoch != shared.document_generation() || shared.recovery().is_some() {
+                    continue;
+                }
                 shared.set_quantum(quantum);
                 shared.store_state();
                 status.set(format!("sub-block {quantum} samples"));
             }
-            Command::SetResolution(resolution) => {
+            Command::SetResolution(epoch, resolution) => {
+                if epoch != shared.document_generation() || shared.recovery().is_some() {
+                    continue;
+                }
                 shared.set_resolution(resolution);
                 // Reactivates the sub-plugins with room for the new
                 // resolution's events; see `Shared::publish`.
@@ -730,8 +745,11 @@ impl NiceEguiApp for WrapperEditor {
         // One screen: the graph is the editor. A plugin is loaded by adding
         // a node for it, and what a parameter does is said by what is wired to
         // its socket -- so there is nothing left for a second page to hold.
-        ui.horizontal(|ui| {
-            self.settings_panel(ui);
+        ui.horizontal_wrapped(|ui| {
+            self.files.toolbar(ui, &self.shared, &mut self.commands);
+            ui.add_enabled_ui(self.shared.recovery().is_none(), |ui| {
+                self.settings_panel(ui)
+            });
             ui.separator();
             let status = self.status.get();
             if !status.is_empty() {
@@ -886,9 +904,10 @@ mod command_tests {
     fn replacement_is_bound_to_the_displayed_document() {
         let wrapper = crate::Wrapper::default();
         let shared = wrapper.shared();
-        shared.retain_state("first", "first error".into());
+        shared.retain_state("first", "first error".into(), 0);
         let first = shared.document_generation();
-        shared.retain_state("second", "second error".into());
+        shared.retain_state("second", "second error".into(), 0);
+        shared.params().state.acknowledge(0);
         run(
             shared,
             &Status::default(),

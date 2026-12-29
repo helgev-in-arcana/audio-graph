@@ -1,9 +1,12 @@
+mod harness;
+
 use audio_graph_engine::{Mix, NodeKind, NoteMerge, PortKey};
 use audio_graph_plugin::{
     Document, FailureStage,
     NodeDecision::{Keep, Remove, Repair, Reset},
-    NodePreset, Recovery, write_new_file,
+    NodePreset, Recovery, Wrapper, WrapperKind, write_new_file,
 };
+use harness::{Block, Daw, LIVE, fx_layout};
 use serde_json::{Value, json};
 
 fn mix_project() -> Value {
@@ -189,6 +192,88 @@ fn corrupt_base64_has_a_scoped_repair() {
         value["graph"]["nodes"][2]["data"],
         input["graph"]["nodes"][2]["data"]
     );
+}
+
+fn activate(wrapper: &mut Wrapper, raw: &str) {
+    wrapper.wrapper_params().state.replace(raw.to_owned());
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+}
+
+/// Retained saves are exact, silent and unaffected by previews, then only the approved gain changes.
+#[test]
+fn selecting_a_repair_preserves_the_rest_of_the_document() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    let raw = broken();
+    activate(&mut wrapper, &raw);
+    let (epoch, r) = wrapper.shared().recovery().unwrap();
+    assert_eq!(r.nodes().len(), 3);
+    assert_eq!(r.nodes()[2].stage, Some(FailureStage::Settings));
+    assert_eq!(r.nodes()[2].position, Some([284., 148.]));
+    let before = r.record(2).unwrap();
+    assert!(raw.contains(std::str::from_utf8(before).unwrap()));
+    assert!(before.contains(&b'\n'));
+    assert!(r.impact(2, Repair)[0].contains("rows[0].gain"));
+    assert!(r.preview(&[Keep, Keep, Keep], false).is_err());
+    assert!(r.preview(&[Remove, Keep, Repair], false).is_err());
+    let choices = [Keep, Keep, Repair];
+    let fixed = r.preview(&choices, false).unwrap();
+    let mut expected: Value = serde_json::from_str(&raw).unwrap();
+    expected["graph"]["nodes"][2]["data"]["rows"][0]["gain"] = json!(20.0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fixed.encode().unwrap()).unwrap(),
+        expected
+    );
+    for _ in 0..2 {
+        wrapper.store_state();
+        assert_eq!(wrapper.wrapper_params().state.current(), raw);
+        let mut block = Block::silent(64);
+        block.fill(1.).process(&mut wrapper, &mut Daw::playing());
+        assert_eq!(block.peak(), 0.);
+    }
+    wrapper
+        .shared()
+        .apply_recovery(epoch, &choices, false)
+        .unwrap();
+    assert!(wrapper.shared().recovery().is_none());
+    assert!(
+        wrapper
+            .shared()
+            .apply_recovery(epoch, &choices, false)
+            .is_err()
+    );
+    wrapper.store_state();
+    let saved = wrapper.wrapper_params().state.current();
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), expected);
+    activate(&mut wrapper, &saved);
+    assert!(wrapper.shared().restore_error().is_none());
+    let mut block = Block::silent(64);
+    block.fill(0.05).process(&mut wrapper, &mut Daw::playing());
+    assert!(block.peak() > 0.45);
+}
+
+/// A new delivery invalidates a pending decision even before activation, including identical bytes.
+#[test]
+fn stale_decisions_do_not_clobber_the_next_preset() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    let raw = broken();
+    for incoming in [raw.clone(), Document::new().encode().unwrap()] {
+        activate(&mut wrapper, &raw);
+        let (epoch, _) = wrapper.shared().recovery().unwrap();
+        wrapper.wrapper_params().state.replace(incoming.clone());
+        assert!(
+            wrapper
+                .shared()
+                .apply_recovery(epoch, &[Keep, Keep, Repair], false)
+                .is_err()
+        );
+        assert!(wrapper.shared().start_new_graph().is_err());
+        wrapper.store_state();
+        assert_eq!(wrapper.wrapper_params().state.current(), incoming);
+    }
 }
 
 /// A reset cannot accidentally reconnect a wire to a recycled row, but a fixed output survives.
