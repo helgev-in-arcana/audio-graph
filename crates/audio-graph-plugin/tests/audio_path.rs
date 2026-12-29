@@ -42,6 +42,41 @@ fn playing(name: &str) -> Wrapper {
     wrapper
 }
 
+/// A saved main input is silent on an instrument and its sidechain stays on bus one.
+#[test]
+fn saved_input_buses_keep_their_roles_across_wrappers() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for (bus, fx_peak, instrument_peak) in [(0, 0.25, 0.0), (1, 0.75, 0.75)] {
+        let mut document = audio_graph_plugin::Document::new();
+        document
+            .edit_graph(|graph| {
+                for node in &mut graph.nodes {
+                    if let audio_graph_engine::NodeKind::AudioIn(input) = &mut node.kind {
+                        input.bus = bus;
+                    }
+                }
+            })
+            .unwrap();
+        let saved = document.encode().unwrap();
+        for (kind, expected) in [
+            (WrapperKind::Effect, fx_peak),
+            (WrapperKind::Instrument, instrument_peak),
+        ] {
+            let mut layout = fx_layout();
+            if kind == WrapperKind::Instrument {
+                layout.main_input_channels = None;
+            }
+            let mut wrapper = Wrapper::default();
+            wrapper.wrapper_params().state.replace(saved.clone());
+            wrapper.activate(kind, &layout, &LIVE).unwrap();
+            let mut block = Block::silent(64);
+            block.fill(0.25).fill_sidechain(0.75);
+            block.process(&mut wrapper, &mut Daw::playing());
+            assert_eq!(block.peak(), expected, "{kind:?} bus {bus}");
+        }
+    }
+}
+
 /// Main-thread refresh preserves running notes for labels, and rebuilds routing and slots for structural changes.
 #[test]
 fn metadata_changes_reach_graph_ports_and_parameter_bindings() {

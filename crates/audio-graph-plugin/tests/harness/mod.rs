@@ -200,6 +200,13 @@ impl Block {
         self
     }
 
+    pub fn fill_sidechain(&mut self, level: f32) -> &mut Block {
+        for channel in &mut self.sidechain {
+            channel.fill(level);
+        }
+        self
+    }
+
     /// The loudest sample anywhere on the main bus.
     pub fn peak(&self) -> f32 {
         self.main

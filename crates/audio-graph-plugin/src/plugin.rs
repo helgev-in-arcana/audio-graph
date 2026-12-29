@@ -284,11 +284,9 @@ impl Wrapper {
             WrapperKind::Effect => layout.main_input_channels.map_or(0, |c| c.get()),
             WrapperKind::Instrument => 0,
         };
-        // The wrapper's own input buses: the main one, then whatever the DAW
-        // gave us for aux. An `AudioIn` node names a bus by index into this, so
-        // it is what the engine has to be told about.
+        // The instrument reserves a zero-width main input so a saved AudioIn
+        // still addresses the sidechain at bus 1 in either wrapper.
         self.daw_inputs = std::iter::once(input_channels)
-            .filter(|&c| c > 0)
             .chain(layout.aux_input_ports.iter().map(|c| c.get()))
             .map(|c| c.min(2) as u16)
             .collect();
@@ -458,14 +456,9 @@ impl Wrapper {
                 at += frame_len;
             }
         }
-        for bus in 0..aux.inputs.len() {
-            let slices = aux.inputs[bus].as_slice_immutable();
-            let width = self
-                .daw_inputs
-                .get(usize::from(input_channels > 0) + bus)
-                .copied()
-                .unwrap_or(0) as usize;
-            for ch in 0..width {
+        for (bus, &width) in aux.inputs.iter().zip(self.daw_inputs.iter().skip(1)) {
+            let slices = bus.as_slice_immutable();
+            for ch in 0..usize::from(width) {
                 let dst = &mut self.input_scratch[at..at + frame_len];
                 match slices.get(ch) {
                     Some(src) => dst.copy_from_slice(&src[..frame_len]),
