@@ -9,6 +9,13 @@ use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType, RowId, next_
 use serde::{Deserialize, Serialize};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIdentity {
+    pub format: plugin_host::Format,
+    pub plugin_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamPort {
@@ -18,6 +25,27 @@ pub struct ParamPort {
     pub id: u32,
     #[serde(rename = "name")]
     pub name: String,
+    /// A parameter number only identifies a target within its product.
+    /// Keep the wire dormant until its owner returns or the user reassigns it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub detached_from: Option<PluginIdentity>,
+}
+
+impl ParamPort {
+    pub(crate) fn key(&self) -> PortKey {
+        PortKey::row(self.row_id, 1)
+    }
+
+    pub fn targets(&self, id: u32) -> bool {
+        self.detached_from.is_none() && self.id == id
+    }
+
+    /// Confirming a target on a different product may keep the number but changes its owner.
+    pub fn assign(&mut self, id: u32, name: impl Into<String>) {
+        self.id = id;
+        self.name = name.into();
+        self.detached_from = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,6 +287,7 @@ impl PluginPorts {
             row_id,
             id,
             name: name.into(),
+            detached_from: None,
         });
         true
     }
@@ -446,7 +475,7 @@ impl Node for Plugin {
             out.push(Port::new(PortKey::Fixed(0), "notes", PortType::Note));
         }
         for param in &self.ports.params {
-            let port = Port::param(PortKey::row(param.row_id, 1), param.name.clone());
+            let port = Port::param(param.key(), param.name.clone());
             // A parameter socket is the user's own, so it is theirs to take
             // away again; the audio and note sockets are the plugin's and are
             // not.
@@ -778,7 +807,11 @@ impl Node for Plugin {
             && touch.edit != since
         {
             if self.ports.can_add_param()
-                && !self.ports.params.iter().any(|port| port.id == touch.param)
+                && !self
+                    .ports
+                    .params
+                    .iter()
+                    .any(|port| port.targets(touch.param))
             {
                 let name = view
                     .params
@@ -863,10 +896,15 @@ impl Node for Plugin {
             .map(|view| view.params.clone())
             .unwrap_or_default();
         let mut changed = false;
-        let label = if param.name.is_empty() {
+        let name = if param.name.is_empty() {
             format!("#{}", param.id)
         } else {
             param.name.clone()
+        };
+        let label = if !available.iter().any(|(id, _)| param.targets(*id)) {
+            format!("Unassigned: {name}")
+        } else {
+            name
         };
         // The width the row has left, not a number of pixels: an absolute width
         // does not move when the canvas is zoomed, so the dropdown was the one
@@ -876,9 +914,9 @@ impl Node for Plugin {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, name) in &available {
-                    if ui.selectable_label(*id == param.id, name).clicked() && *id != param.id {
-                        param.id = *id;
-                        param.name = name.clone();
+                    let selected = param.targets(*id);
+                    if ui.selectable_label(selected, name).clicked() && !selected {
+                        param.assign(*id, name);
                         changed = true;
                     }
                 }

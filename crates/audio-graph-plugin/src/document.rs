@@ -191,6 +191,22 @@ impl Document {
     ) -> Result<(), String> {
         let child = self.children.get_mut(&node).ok_or("no plugin node")?;
         self.graph.update_plugin_ports(node, ports)?;
+        let previous = child.reference.identity();
+        let replacement = reference.identity();
+        if previous != replacement {
+            let NodeKind::Plugin(plugin) =
+                &mut self.graph.node_mut(node).expect("updated plugin").kind
+            else {
+                unreachable!("only plugin nodes accept native ports");
+            };
+            for row in &mut plugin.ports.params {
+                match &row.detached_from {
+                    None => row.detached_from = Some(previous.clone()),
+                    Some(owner) if *owner == replacement => row.detached_from = None,
+                    Some(_) => {}
+                }
+            }
+        }
         *child = PluginRecord {
             reference,
             state: None,
@@ -313,6 +329,42 @@ mod tests {
             .add_plugin(reference, PluginPorts::default(), [0.0; 2])
             .unwrap();
         (document, first, second)
+    }
+
+    /// A saved parameter row stays with its original product across unrelated replacements and reloads.
+    #[test]
+    fn parameter_ownership_requires_both_format_and_product_id() {
+        let (mut document, node, _) = two_children();
+        let original = document.child(node).unwrap().reference.clone();
+        document
+            .edit_graph(|graph| {
+                let NodeKind::Plugin(plugin) = &mut graph.node_mut(node).unwrap().kind else {
+                    unreachable!()
+                };
+                assert!(plugin.ports.add_param(0, "Gain"));
+            })
+            .unwrap();
+        for replacement in [
+            PluginReference {
+                plugin_id: "other".into(),
+                ..original.clone()
+            },
+            PluginReference {
+                format: plugin_host::Format::Vst3,
+                ..original.clone()
+            },
+            original.clone(),
+        ] {
+            let expected = (replacement != original).then(|| original.identity());
+            document
+                .replace_plugin(node, replacement, PluginPorts::default())
+                .unwrap();
+            document = Document::decode(&document.encode().unwrap()).unwrap();
+            let NodeKind::Plugin(plugin) = &document.graph().node(node).unwrap().kind else {
+                unreachable!()
+            };
+            assert_eq!(plugin.ports.params[0].detached_from, expected);
+        }
     }
 
     /// All children captured from one revision are committed together before that revision advances.

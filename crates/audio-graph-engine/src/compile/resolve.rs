@@ -55,6 +55,7 @@ impl<'a> ResolvedGraph<'a> {
             }
         }
         let mut ids = HashSet::new();
+        let mut detached = HashSet::new();
         let mut nodes = Vec::with_capacity(graph.nodes.len());
         let mut ports = Vec::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
@@ -70,6 +71,11 @@ impl<'a> ResolvedGraph<'a> {
                         what: "ports in one direction",
                         limit: MAX_PORTS_PER_DIRECTION,
                     });
+                }
+                for row in &plugin.ports.params {
+                    if row.detached_from.is_some() {
+                        detached.insert(Endpoint::new(node.id, row.key()));
+                    }
                 }
             }
             nodes.push(node);
@@ -116,7 +122,10 @@ impl<'a> ResolvedGraph<'a> {
         for (link_index, link) in graph.links.iter().enumerate() {
             let reason = if !ids.contains(&link.from.node) || !ids.contains(&link.to.node) {
                 Some(UnresolvedReason::MissingNode)
-            } else if result.node(link.from.node).is_none() || result.node(link.to.node).is_none() {
+            } else if result.node(link.from.node).is_none()
+                || result.node(link.to.node).is_none()
+                || detached.contains(&link.to)
+            {
                 Some(UnresolvedReason::UnavailableTarget)
             } else {
                 None

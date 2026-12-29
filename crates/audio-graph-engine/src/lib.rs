@@ -54,8 +54,8 @@ pub use nodes::{
     AudioIn, AudioMath, AudioOut, AudioTremolo, Beats, CcIn, Constant, DelayRead, DelayWrite,
     EnvelopeFollower, FilterMode, Gate, KeyParam, KeyParamMode, KeySplit, KeySwitch, KeySwitchMode,
     Lfo, Math, MidiDelay, MidiTremolo, Mix, NodeKind, NoteFilter, NoteFollow, NoteGate, NoteIn,
-    NoteMerge, NoteMute, ParamPort, ParamToCc, Plugin, PluginPorts, RangeMap, Rate, Ratio, SlotIn,
-    Switch, TremoloKeys, TremoloRow, db_to_linear, linear_to_db,
+    NoteMerge, NoteMute, ParamPort, ParamToCc, Plugin, PluginIdentity, PluginPorts, RangeMap, Rate,
+    Ratio, SlotIn, Switch, TremoloKeys, TremoloRow, db_to_linear, linear_to_db,
 };
 #[cfg(feature = "ui")]
 pub use nodes::{

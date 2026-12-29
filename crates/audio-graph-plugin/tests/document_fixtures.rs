@@ -229,7 +229,7 @@ fn missing_child_with_sockets(inputs: usize, outputs: usize) -> (WrapperState, N
     // The fixture already has two audio inputs, one note input, and two selected outputs.
     let params = ports["params"].as_array_mut().unwrap();
     while params.len() + 3 < inputs {
-        params.push(serde_json::json!({"row_id": next, "id": 1000 + next, "name": "parameter"}));
+        params.push(serde_json::json!({"row_id": next, "id": 1000 + next, "name": "parameter", "detached_from": null}));
         next += 1;
     }
     for bus in ports["audio_out"].as_array().unwrap().len()..outputs {
@@ -333,6 +333,133 @@ fn duplicate_parameter_targets_keep_their_distinct_rows() {
     assert_ne!(plugin.ports.params[0].row_id, plugin.ports.params[1].row_id);
     let written: WrapperState = serde_json::from_str(&document.encode().unwrap()).unwrap();
     assert_eq!(written.graph.nodes[2].data, data.data);
+}
+
+/// A different product must not inherit either the direct or DAW parameter assignment by number.
+#[test]
+fn a_different_product_requires_explicit_parameter_assignment() {
+    use audio_graph_engine::{Constant, PortKey};
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    wrapper.wrapper_params().state.replace(MISSING.into());
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    let shared = wrapper.shared().clone();
+    let child = shared
+        .graph()
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Plugin(_)))
+        .unwrap()
+        .id;
+    let key = shared
+        .edit_graph_data(|graph| {
+            let NodeKind::Plugin(plugin) = &graph.node(child).unwrap().kind else {
+                unreachable!()
+            };
+            let key = PortKey::row(plugin.ports.params[0].row_id, 1);
+            let driver = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0; 2]);
+            assert!(graph.connect(driver, PortKey::Fixed(0), child, key));
+            key
+        })
+        .unwrap();
+    let original_links = shared.graph().links;
+    let path = harness::fixture_as_clap("detached-param");
+    shared.load_into(child, &path).unwrap();
+    assert!(shared.main().graph_params.is_empty());
+    let saved = wrapper.wrapper_params().state.current();
+    wrapper.wrapper_params().state.replace(saved);
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    assert!(shared.main().graph_params.is_empty());
+    assert!(shared.main().host.slots().resolved(0).is_none());
+    assert_eq!(shared.graph().links, original_links);
+    shared
+        .edit_graph_data(|graph| {
+            let NodeKind::Plugin(plugin) = &mut graph.node_mut(child).unwrap().kind else {
+                unreachable!()
+            };
+            let row = &mut plugin.ports.params[0];
+            assert_eq!(
+                row.detached_from.as_ref().unwrap().plugin_id,
+                "dev.audio-graph.fixture.missing"
+            );
+            assert_eq!(row.id, 0);
+            assert!(!row.targets(0));
+            row.assign(0, "Gain");
+            assert_eq!(PortKey::row(row.row_id, 1), key);
+        })
+        .unwrap();
+    shared.publish_graph();
+    assert_eq!(shared.main().graph_params[0].param, 0);
+    let mut block = Block::silent(64);
+    block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
+    assert_eq!(block.peak(), 0.125);
+    let same_product = harness::fixture_as_clap("matching-param");
+    shared.load_into(child, &same_product).unwrap();
+    assert_eq!(shared.main().graph_params[0].param, 0);
+}
+
+/// Returning to a product restores its wires and DAW slots unless the user reassigned them.
+#[test]
+fn direct_and_daw_assignments_follow_their_last_owner() {
+    use audio_graph_engine::{Constant, PortKey};
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+
+    let _thread = plugin_host::init_thread().unwrap();
+    let clap = harness::fixture_as_clap("assignment-owner");
+    let vst3 = clap.with_extension("vst3");
+    let source = clap.with_file_name(format!("{DLL_PREFIX}vst3_test_plugin{DLL_SUFFIX}"));
+    std::fs::copy(source, &vst3).expect("build vst3-test-plugin before running this test");
+    let mut wrapper = Wrapper::default();
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    let shared = wrapper.shared().clone();
+    let child = shared.load(&clap).unwrap();
+    shared.adopt_default_patch();
+    shared
+        .edit_graph_data(|graph| {
+            let NodeKind::Plugin(plugin) = &mut graph.node_mut(child).unwrap().kind else {
+                unreachable!()
+            };
+            assert!(plugin.ports.add_param(0, "Gain"));
+            let key = PortKey::row(plugin.ports.params[0].row_id, 1);
+            let driver = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0; 2]);
+            assert!(graph.connect(driver, PortKey::Fixed(0), child, key));
+        })
+        .unwrap();
+    shared.bind_slot(child, 0, plugin_host::ParamId(1)).unwrap();
+    let links = shared.graph().links;
+    let check = |active: bool| {
+        assert_eq!(shared.graph().links, links);
+        let main = shared.main();
+        assert_eq!(main.graph_params.len(), usize::from(active));
+        assert_eq!(main.host.slots().resolved(0).is_some(), active);
+    };
+    check(true);
+    shared.load_into(child, &vst3).unwrap();
+    check(false);
+    shared.load_into(child, &clap).unwrap();
+    check(true);
+
+    shared.load_into(child, &vst3).unwrap();
+    shared
+        .edit_graph_data(|graph| {
+            let NodeKind::Plugin(plugin) = &mut graph.node_mut(child).unwrap().kind else {
+                unreachable!()
+            };
+            plugin.ports.params[0].assign(0, "Gain");
+        })
+        .unwrap();
+    shared.bind_slot(child, 0, plugin_host::ParamId(1)).unwrap();
+    check(true);
+    shared.load_into(child, &clap).unwrap();
+    check(false);
+    shared.load_into(child, &vst3).unwrap();
+    check(true);
 }
 
 /// Published port keys retain their types independently of labels, enumeration order, and added ports.

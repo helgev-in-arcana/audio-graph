@@ -1,5 +1,6 @@
 mod base64;
 use crate::document::Document;
+pub use audio_graph_engine::PluginIdentity;
 use audio_graph_engine::{
     AudioIn, AudioOut, Endpoint, Graph, Link, Node, NodeData, NodeId, NodeInstanceId, NodeKind,
     NodeTypeId, Plugin, PluginPorts, PortKey, decode_node_data, encode_node_data,
@@ -53,12 +54,6 @@ where
     T: Deserialize<'de>,
 {
     Option::deserialize(deserializer)
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginIdentity {
-    pub format: Format,
-    pub plugin_id: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

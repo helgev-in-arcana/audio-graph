@@ -288,6 +288,59 @@ fn a_missing_socket_is_a_recoverable_link() {
     assert_eq!(graph.links, links);
 }
 
+/// A detached row cannot close a feedback loop or displace the active row beside it.
+#[test]
+fn detached_parameter_wires_are_unresolved_until_reassigned() {
+    use audio_graph_engine::{EnvelopeFollower, PluginIdentity};
+
+    let mut graph = Graph::default_patch();
+    let mut ports = PluginPorts::new(&[2, 2], &[2], true, 0).unwrap();
+    assert!(ports.add_param(7, "Old gain"));
+    assert!(ports.add_param(9, "Current gain"));
+    ports.params[0].detached_from = Some(PluginIdentity {
+        format: plugin_host::Format::Clap,
+        plugin_id: "old".into(),
+    });
+    let old = PortKey::row(ports.params[0].row_id, 1);
+    let current = PortKey::row(ports.params[1].row_id, 1);
+    let output = PortKey::row(ports.outputs[0].id, 0);
+    let child = graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2]);
+    let follower = graph.add(
+        NodeKind::EnvelopeFollower(EnvelopeFollower::default()),
+        [0.0; 2],
+    );
+    let driver = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0; 2]);
+    let fixed = PortKey::Fixed(0);
+    assert!(graph.connect(child, output, 1, fixed));
+    assert!(graph.connect(child, output, follower, fixed));
+    assert!(graph.connect(driver, fixed, child, current));
+    let link_index = graph.links.len();
+    assert!(graph.connect(follower, fixed, child, old));
+    let env = CompileEnv {
+        slot_count: 0,
+        instances: &[(child, 0)],
+    };
+    let program = compile(&graph, env).unwrap();
+    assert_eq!(
+        program.unresolved_links(),
+        &[UnresolvedLink {
+            link_index,
+            reason: UnresolvedReason::UnavailableTarget,
+        }]
+    );
+    assert_eq!(program.param_targets().len(), 1);
+    assert_eq!(program.param_targets()[0].param, 9);
+
+    let NodeKind::Plugin(plugin) = &mut graph.node_mut(child).unwrap().kind else {
+        unreachable!()
+    };
+    plugin.ports.params[0].assign(7, "Gain");
+    assert!(matches!(
+        compile(&graph, env),
+        Err(CompileError::Cycle { .. })
+    ));
+}
+
 /// The wire tags for fixed and row ports are distinct and reject ambiguous objects.
 #[test]
 fn port_keys_have_an_explicit_wire_shape() {

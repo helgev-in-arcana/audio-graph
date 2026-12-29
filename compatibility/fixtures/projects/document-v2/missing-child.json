@@ -224,12 +224,14 @@
               {
                 "row_id": 4,
                 "id": 0,
-                "name": "Gain"
+                "name": "Gain",
+                "detached_from": null
               },
               {
                 "row_id": 5,
                 "id": 99,
-                "name": "Unavailable parameter"
+                "name": "Unavailable parameter",
+                "detached_from": null
               }
             ],
             "latency": 0,

@@ -64,7 +64,7 @@ pub use note_in::NoteIn;
 pub use note_merge::NoteMerge;
 pub use note_mute::NoteMute;
 pub use param_to_cc::ParamToCc;
-pub use plugin::{ParamPort, Plugin, PluginPorts};
+pub use plugin::{ParamPort, Plugin, PluginIdentity, PluginPorts};
 pub use range_map::RangeMap;
 pub use ratio::Ratio;
 pub use slot::SlotIn;
