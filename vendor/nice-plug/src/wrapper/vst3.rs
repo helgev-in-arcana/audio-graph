@@ -22,6 +22,12 @@ use crate::wrapper::vst3::subcategories::Vst3SubCategory;
 
 /// Provides auxiliary metadata needed for a VST3 plugin.
 pub trait Vst3Plugin: Plugin {
+    /// Set this flag for persistent edits outside automation. The wrapper consumes it
+    /// after a GUI task, when a host callback can safely re-enter the plugin.
+    fn state_change_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
     /// The unique class ID that identifies this particular plugin. You can use the
     /// `*b"fooofooofooofooo"` syntax for this.
     ///

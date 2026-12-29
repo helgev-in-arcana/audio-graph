@@ -12,16 +12,26 @@ use crate::touched::Touched;
 ///
 /// Requests from the sub-plugin are recorded rather than acted on inline: they
 /// arrive on the sub-plugin's schedule, and the wrapper can only pass them
-/// upward at points the DAW allows (activate, or the next process block).
+/// upward at points the DAW allows. State changes are reported after a GUI
+/// task and latency is reported on activation or during processing.
 #[derive(Default)]
 pub struct WrapperHostContext {
     latency_changed: AtomicBool,
     touched: Arc<Touched>,
+    pending_edit: Arc<AtomicBool>,
 }
 
 impl WrapperHostContext {
     pub fn new() -> WrapperHostContext {
         WrapperHostContext::default()
+    }
+
+    pub(crate) fn with_state_changes(pending_edit: Arc<AtomicBool>) -> Self {
+        Self {
+            pending_edit,
+            touched: Arc::default(),
+            latency_changed: AtomicBool::new(false),
+        }
     }
 
     /// The table this context records sub-plugin edits into, for
@@ -57,11 +67,14 @@ impl SubHostContext for WrapperHostContext {
     }
 
     fn param_edited(&self, source: InstanceId, id: ParamId, plain: f64) {
-        // Recorded for learning a socket from it, and not forwarded upstream:
-        // the graph is the authority on parameter values, and the DAW hears
-        // about none of them.
+        // A child edit affects the saved state without writing DAW automation.
+        self.state_changed(source);
         self.touched.record(source, id.0);
         log::trace!("sub-plugin {source:?} edited param {} to {plain}", id.0);
+    }
+
+    fn state_changed(&self, _source: InstanceId) {
+        self.pending_edit.store(true, Ordering::Release);
     }
 }
 

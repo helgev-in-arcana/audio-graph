@@ -576,6 +576,8 @@ mod tests {
             std::fs::remove_file(&panel.path).unwrap();
         }
         drop(panel);
+        let pending_edit = shared.params().state.state_change_flag();
+        assert!(!pending_edit.load(std::sync::atomic::Ordering::Acquire));
         let mut next = FilePanel::default();
         frame(&mut next, shared, &mut commands);
         assert_eq!(shared.recovery().unwrap().1.original(), text.as_bytes());
@@ -585,6 +587,13 @@ mod tests {
         dispatch(&mut commands, shared);
         assert!(!std::path::Path::new(&next.path).exists());
         assert_eq!(shared.params().state.current(), "another preset");
+        assert!(shared.start_new_graph().is_err());
+        assert!(!pending_edit.load(std::sync::atomic::Ordering::Acquire));
+        let receipt = shared.params().state.generation();
+        shared.retain_state("another preset", "invalid JSON".into(), receipt);
+        shared.params().state.acknowledge(receipt);
+        shared.start_new_graph().unwrap();
+        assert!(pending_edit.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// Exporting a preset is independent of DAW saves and cannot use stale canvas selections.

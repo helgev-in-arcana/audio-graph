@@ -124,6 +124,7 @@ impl Shared {
                 return Err(CHANGED.into());
             }
             *current = candidate;
+            self.params.state.edited();
             patch.compile_error = None;
             patch.notifications.clear(ErrorSource::Graph);
         }

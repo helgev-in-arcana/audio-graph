@@ -22,6 +22,12 @@ use nice_plug_core::plugin::Plugin;
 /// Provides auxiliary metadata needed for a CLAP plugin.
 #[allow(unused_variables)]
 pub trait ClapPlugin: Plugin {
+    /// Set this flag for persistent edits outside automation. The wrapper consumes it
+    /// after a GUI task, when a host callback can safely re-enter the plugin.
+    fn state_change_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
     /// A unique ID that identifies this particular plugin. This is usually in reverse domain name
     /// notation, e.g. `com.manufacturer.plugin-name`.
     const CLAP_ID: &'static str;

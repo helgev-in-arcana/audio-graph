@@ -148,11 +148,19 @@ macro_rules! wrapper_class {
         }
 
         impl Vst3Plugin for $ty {
+            fn state_change_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                Some(self.0.wrapper_params().state.state_change_flag())
+            }
+
             const VST3_CLASS_ID: [u8; 16] = $vst3_id;
             const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = $vst3_categories;
         }
 
         impl ClapPlugin for $ty {
+            fn state_change_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                Some(self.0.wrapper_params().state.state_change_flag())
+            }
+
             const CLAP_ID: &'static str = $clap_id;
             const CLAP_DESCRIPTION: Option<&'static str> =
                 Some("Hosts another plugin and drives its parameters");

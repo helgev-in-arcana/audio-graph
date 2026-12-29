@@ -41,7 +41,7 @@ use clap_sys::ext::render::{
     CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render,
     clap_plugin_render_mode,
 };
-use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_plugin_tail};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::ext::track_info::CLAP_EXT_TRACK_INFO;
@@ -125,6 +125,7 @@ pub struct Wrapper<P: ClapPlugin> {
     plugin: TryLock<P>,
     /// The plugin's background task executor closure.
     pub task_executor: Mutex<TaskExecutor<P>>,
+    state_change: Option<Arc<AtomicBool>>,
     /// The plugin's parameters. These are fetched once during initialization. That way the
     /// `ParamPtr`s are guaranteed to live at least as long as this object and we can interact with
     /// the `Params` object without having to acquire a lock on `plugin`.
@@ -208,6 +209,7 @@ pub struct Wrapper<P: ClapPlugin> {
 
     clap_plugin_latency: clap_plugin_latency,
     host_latency: AtomicRefCell<Option<ClapPtr<clap_host_latency>>>,
+    host_state: AtomicRefCell<Option<ClapPtr<clap_host_state>>>,
 
     clap_plugin_note_ports: clap_plugin_note_ports,
 
@@ -397,7 +399,19 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
         // This function is always called from the main thread, from [Self::on_main_thread].
         match task {
-            Task::PluginTask(task) => (self.task_executor.lock())(task),
+            Task::PluginTask(task) => {
+                (self.task_executor.lock())(task);
+                if is_gui_thread
+                    && let Some(pending) = &self.state_change
+                    && pending.load(Ordering::Acquire)
+                    && self.is_main_thread()
+                    && pending.swap(false, Ordering::AcqRel)
+                    && let Some(state) = &*self.host_state.borrow()
+                    && let Some(mark_dirty) = state.mark_dirty
+                {
+                    unsafe { mark_dirty(&*self.host_callback) };
+                }
+            }
             #[cfg(feature = "editor")]
             Task::ParameterValueChanged(param_hash, normalized_value) => {
                 use nice_plug_core::editor::EditorHandle;
@@ -490,6 +504,7 @@ impl<P: ClapPlugin> Wrapper<P> {
     pub unsafe fn new(host_callback: *const clap_host) -> Arc<Self> {
         let mut plugin = P::default();
         let task_executor = Mutex::new(plugin.task_executor());
+        let state_change = plugin.state_change_flag();
 
         // This is used to allow the plugin to restore preset data from its editor, see the comment
         // on `Self::updated_state_sender`
@@ -597,6 +612,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
             plugin: TryLock::new(plugin),
             task_executor,
+            state_change,
             params,
             // Initialized later as it needs a reference to the wrapper for the async executor
             #[cfg(feature = "editor")]
@@ -685,6 +701,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 get: Some(Self::ext_latency_get),
             },
             host_latency: AtomicRefCell::new(None),
+            host_state: AtomicRefCell::new(None),
 
             clap_plugin_note_ports: clap_plugin_note_ports {
                 count: Some(Self::ext_note_ports_count),
@@ -1695,6 +1712,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
             *wrapper.host_latency.borrow_mut() =
                 query_host_extension::<clap_host_latency>(&wrapper.host_callback, CLAP_EXT_LATENCY);
+            *wrapper.host_state.borrow_mut() =
+                query_host_extension::<clap_host_state>(&wrapper.host_callback, CLAP_EXT_STATE);
             *wrapper.host_params.borrow_mut() =
                 query_host_extension::<clap_host_params>(&wrapper.host_callback, CLAP_EXT_PARAMS);
             *wrapper.host_voice_info.borrow_mut() = query_host_extension::<clap_host_voice_info>(

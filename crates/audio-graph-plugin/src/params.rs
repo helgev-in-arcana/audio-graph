@@ -5,7 +5,10 @@
 //! parameters inside the wrapper. This decoupling allows sub-plugins to be swapped
 //! without breaking host automation lanes.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::config::SLOT_COUNT;
 use nice_plug::params::persist::PersistentField;
@@ -19,6 +22,7 @@ use nice_plug::prelude::*;
 pub struct PersistedState {
     mailbox: parking_lot::Mutex<StateMailbox>,
     capture: OnceLock<OwnerCapture>,
+    pending_edit: Arc<AtomicBool>,
 }
 
 struct OwnerCapture {
@@ -40,12 +44,23 @@ pub(crate) struct ReceivedState {
 }
 
 impl PersistedState {
+    /// The DAW owns the document's saved status. This flag only requests one
+    /// notification after the current main-thread task releases its locks.
+    pub(crate) fn state_change_flag(&self) -> Arc<AtomicBool> {
+        self.pending_edit.clone()
+    }
+
+    pub(crate) fn edited(&self) {
+        self.pending_edit.store(true, Ordering::Release);
+    }
+
     pub fn current(&self) -> String {
         self.mailbox.lock().json.clone()
     }
 
     pub fn replace(&self, json: String) {
         let mut mailbox = self.mailbox.lock();
+        self.pending_edit.store(false, Ordering::Release);
         mailbox.received = mailbox
             .received
             .checked_add(1)
@@ -73,6 +88,7 @@ impl PersistedState {
             return Err("The host state changed or a save is in progress.".into());
         }
         mailbox.json = json;
+        self.edited();
         Ok(())
     }
 

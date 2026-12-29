@@ -552,9 +552,13 @@ impl Shared {
             return;
         };
         let mut settings = document.settings();
+        if settings.sub_block == quantum {
+            return;
+        }
         settings.sub_block = quantum;
         document.set_settings(settings);
         self.quantum.store(quantum, Ordering::Relaxed);
+        self.params.state.edited();
     }
 
     pub fn resolution(&self) -> u32 {
@@ -570,9 +574,13 @@ impl Shared {
             return;
         };
         let mut settings = document.settings();
+        if settings.param_resolution == resolution {
+            return;
+        }
         settings.param_resolution = resolution;
         document.set_settings(settings);
         self.resolution.store(resolution, Ordering::Relaxed);
+        self.params.state.edited();
     }
 
     /// Both ways the block is cut, as the engine takes them, given the
@@ -744,6 +752,9 @@ impl Shared {
         let result = self.load_child(None, path, None, None, |document, reference, ports| {
             document.add_plugin(reference, ports, pos)
         });
+        if result.is_ok() {
+            self.params.state.edited();
+        }
         self.finish_child_edit(result)
     }
     fn prepare_child(
@@ -875,6 +886,8 @@ impl Shared {
             }
             GraphEdit::Publish => {}
         }
+        // The edit survives even when the graph cannot currently compile.
+        self.params.state.edited();
         self.configure_slots();
         let result = self.publish(false);
         self.changed();
@@ -1158,7 +1171,10 @@ impl Shared {
                 document.set_child_state(node, data)
             });
             match accepted {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.params.state.edited();
+                    Ok(())
+                }
                 Err(error) => {
                     {
                         let mut main = self.main();
@@ -1216,6 +1232,7 @@ impl Shared {
                     param_name: name,
                 }),
             )?;
+            self.params.state.edited();
         }
         self.configure_slots();
         self.rebind()?;
@@ -1229,6 +1246,7 @@ impl Shared {
             .editable_mut()
             .ok_or("document is retained")?
             .bind_slot(slot, None)?;
+        self.params.state.edited();
         self.configure_slots();
         self.rebind()?;
         self.changed();
@@ -1241,6 +1259,7 @@ impl Shared {
             .editable_mut()
             .ok_or("document is retained")?
             .rename_slot(slot, name)?;
+        self.params.state.edited();
         self.changed();
         self.store_state();
         Ok(())

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/nice-plug"]
 members = [
     "crates/audio-graph-settings",
     "crates/plugin-host-api",
@@ -45,3 +46,6 @@ uuid = { version = "1.28", features = ["v4"] }
 # Test-only: reads a developer's `.env` for the plugins installed on their
 # machine. See `.env.example`.
 dotenvy = "0.15"
+
+[patch.crates-io]
+nice-plug = { path = "vendor/nice-plug" }

@@ -84,8 +84,10 @@ pub struct Wrapper {
 
 impl Default for Wrapper {
     fn default() -> Self {
-        let context = Arc::new(WrapperHostContext::new());
         let params = WrapperParams::new();
+        let context = Arc::new(WrapperHostContext::with_state_changes(
+            params.state.state_change_flag(),
+        ));
         let shared = Shared::with_touched(
             SubHost::new(context.clone(), SUB_HOST),
             params.clone(),
@@ -857,6 +859,51 @@ fn convert_note<S>(event: &NoteEvent<S>) -> Option<ApiNote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Host loads, graph publication during activation and ordinary saves must stay clean.
+    #[test]
+    fn only_user_edits_request_a_host_notification() {
+        use crate::GraphEdit;
+        use std::sync::atomic::Ordering;
+        use subhost_adapter::{InstanceId, SubHostContext};
+
+        let mut wrapper = Wrapper::default();
+        let state = &wrapper.params.state;
+        let pending = state.state_change_flag();
+        let take = || pending.swap(false, Ordering::AcqRel);
+        let source = InstanceId {
+            index: 0,
+            generation: 1,
+        };
+        let initial = crate::Document::new().encode().unwrap();
+        state.replace(initial.clone());
+        wrapper.restore_state();
+        let shared = wrapper.shared();
+        let epoch = shared.document_generation();
+        shared.changed();
+        shared.store_state();
+        shared.set_quantum(shared.quantum());
+        shared.set_resolution(shared.resolution());
+        assert!(!shared.edit_graph(epoch + 1, GraphEdit::Clear).unwrap());
+        assert!(!take());
+        shared.set_resolution(4);
+        assert!(take());
+        shared.set_quantum(16);
+        assert!(take());
+        assert!(shared.edit_graph(epoch, GraphEdit::Clear).unwrap());
+        assert!(take());
+        wrapper
+            .context
+            .param_edited(source, plugin_host::ParamId(0), 0.5);
+        assert!(take());
+        wrapper.context.state_changed(source);
+        wrapper.context.state_changed(source);
+        assert!(take());
+        assert!(!take());
+        wrapper.context.state_changed(source);
+        wrapper.params.state.replace(initial);
+        assert!(!take());
+    }
 
     /// CC, bend and channel pressure reaching the graph is the whole point of
     /// asking the host for `MidiConfig::MidiCCs`. Dropping them here instead

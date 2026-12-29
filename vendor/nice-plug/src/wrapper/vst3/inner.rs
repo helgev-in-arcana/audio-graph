@@ -51,6 +51,7 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     pub plugin: TryLock<P>,
     /// The plugin's background task executor closure.
     pub task_executor: Mutex<TaskExecutor<P>>,
+    state_change: Option<Arc<AtomicBool>>,
     /// The plugin's parameters. These are fetched once during initialization. That way the
     /// `ParamPtr`s are guaranteed to live at least as long as this object and we can interact with
     /// the `Params` object without having to acquire a lock on `plugin`.
@@ -238,6 +239,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
     pub fn new() -> Arc<Self> {
         let mut plugin = P::default();
         let task_executor = Mutex::new(plugin.task_executor());
+        let state_change = plugin.state_change_flag();
 
         // This is used to allow the plugin to restore preset data from its editor, see the comment
         // on `Self::updated_state_sender`
@@ -331,6 +333,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         let wrapper = Arc::new(Self {
             plugin: TryLock::new(plugin),
             task_executor,
+            state_change,
             params,
             // Initialized later as it needs a reference to the wrapper for the async executor
             #[cfg(feature = "editor")]
@@ -697,7 +700,30 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
         // This function is always called from the main thread
         match task {
-            Task::PluginTask(task) => (self.task_executor.lock())(task),
+            Task::PluginTask(task) => {
+                use vst3::Steinberg::Vst::{IComponentHandler2, IComponentHandler2Trait};
+
+                (self.task_executor.lock())(task);
+                // On Linux the GUI queue can fall back to a worker without a run loop.
+                if is_gui_thread
+                    && let Some(pending) = &self.state_change
+                    && pending.load(Ordering::Acquire)
+                    && self
+                        .event_loop
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(EventLoop::is_main_thread)
+                {
+                    // A host may synchronously save state or replace the handler.
+                    let handler = self.component_handler.borrow().clone();
+                    if let Some(handler) = handler
+                        && pending.swap(false, Ordering::AcqRel)
+                        && let Some(handler) = handler.cast::<IComponentHandler2>()
+                    {
+                        unsafe { handler.setDirty(1) };
+                    }
+                }
+            }
             #[cfg(feature = "editor")]
             Task::StateChanged => {
                 use nice_plug_core::editor::EditorHandle;
