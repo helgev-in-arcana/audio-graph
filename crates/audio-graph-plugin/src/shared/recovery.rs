@@ -8,6 +8,18 @@ use std::{
 
 const CHANGED: &str = "The document has changed. Review the current document and try again.";
 
+fn save_error(error: std::io::Error) -> String {
+    // Localized OS messages may need glyphs missing from the editor's built-in fonts.
+    let message = match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "File already exists. Choose another name.".to_owned(),
+        kind => format!("Could not save the file ({kind})."),
+    };
+    match error.raw_os_error() {
+        Some(code) => format!("{message} (OS error {code})"),
+        None => message,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExportStamp {
     pub(crate) epoch: u64,
@@ -123,7 +135,7 @@ impl Shared {
             None => recovery.original(),
         };
         self.check_stamp(stamp)?;
-        write_new_file(path, bytes).map_err(|e| e.to_string())?;
+        write_new_file(path, bytes).map_err(save_error)?;
         self.check_stamp(stamp)
     }
 
@@ -187,7 +199,7 @@ impl Shared {
             None => snapshot.encode()?,
         };
         self.check_stamp(stamp)?;
-        write_new_file(path, bytes.as_bytes()).map_err(|e| e.to_string())?;
+        write_new_file(path, bytes.as_bytes()).map_err(save_error)?;
         self.check_stamp(stamp)?;
         Ok((!warnings.is_empty()).then(|| {
             format!(

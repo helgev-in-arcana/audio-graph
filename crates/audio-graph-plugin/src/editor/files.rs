@@ -524,6 +524,17 @@ mod tests {
             .to_string()
     }
 
+    fn check_name_conflict(panel: &mut FilePanel, shared: &Shared, operation: Operation) {
+        let mut commands = vec![];
+        panel.queue(shared, &mut commands, operation);
+        dispatch(&mut commands, shared);
+        frame(panel, shared, &mut commands);
+        let message = panel.status.as_ref().unwrap().as_ref().unwrap_err();
+        assert!(message.is_ascii());
+        assert!(message.contains("already exists"));
+        assert!(message.contains("OS error"));
+    }
+
     /// A failed backup cannot authorize a reset. Reopening the editor retains the original bytes.
     #[test]
     fn backup_is_bound_to_the_displayed_input() {
@@ -558,6 +569,8 @@ mod tests {
             dispatch(&mut commands, shared);
             frame(&mut panel, shared, &mut commands);
             assert!(panel.ready_to_commit());
+            check_name_conflict(&mut panel, shared, Operation::Backup(index));
+            assert!(!panel.ready_to_commit());
             let expected = index.map_or(report.original(), |i| report.record(i).unwrap());
             assert_eq!(std::fs::read(&panel.path).unwrap(), expected);
             std::fs::remove_file(&panel.path).unwrap();
@@ -590,6 +603,7 @@ mod tests {
             dispatch(&mut commands, shared);
             frame(&mut panel, shared, &mut commands);
             assert!(matches!(panel.status, Some(Ok(None))));
+            check_name_conflict(&mut panel, shared, Operation::Export(node, false));
             let raw = std::fs::read(&panel.path).unwrap();
             if node.is_none() {
                 Document::from_bytes(&raw).unwrap();
