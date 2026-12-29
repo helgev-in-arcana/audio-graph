@@ -61,6 +61,10 @@ impl PersistedState {
         }
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.mailbox.lock().received
+    }
+
     pub(crate) fn acknowledge(&self, generation: u64) -> bool {
         let mut mailbox = self.mailbox.lock();
         if mailbox.received != generation {

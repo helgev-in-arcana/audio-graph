@@ -80,6 +80,107 @@ fn failed_layout_discovery_keeps_the_playing_instance_and_document() {
     assert_eq!(saved(&wrapper), before);
 }
 
+/// Restoring a dormant wire cannot replace the playing child if the wire closes a cycle.
+#[test]
+fn a_reconnected_sidechain_rolls_back_the_entire_replacement_on_cycle() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, x) = playing_fixture("replace-cycle-x");
+    let shared = wrapper.shared().clone();
+    let y = shared.load(&fixture_as_clap("replace-cycle-y")).unwrap();
+    shared
+        .edit_graph_data(|graph| {
+            let output = graph.node(y).unwrap().kind.output_ports()[0].key;
+            let sidechain = graph.node(x).unwrap().kind.input_ports()[1].key;
+            assert!(graph.connect(y, output, x, sidechain));
+        })
+        .unwrap();
+    shared
+        .load_into(x, &fixture_as_clap("replace-cycle-x.one-input"))
+        .unwrap();
+    shared.load_sub_state(x, &blob(2.0, 0.0)).unwrap();
+    shared
+        .edit_graph_data(|graph| {
+            let output = graph.node(x).unwrap().kind.output_ports()[0].key;
+            let input = graph.node(y).unwrap().kind.input_ports()[0].key;
+            assert!(graph.connect(x, output, y, input));
+        })
+        .unwrap();
+    shared.rebind().unwrap();
+    assert_eq!(render(&mut wrapper), 0.5);
+    shared.store_state();
+    let before = saved(&wrapper);
+    let occupants = shared.child_instances();
+    let replacement = fixture_as_clap("replace-cycle-restored");
+    assert!(
+        shared
+            .load_into(x, &replacement)
+            .unwrap_err()
+            .contains("loops back")
+    );
+    assert_eq!(shared.child_instances(), occupants);
+    assert!(shared.patch().compile_error.is_none());
+    assert_eq!(render(&mut wrapper), 0.5);
+    shared.store_state();
+    assert_eq!(saved(&wrapper), before);
+}
+
+/// A rejected activation preserves the old native occupant, slot mapping, delay and sound.
+#[test]
+fn rejected_activation_returns_the_previous_processors() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, child) = playing_fixture("replace-activation");
+    let shared = wrapper.shared().clone();
+    shared.bind_slot(child, 0, plugin_host::ParamId(1)).unwrap();
+    shared.load_sub_state(child, &fixture_state(17.0)).unwrap();
+    let binding = shared.main().host.slots().resolved(0).unwrap();
+    let occupants = shared.child_instances();
+    let level = render(&mut wrapper);
+    assert!(level > 0.0);
+    assert_eq!(shared.latency(), 17);
+    shared.store_state();
+    let before = saved(&wrapper);
+    let candidate = fixture_as_clap("replace-activation.reject-activation");
+    assert!(shared.load_into(child, &candidate).is_err());
+    assert_eq!(shared.child_instances(), occupants);
+    assert_eq!(shared.main().host.slots().resolved(0), Some(binding));
+    assert_eq!(shared.latency(), 17);
+    assert_eq!(render(&mut wrapper), level);
+    shared.store_state();
+    assert_eq!(saved(&wrapper), before);
+    shared
+        .load_into(child, &fixture_as_clap("replace-retry"))
+        .unwrap();
+    assert_ne!(shared.child_instances(), occupants);
+}
+
+/// A failed replacement must resume the last runnable plan even during an invalid canvas edit.
+#[test]
+fn failed_replacement_during_an_existing_cycle_keeps_playing() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, x) = playing_fixture("replace-invalid-edit");
+    let y = add_branch(&wrapper, x, "replace-invalid-edit-branch");
+    let shared = wrapper.shared().clone();
+    assert_eq!(render(&mut wrapper), 0.5);
+    shared
+        .edit_graph_data(|graph| {
+            let output = graph.node(y).unwrap().kind.output_ports()[0].key;
+            let input = graph.node(x).unwrap().kind.input_ports()[0].key;
+            assert!(graph.connect(y, output, x, input));
+        })
+        .unwrap();
+    shared.publish_graph();
+    let previous = shared.patch().compile_error.clone().unwrap();
+    let occupants = shared.child_instances();
+    assert!(
+        shared
+            .load_into(x, &fixture_as_clap("replace-invalid-edit-candidate"))
+            .is_err()
+    );
+    assert_eq!(shared.child_instances(), occupants);
+    assert_eq!(shared.patch().compile_error.as_ref(), Some(&previous));
+    assert_eq!(render(&mut wrapper), 0.5);
+}
+
 /// Native state accepted by a child must roll back if its resulting layout cannot be represented.
 #[test]
 fn a_layout_change_during_import_restores_the_previous_native_chunk() {

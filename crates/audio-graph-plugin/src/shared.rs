@@ -30,6 +30,7 @@
 //!   whatsoever. This is the path every graph edit takes, so it is the one that
 //!   had to be free.
 
+mod replacement;
 use std::array;
 use std::cell::{RefCell, RefMut};
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use crate::sockets::{LiveSockets, Socket};
 use crate::state::{PluginRecord, PluginReference, SavedBinding, base64_encode};
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
-use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, ProgramPublisher, compile};
+use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPublisher, compile};
 use audio_graph_engine::{NodeKind, PluginPorts};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
@@ -737,6 +738,29 @@ impl Shared {
         });
         self.finish_child_edit(result)
     }
+    fn prepare_child(
+        &self,
+        node: Option<NodeId>,
+        path: &Path,
+        class_id: Option<&str>,
+        state: Option<&[u8]>,
+    ) -> Result<(subhost_adapter::Replacement, PluginReference, PluginPorts), String> {
+        let mut main = self.main();
+        let index = node
+            .and_then(|node| main.children.source(node))
+            .map(|source| source.index as usize)
+            .or_else(|| main.children.free_index(&main.host))
+            .ok_or("no free plugin instance")?;
+        let (replacement, ports) =
+            main.host
+                .replace_prepared(index, path, class_id, state, Children::prepare_ports)?;
+        let reference = PluginReference::from_native(
+            main.host
+                .reference(index)
+                .expect("prepared child occupies its reserved slot"),
+        );
+        Ok((replacement, reference, ports))
+    }
     fn load_child(
         &self,
         node: Option<NodeId>,
@@ -745,27 +769,7 @@ impl Shared {
         state: Option<&[u8]>,
         accept: impl FnOnce(&mut Document, PluginReference, PluginPorts) -> Result<NodeId, String>,
     ) -> Result<NodeId, String> {
-        let (replacement, reference, ports) = {
-            let mut main = self.main();
-            let index = node
-                .and_then(|node| main.children.source(node))
-                .map(|source| source.index as usize)
-                .or_else(|| main.children.free_index(&main.host))
-                .ok_or("no free plugin instance")?;
-            let (replacement, ports) = main.host.replace_prepared(
-                index,
-                path,
-                class_id,
-                state,
-                Children::prepare_ports,
-            )?;
-            let reference = PluginReference::from_native(
-                main.host
-                    .reference(index)
-                    .expect("prepared child occupies its reserved slot"),
-            );
-            (replacement, reference, ports)
-        };
+        let (replacement, reference, ports) = self.prepare_child(node, path, class_id, state)?;
         let accepted = self
             .patch()
             .content
@@ -893,27 +897,31 @@ impl Shared {
         self.main().config = None;
     }
 
-    fn compile_program(&self) -> Result<audio_graph_engine::Program, String> {
-        let (epoch, graph) = {
-            let patch = self.patch();
-            let Some(document) = patch.content.editable() else {
-                return Ok(audio_graph_engine::Program::empty());
-            };
-            (patch.document, document.graph().clone())
-        };
-        let instances: Vec<_> = self
-            .child_instances()
+    fn compile_graph(graph: &Graph, children: &Children) -> Result<Program, String> {
+        let instances: Vec<_> = children
+            .list()
             .into_iter()
             .map(|(node, source)| (node, source.index))
             .collect();
-        let compiled = compile(
-            &graph,
+        compile(
+            graph,
             audio_graph_engine::CompileEnv {
                 slot_count: SLOT_COUNT,
                 instances: &instances,
             },
         )
-        .map_err(|e| e.to_string());
+        .map_err(|e| e.to_string())
+    }
+
+    fn compile_program(&self) -> Result<Program, String> {
+        let (epoch, graph) = {
+            let patch = self.patch();
+            let Some(document) = patch.content.editable() else {
+                return Ok(Program::empty());
+            };
+            (patch.document, document.graph().clone())
+        };
+        let compiled = Self::compile_graph(&graph, &self.main().children);
         let mut patch = self.patch();
         if patch.document != epoch {
             return Err("document changed during compilation".into());
@@ -962,32 +970,52 @@ impl Shared {
         // Taking the processors waits for any block already using them. Until a
         // complete replacement is installed, begin_block cannot run either plan.
         self.suspend();
-        let activated = {
-            let mut state = self.main();
-            state.instance_io = program.instances().to_vec();
-            state.graph_params = program.param_targets().to_vec();
-            state.host.set_resolution(resolution);
-            match state.config.filter(|_| state.host.any_loaded()) {
-                Some(config) => state
-                    .host
-                    .activate(config, program.instances(), program.param_targets())
-                    .map(Some),
-                None => Ok(None),
-            }
-        };
+        let activated = self.activate_processors(&program, resolution);
         if self.refresh_latencies() {
             program = self.compile_program()?;
         }
-        self.latency.store(program.latency(), Ordering::Relaxed);
-        let publication = self.hand_over(program);
         let (processor, result) = match activated {
             Ok(processor) => (processor, Ok(())),
             Err(error) => (None, Err(error)),
         };
-        self.main().rebind_required = result.is_err();
+        self.install_program(program, resolution, processor);
         if let Err(error) = &result {
+            self.main().rebind_required = true;
             self.report_error(self.document_generation(), ErrorSource::Graph, error);
         }
+        result
+    }
+
+    fn activate_processors(
+        &self,
+        program: &Program,
+        resolution: u32,
+    ) -> Result<Option<SubHostProcessors>, String> {
+        let mut state = self.main();
+        state.host.set_resolution(resolution);
+        match state.config.filter(|_| state.host.any_loaded()) {
+            Some(config) => state
+                .host
+                .activate(config, program.instances(), program.param_targets())
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn install_program(
+        &self,
+        program: Program,
+        resolution: u32,
+        processor: Option<SubHostProcessors>,
+    ) {
+        {
+            let mut state = self.main();
+            state.instance_io = program.instances().to_vec();
+            state.graph_params = program.param_targets().to_vec();
+            state.rebind_required = false;
+        }
+        self.latency.store(program.latency(), Ordering::Relaxed);
+        let publication = self.hand_over(program);
         *self.audio() = AudioState {
             document: self.document_generation(),
             processor,
@@ -996,7 +1024,6 @@ impl Shared {
             required_publication: publication,
             ready: true,
         };
-        result
     }
 
     /// Free anything the audio thread has handed back. Main thread, called from
@@ -1008,33 +1035,6 @@ impl Shared {
     /// Adds one document-owned child.
     pub fn load(&self, path: &Path) -> Result<NodeId, String> {
         self.add_plugin(path, [210.0, 80.0])
-    }
-
-    /// Replaces the native child owned by an existing node.
-    pub fn load_into(&self, node: NodeId, path: &Path) -> Result<(), String> {
-        if self
-            .patch()
-            .content
-            .editable()
-            .and_then(|document| document.child(node))
-            .is_none()
-        {
-            return Err("no plugin node".into());
-        }
-        self.suspend();
-        let result = self
-            .load_child(
-                Some(node),
-                path,
-                None,
-                None,
-                |document, reference, ports| {
-                    document.replace_plugin(node, reference, ports)?;
-                    Ok(node)
-                },
-            )
-            .map(|_| ());
-        self.finish_child_edit(result)
     }
 
     /// Loads every sub-plugin the project names but could not load, looking for
@@ -1434,32 +1434,38 @@ impl Shared {
     /// cache being trusted. Only the latency is re-read; the sockets are
     /// [`Shared::discover_ports`]' business.
     pub fn refresh_latencies(&self) -> bool {
-        let values: Vec<_> = {
-            let mut main = self.main();
-            main.host.reread_latencies();
-            main.children
-                .list()
-                .into_iter()
-                .map(|(node, source)| (node, main.host.sub_latency(source.index as usize)))
-                .collect()
+        let values = {
+            let MainState { host, children, .. } = &mut *self.main();
+            Self::read_latencies(host, children)
         };
         self.patch()
-            .edit_graph(|graph| {
-                let mut moved = false;
-                for (node, latency) in values {
-                    if let Some(audio_graph_engine::Node {
-                        kind: NodeKind::Plugin(plugin),
-                        ..
-                    }) = graph.node_mut(node)
-                        && plugin.ports.latency != latency
-                    {
-                        plugin.ports.latency = latency;
-                        moved = true;
-                    }
-                }
-                moved
-            })
+            .edit_graph(|graph| Self::set_latencies(graph, values))
             .unwrap_or(false)
+    }
+
+    fn read_latencies(host: &mut SubHost, children: &Children) -> Vec<(NodeId, u32)> {
+        host.reread_latencies();
+        children
+            .list()
+            .into_iter()
+            .map(|(node, source)| (node, host.sub_latency(source.index as usize)))
+            .collect()
+    }
+
+    fn set_latencies(graph: &mut Graph, values: Vec<(NodeId, u32)>) -> bool {
+        let mut moved = false;
+        for (node, latency) in values {
+            if let Some(audio_graph_engine::Node {
+                kind: NodeKind::Plugin(plugin),
+                ..
+            }) = graph.node_mut(node)
+                && plugin.ports.latency != latency
+            {
+                plugin.ports.latency = latency;
+                moved = true;
+            }
+        }
+        moved
     }
 
     /// Native metadata refresh preserves saved endpoints even while a port is unavailable.

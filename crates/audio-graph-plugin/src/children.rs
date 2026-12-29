@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use subhost_adapter::{InstanceId, Replacement, SubHost};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Children {
     instances: BTreeMap<NodeId, InstanceId>,
 }
 
 impl Children {
+    pub fn insert(&mut self, node: NodeId, source: InstanceId) {
+        self.instances.insert(node, source);
+    }
     pub fn list(&self) -> Vec<(NodeId, InstanceId)> {
         self.instances
             .iter()
@@ -40,7 +43,7 @@ impl Children {
     ) -> Result<NodeId, String> {
         match accepted {
             Ok(node) => {
-                self.instances.insert(node, replacement.installed());
+                self.insert(node, replacement.installed());
                 Ok(node)
             }
             Err(error) => {

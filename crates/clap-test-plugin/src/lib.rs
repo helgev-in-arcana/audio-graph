@@ -298,6 +298,7 @@ static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
 static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
+static REJECT_ACTIVATION: AtomicBool = AtomicBool::new(false);
 
 /// How many times `clap_entry.init` has been called without a matching
 /// `deinit`.
@@ -315,6 +316,10 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
     SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
+    REJECT_ACTIVATION.store(
+        name.ends_with(b".reject-activation.clap"),
+        Ordering::Release,
+    );
     ENTRY_DEPTH.fetch_add(1, Ordering::AcqRel);
     true
 }
@@ -451,9 +456,8 @@ unsafe extern "C" fn plugin_activate(
     let Some(instance) = (unsafe { Instance::from_host(plugin) }) else {
         return false;
     };
-    // A plugin is entitled to refuse a configuration, and a test needs a way to
-    // make it: an impossible rate is the trigger.
-    if sample_rate <= 0.0 || !instance.initialised {
+    // A child can reject activation after its ports have passed discovery.
+    if sample_rate <= 0.0 || !instance.initialised || REJECT_ACTIVATION.load(Ordering::Acquire) {
         return false;
     }
     instance.active = true;
