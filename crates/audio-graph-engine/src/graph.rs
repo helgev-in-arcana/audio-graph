@@ -8,6 +8,9 @@ use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPor
 use crate::port::{PortKey, PortType};
 use serde::{Deserialize, Serialize};
 
+/// A 232-point body fits a tremolo row and sets the footprint for placing nodes together.
+pub const NODE_WIDTH: f32 = 232.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: NodeId,
@@ -161,6 +164,8 @@ impl Graph {
     }
 
     pub fn try_add_delay(&mut self, ty: PortType, pos: [f32; 2]) -> Option<(NodeId, NodeId)> {
+        // One grid cell leaves the reader's input sockets clear of the writer.
+        const GAP: f32 = 24.0;
         // Reserve both identities before adding either endpoint of the delay line.
         self.next_id.checked_add(2)?;
         let line = crate::DelayLineId::new();
@@ -172,7 +177,7 @@ impl Graph {
                 max_time: 2.0,
                 time: 0.25,
             }),
-            [pos[0] + 170.0, pos[1]],
+            [pos[0] + NODE_WIDTH + GAP, pos[1]],
         );
         Some((write, read))
     }

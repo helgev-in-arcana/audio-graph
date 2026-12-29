@@ -1526,18 +1526,20 @@ mod tests {
             canvas
         }
 
+        fn node_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+            self.shapes.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == self.ctx.style_of(self.ctx.theme()).visuals.panel_fill
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+        }
+
         fn node_rect(&self) -> Rect {
-            self.shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    egui::Shape::Rect(shape)
-                        if shape.fill == self.ctx.style_of(self.ctx.theme()).visuals.panel_fill
-                            && shape.rect.width() < 400.0 =>
-                    {
-                        Some(shape.rect)
-                    }
-                    _ => None,
-                })
+            self.node_rects()
                 .max_by(|a, b| a.area().total_cmp(&b.area()))
                 .expect("node frame")
         }
@@ -1670,6 +1672,28 @@ mod tests {
         assert!(value.value > 0.5);
         assert_eq!(canvas.graph.nodes[0].pos, before);
         assert_eq!(canvas.editor.pan, Vec2::ZERO);
+    }
+
+    /// A new delay leaves both node frames and the reader's input sockets clear.
+    #[test]
+    fn new_delay_nodes_do_not_overlap() {
+        for ty in [PortType::STEREO, PortType::Param] {
+            for zoom in [0.4, 1.0, 1.6] {
+                let mut canvas = Canvas::new();
+                canvas.editor.zoom = zoom;
+                canvas.graph = Graph::new();
+                canvas.graph.add_delay(ty, [40.0, 40.0]);
+                canvas.frame(Vec::new());
+                let frames: Vec<_> = canvas.node_rects().collect();
+                let [write, read] = frames.as_slice() else {
+                    panic!("expected two delay frames, got {frames:?}");
+                };
+                assert!(
+                    write.right() < read.left() - PORT_RADIUS * zoom,
+                    "{frames:?}"
+                );
+            }
+        }
     }
 
     /// Only a committed maximum can shorten the manual delay, even across multiple frames.

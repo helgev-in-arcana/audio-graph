@@ -14,15 +14,9 @@
 //! learns any of that; it is handed a `Ui` the right size and a [`NodeUi`] of
 //! facts about the world outside the graph.
 
+pub use crate::graph::NODE_WIDTH;
 use crate::nodes::{Beats, Rate, Ratio};
 use crate::{DelayLineId, Graph, NodeKind, PortType};
-
-/// Standard width of a node's body in canvas units.
-///
-/// Here rather than in the editor because a node's controls are laid out against
-/// it — a combo box wider than the node it sits in is the kind of thing that
-/// only shows up once somebody adds a node.
-pub const NODE_WIDTH: f32 = 232.0;
 
 pub fn node_style(base: &egui::Style) -> egui::Style {
     let mut style = base.clone();
