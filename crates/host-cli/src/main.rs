@@ -1462,21 +1462,30 @@ fn inject_graph(state: &str, rate: f64) -> Result<String, String> {
     let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
     let binding = value["slots"]
         .as_array()
-        .and_then(|slots| slots.iter().find_map(|slot| slot["binding"].as_object()))
-        .ok_or("no slot is bound; set AUDIO_GRAPH_SUB_BIND to a parameter id")?
-        .clone();
+        .and_then(|slots| {
+            slots
+                .iter()
+                .map(|slot| &slot["binding"])
+                .find(|binding| binding.is_object())
+        })
+        .ok_or("no slot is bound; set AUDIO_GRAPH_SUB_BIND to a parameter id")?;
     let node_id = binding["node_id"]
-        .as_u64()
-        .ok_or("binding has no node ID")?;
+        .as_str()
+        .ok_or("binding has no node UUID")?;
     let reference = value["graph"]["nodes"]
         .as_array()
         .and_then(|nodes| {
             nodes
                 .iter()
-                .find(|node| node["id"].as_u64() == Some(node_id))
+                .find(|node| node["id"].as_str() == Some(node_id))
         })
         .ok_or("binding target is missing")?["data"]["reference"]
         .clone();
+    if binding["identity"]["format"] != reference["format"]
+        || binding["identity"]["plugin_id"] != reference["plugin_id"]
+    {
+        return Err("the binding belongs to a different plugin".into());
+    }
     let path = reference["path_hint"]
         .as_str()
         .ok_or("plugin has no path")?;

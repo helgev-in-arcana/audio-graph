@@ -76,6 +76,7 @@ pub fn replace_graph(
     if document["version"] != 2 {
         return Err("the diagnostic writer requires an AudioGraph version 2 document".into());
     }
+    graph.validate()?;
     let mut nodes = Vec::new();
     for node in &graph.nodes {
         let (type_uuid, data_version, data) = match &node.kind {
@@ -101,7 +102,7 @@ pub fn replace_graph(
             }
         };
         nodes.push(json!({
-            "id": node.id,
+            "id": node.uuid,
             "pos": node.pos,
             "always_on": node.always_on,
             "type_uuid": type_uuid,
@@ -109,10 +110,19 @@ pub fn replace_graph(
             "data": data,
         }));
     }
+    let endpoint = |end: audio_graph_engine::Endpoint| {
+        let node = graph
+            .node(end.node)
+            .ok_or("link refers to a missing node")?;
+        Ok::<_, String>(json!({"node": node.uuid, "port": end.port}))
+    };
+    let mut links = Vec::with_capacity(graph.links.len());
+    for link in &graph.links {
+        links.push(json!({"from": endpoint(link.from)?, "to": endpoint(link.to)?}));
+    }
     document["graph"] = json!({
         "nodes": nodes,
-        "links": graph.links,
-        "next_node_id": graph.next_node_id(),
+        "links": links,
     });
     document["slots"] = json!(
         (0..32)
@@ -248,6 +258,24 @@ mod tests {
             assert!(connect_at(&mut graph, input, 0, child_node, 0));
             assert!(connect_at(&mut graph, child_node, 0, output, 0));
             replace_graph(&mut document, &graph, &[(child_node, reference.clone())]).unwrap();
+            let mut bound = document.clone();
+            bound["slots"][0]["binding"] = json!({
+                "node_id": graph.node(child_node).unwrap().uuid,
+                "identity": {
+                    "format": reference["format"],
+                    "plugin_id": reference["plugin_id"],
+                },
+                "param_id": 0,
+                "param_name": "Gain",
+            });
+            let injected = crate::inject_graph(&bound.to_string(), 1.0).unwrap();
+            let injected: Value = serde_json::from_str(&injected).unwrap();
+            assert_eq!(
+                injected["graph"]["nodes"][1]["data"]["reference"],
+                reference
+            );
+            bound["slots"][0]["binding"]["identity"]["plugin_id"] = "different".into();
+            assert!(crate::inject_graph(&bound.to_string(), 1.0).is_err());
             let state = crate::edit_wrapper_state(&baseline, &document.to_string()).unwrap();
             wrapper.load_state(&state).unwrap();
             let output = block(&mut wrapper, 0.25);

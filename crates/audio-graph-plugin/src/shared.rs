@@ -53,6 +53,8 @@ use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubH
 use crate::params::WrapperParams;
 use crate::view::View;
 
+type SlotBindings = Vec<(Option<String>, Option<(NodeId, SavedBinding)>)>;
+
 thread_local! {
     static PATCH_THREAD: u64 = {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1188,19 +1190,20 @@ impl Shared {
                 param.name.clone(),
             )
         };
-        self.patch()
-            .content
-            .editable_mut()
-            .ok_or("document is retained")?
-            .bind_slot(
+        {
+            let mut patch = self.patch();
+            let document = patch.content.editable_mut().ok_or("document is retained")?;
+            let uuid = document.graph().node(node).ok_or("no plugin node")?.uuid;
+            document.bind_slot(
                 slot,
                 Some(SavedBinding {
-                    node_id: node,
+                    node_id: uuid,
                     identity,
                     param_id: id.0,
                     param_name: name,
                 }),
             )?;
+        }
         self.configure_slots();
         self.rebind()?;
         self.changed();
@@ -1229,21 +1232,39 @@ impl Shared {
         self.store_state();
         Ok(())
     }
+    fn slot_bindings(document: &Document) -> SlotBindings {
+        document
+            .slots()
+            .iter()
+            .map(|slot| {
+                let binding = slot.binding.as_ref().and_then(|binding| {
+                    let node = document.graph().node_by_uuid(binding.node_id)?;
+                    Some((node.id, binding.clone()))
+                });
+                (slot.name.clone(), binding)
+            })
+            .collect()
+    }
+
     fn configure_slots(&self) {
         let slots = self
             .patch()
             .content
             .editable()
-            .map(|document| document.slots().to_vec())
+            .map(Self::slot_bindings)
             .unwrap_or_default();
-        let mut main = self.main();
+        let MainState { host, children, .. } = &mut *self.main();
+        Self::project_slots(host, children, slots);
+    }
+
+    fn project_slots(host: &mut SubHost, children: &Children, slots: SlotBindings) {
         let projected = slots
             .into_iter()
-            .map(|slot| subhost_adapter::Slot {
-                name: slot.name,
-                binding: slot.binding.and_then(|binding| {
-                    let source = main.children.source(binding.node_id)?;
-                    let reference = main.host.reference(source.index as usize)?;
+            .map(|(name, binding)| subhost_adapter::Slot {
+                name,
+                binding: binding.and_then(|(node, binding)| {
+                    let source = children.source(node)?;
+                    let reference = host.reference(source.index as usize)?;
                     if PluginReference::from_native(reference).identity() != binding.identity {
                         return None;
                     }
@@ -1256,7 +1277,7 @@ impl Shared {
                 }),
             })
             .collect();
-        main.host.configure_slots(projected);
+        host.configure_slots(projected);
     }
     pub(crate) fn open_child_editor(
         &self,
@@ -1376,8 +1397,9 @@ impl Shared {
             let [input, output, child] = graph.nodes.as_slice() else {
                 return;
             };
-            if graph.nodes[..2] != initial.nodes
-                || graph.links != initial.links
+            if graph.nodes[..2].iter().zip(&initial.nodes).any(|(a, b)| {
+                a.id != b.id || a.kind != b.kind || a.pos != b.pos || a.always_on != b.always_on
+            }) || graph.links != initial.links
                 || child.id != initial.next_node_id()
                 || !matches!(child.kind, NodeKind::Plugin(_))
             {

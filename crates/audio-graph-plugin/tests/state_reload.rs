@@ -18,12 +18,17 @@ fn prepared(name: &str) -> (Wrapper, NodeId, std::path::PathBuf) {
 fn saved(wrapper: &Wrapper) -> WrapperState {
     serde_json::from_str(&wrapper.wrapper_params().state.current()).unwrap()
 }
-fn record(state: &mut WrapperState, node: NodeId) -> &mut audio_graph_plugin::NodeRecord {
+fn record<'a>(
+    state: &'a mut WrapperState,
+    wrapper: &Wrapper,
+    node: NodeId,
+) -> &'a mut audio_graph_plugin::NodeRecord {
+    let uuid = wrapper.shared().graph().node(node).unwrap().uuid;
     state
         .graph
         .nodes
         .iter_mut()
-        .find(|record| record.id == node)
+        .find(|record| record.id == uuid)
         .unwrap()
 }
 fn reload(wrapper: &mut Wrapper, state: &WrapperState) {
@@ -131,8 +136,9 @@ fn unavailable_plugins_keep_their_wiring_through_save_and_recovery() {
         .unwrap();
     let original = saved(&wrapper);
     let mut missing = original.clone();
-    record(&mut missing, child).data["reference"]["path_hint"] = "not-installed.clap".into();
-    record(&mut missing, child).data["reference"]["plugin_id"] = "absent.fixture".into();
+    record(&mut missing, &wrapper, child).data["reference"]["path_hint"] =
+        "not-installed.clap".into();
+    record(&mut missing, &wrapper, child).data["reference"]["plugin_id"] = "absent.fixture".into();
     reload(&mut wrapper, &missing);
     assert!(wrapper.shared().child_instances().is_empty());
     assert!(wrapper.shared().restore_error().is_none());
@@ -152,7 +158,7 @@ fn a_moved_plugin_comes_back_after_a_scan() {
     let _thread = plugin_host::init_thread().unwrap();
     let (mut wrapper, child, path) = prepared("moved-state");
     let mut state = saved(&wrapper);
-    record(&mut state, child).data["reference"]["path_hint"] =
+    record(&mut state, &wrapper, child).data["reference"]["path_hint"] =
         path.with_extension("gone").display().to_string().into();
     reload(&mut wrapper, &state);
     assert!(wrapper.shared().child_instances().is_empty());
@@ -192,7 +198,7 @@ fn unreadable_documents_are_retained_until_a_valid_load_or_explicit_replacement(
     let mut future = saved(&wrapper);
     future.version += 1;
     let mut unknown = saved(&wrapper);
-    record(&mut unknown, child).data_version += 1;
+    record(&mut unknown, &wrapper, child).data_version += 1;
     for raw in [
         "{\"version\":1}".to_string(),
         "not json".to_string(),
@@ -234,7 +240,7 @@ fn rejected_child_state_survives_saves_and_retries() {
     let _thread = plugin_host::init_thread().unwrap();
     let (mut wrapper, child, _) = prepared("rejected-child");
     let mut state = saved(&wrapper);
-    record(&mut state, child).data["state"] =
+    record(&mut state, &wrapper, child).data["state"] =
         audio_graph_plugin::base64_encode(&[1, 2, 3, 4]).into();
     reload(&mut wrapper, &state);
     assert!(wrapper.shared().restore_error().is_none());

@@ -1,8 +1,8 @@
 mod base64;
 use crate::document::Document;
 use audio_graph_engine::{
-    Graph, Link, Node, NodeData, NodeId, NodeKind, NodeTypeId, Plugin, PluginPorts,
-    decode_node_data, encode_node_data,
+    AudioIn, AudioOut, Endpoint, Graph, Link, Node, NodeData, NodeId, NodeInstanceId, NodeKind,
+    NodeTypeId, Plugin, PluginPorts, PortKey, decode_node_data, encode_node_data,
 };
 pub use base64::{base64_decode, base64_encode};
 use plugin_host::Format;
@@ -95,7 +95,7 @@ impl PluginReference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedBinding {
-    pub node_id: NodeId,
+    pub node_id: NodeInstanceId,
     pub identity: PluginIdentity,
     pub param_id: u32,
     pub param_name: String,
@@ -138,19 +138,30 @@ pub(crate) struct PluginRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeRecord {
-    pub id: NodeId,
+    pub id: NodeInstanceId,
     pub pos: [f32; 2],
     pub always_on: bool,
     pub type_uuid: NodeTypeId,
     pub data_version: u32,
     pub data: serde_json::Value,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedEndpoint {
+    pub node: NodeInstanceId,
+    pub port: PortKey,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedLink {
+    pub from: SavedEndpoint,
+    pub to: SavedEndpoint,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphState {
     pub nodes: Vec<NodeRecord>,
-    pub links: Vec<Link>,
-    pub next_node_id: NodeId,
+    pub links: Vec<SavedLink>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,21 +172,97 @@ pub struct WrapperState {
     pub slots: Vec<SavedSlot>,
     pub graph: GraphState,
 }
+pub(crate) fn validate_product_settings(kind: &NodeKind) -> Result<(), String> {
+    match kind {
+        NodeKind::SlotIn(n) if n.slot >= crate::SLOT_COUNT => Err("invalid automation slot".into()),
+        NodeKind::AudioIn(n) if n.bus >= AudioIn::BUS_COUNT => Err("invalid input bus".into()),
+        NodeKind::AudioOut(n) if n.bus >= AudioOut::BUS_COUNT => Err("invalid output bus".into()),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn decode_payload(data: NodeData) -> Result<(NodeKind, Option<PluginRecord>), String> {
+    if data.type_uuid != Plugin::TYPE_ID {
+        let kind = decode_node_data(data).map_err(|e| e.to_string())?;
+        validate_product_settings(&kind)?;
+        return Ok((kind, None));
+    }
+    let payload = audio_graph_engine::migrate_node_data(data, PLUGIN_DATA_VERSION, &[])
+        .map_err(|e| e.to_string())?;
+    let payload: PluginData = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+    payload.ports.validate()?;
+    if payload
+        .state
+        .as_ref()
+        .is_some_and(|state| base64_decode(state).is_none())
+    {
+        return Err("invalid plugin state encoding".into());
+    }
+    Ok((
+        NodeKind::Plugin(Plugin {
+            ports: payload.ports,
+        }),
+        Some(PluginRecord {
+            reference: payload.reference,
+            state: payload.state,
+        }),
+    ))
+}
+
+pub(crate) fn encode_payload(
+    node: &Node,
+    child: Option<&PluginRecord>,
+) -> Result<NodeData, String> {
+    validate_product_settings(&node.kind)?;
+    let NodeKind::Plugin(plugin) = &node.kind else {
+        return encode_node_data(&node.kind).map_err(|e| e.to_string());
+    };
+    plugin.ports.validate()?;
+    let child = child.ok_or("plugin node has no document-owned state")?;
+    Ok(NodeData {
+        type_uuid: Plugin::TYPE_ID,
+        data_version: PLUGIN_DATA_VERSION,
+        data: serde_json::to_value(PluginData {
+            reference: child.reference.clone(),
+            state: child.state.clone(),
+            ports: plugin.ports.clone(),
+        })
+        .map_err(|e| e.to_string())?,
+    })
+}
+
 impl WrapperState {
     pub(crate) fn decode(json: &str) -> Result<Document, String> {
         let value = migrate_document(unique_json(json)?, STATE_VERSION, &[])?;
         let state: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
-        if state.slots.len() != crate::SLOT_COUNT {
+        state.into_document()
+    }
+
+    fn validate_header(&self) -> Result<(), String> {
+        if self.version != STATE_VERSION {
+            return Err(format!("unsupported document version {}", self.version));
+        }
+        if self.slots.len() != crate::SLOT_COUNT {
             return Err("invalid slot count".into());
         }
-        if !audio_graph_engine::QUANTUM_CHOICES.contains(&state.settings.sub_block)
-            || !subhost_adapter::RESOLUTION_CHOICES.contains(&state.settings.param_resolution)
+        if !audio_graph_engine::QUANTUM_CHOICES.contains(&self.settings.sub_block)
+            || !subhost_adapter::RESOLUTION_CHOICES.contains(&self.settings.param_resolution)
         {
             return Err("unsupported execution settings".into());
         }
-        let mut nodes = Vec::with_capacity(state.graph.nodes.len());
+        Ok(())
+    }
+
+    pub(crate) fn into_document(self) -> Result<Document, String> {
+        self.validate_header()?;
+        let next = NodeId::try_from(self.graph.nodes.len()).map_err(|_| "too many nodes")?;
+        let mut nodes = Vec::with_capacity(self.graph.nodes.len());
+        let mut ids = BTreeMap::new();
         let mut children = BTreeMap::new();
-        for record in state.graph.nodes {
+        for (id, record) in (0..next).zip(self.graph.nodes) {
+            if ids.insert(record.id, id).is_some() {
+                return Err(format!("duplicate node UUID {}", record.id));
+            }
             if record.pos.iter().any(|coordinate| !coordinate.is_finite()) {
                 return Err("non-finite node position".into());
             }
@@ -184,68 +271,45 @@ impl WrapperState {
                 data_version: record.data_version,
                 data: record.data,
             };
-            let kind = if data.type_uuid == Plugin::TYPE_ID {
-                let payload = audio_graph_engine::migrate_node_data(data, PLUGIN_DATA_VERSION, &[])
-                    .map_err(|e| e.to_string())?;
-                let payload: PluginData =
-                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                payload.ports.validate()?;
-                if payload
-                    .state
-                    .as_ref()
-                    .is_some_and(|state| base64_decode(state).is_none())
-                {
-                    return Err("invalid plugin state encoding".into());
-                }
-                children.insert(
-                    record.id,
-                    PluginRecord {
-                        reference: payload.reference,
-                        state: payload.state,
-                    },
-                );
-                NodeKind::Plugin(Plugin {
-                    ports: payload.ports,
-                })
-            } else {
-                decode_node_data(data).map_err(|e| e.to_string())?
-            };
+            let (kind, child) =
+                decode_payload(data).map_err(|e| format!("node {}: {e}", record.id))?;
+            if let Some(child) = child {
+                children.insert(id, child);
+            }
             nodes.push(Node {
-                id: record.id,
+                id,
+                uuid: record.id,
                 pos: record.pos,
                 always_on: record.always_on,
                 kind,
             });
         }
-        let graph = Graph::from_parts(nodes, state.graph.links, state.graph.next_node_id)?;
-        Document::from_parts(graph, state.slots, children, state.settings)
+        let resolve = |end: SavedEndpoint| {
+            ids.get(&end.node)
+                .map(|&id| Endpoint::new(id, end.port))
+                .ok_or_else(|| format!("link refers to missing node {}", end.node))
+        };
+        let mut links = Vec::with_capacity(self.graph.links.len());
+        for link in self.graph.links {
+            links.push(Link {
+                from: resolve(link.from)?,
+                to: resolve(link.to)?,
+            });
+        }
+        let graph = Graph::from_parts(nodes, links, next)?;
+        Document::from_parts(graph, self.slots, children, self.settings)
     }
     pub(crate) fn from_document(document: &Document) -> Result<Self, String> {
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(document.graph().nodes.len());
+        let mut ids = BTreeMap::new();
         for node in &document.graph().nodes {
             if node.pos.iter().any(|coordinate| !coordinate.is_finite()) {
                 return Err("non-finite node position".into());
             }
-            let data = if let NodeKind::Plugin(plugin) = &node.kind {
-                plugin.ports.validate()?;
-                let child = document
-                    .child(node.id)
-                    .ok_or("plugin node has no document-owned state")?;
-                NodeData {
-                    type_uuid: Plugin::TYPE_ID,
-                    data_version: PLUGIN_DATA_VERSION,
-                    data: serde_json::to_value(PluginData {
-                        reference: child.reference.clone(),
-                        state: child.state.clone(),
-                        ports: plugin.ports.clone(),
-                    })
-                    .map_err(|e| e.to_string())?,
-                }
-            } else {
-                encode_node_data(&node.kind).map_err(|e| e.to_string())?
-            };
+            let data = encode_payload(node, document.child(node.id))?;
+            ids.insert(node.id, node.uuid);
             nodes.push(NodeRecord {
-                id: node.id,
+                id: node.uuid,
                 pos: node.pos,
                 always_on: node.always_on,
                 type_uuid: data.type_uuid,
@@ -253,16 +317,27 @@ impl WrapperState {
                 data: data.data,
             });
         }
+        let save = |end: Endpoint| {
+            ids.get(&end.node)
+                .map(|&node| SavedEndpoint {
+                    node,
+                    port: end.port,
+                })
+                .ok_or("link refers to missing node")
+        };
+        let mut links = Vec::with_capacity(document.graph().links.len());
+        for link in &document.graph().links {
+            links.push(SavedLink {
+                from: save(link.from)?,
+                to: save(link.to)?,
+            });
+        }
         Ok(Self {
             version: STATE_VERSION,
             written_by: THIS_RELEASE.into(),
             settings: document.settings(),
             slots: document.slots().to_vec(),
-            graph: GraphState {
-                nodes,
-                links: document.graph().links.clone(),
-                next_node_id: document.graph().next_node_id(),
-            },
+            graph: GraphState { nodes, links },
         })
     }
 }

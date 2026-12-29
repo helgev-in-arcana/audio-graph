@@ -1,6 +1,6 @@
 mod harness;
 
-use audio_graph_engine::{NodeKind, Plugin};
+use audio_graph_engine::{NodeInstanceId, NodeKind, Plugin};
 use audio_graph_plugin::{Document, NodeRecord, Wrapper, WrapperKind, WrapperState};
 use harness::{Block, Daw, LIVE, fx_layout};
 
@@ -24,6 +24,72 @@ fn document_fixtures_preserve_their_saved_contracts() {
     }
 }
 
+/// The stored UUID keeps both ends of every wire and the binding on their original nodes after reordering.
+#[test]
+fn document_links_and_bindings_resolve_independently_of_record_order() {
+    let mut state: WrapperState = serde_json::from_str(MISSING).unwrap();
+    let child = state.slots[0].binding.as_ref().unwrap().node_id;
+    state.graph.nodes.reverse();
+    let doc = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
+    let graph = doc.graph();
+    assert_eq!(graph.node_by_uuid(child).unwrap().id, 0);
+    for (saved, live) in state.graph.links.iter().zip(&graph.links) {
+        assert_eq!(graph.node(live.from.node).unwrap().uuid, saved.from.node);
+        assert_eq!(graph.node(live.to.node).unwrap().uuid, saved.to.node);
+    }
+    let written: WrapperState = serde_json::from_str(&doc.encode().unwrap()).unwrap();
+    assert_eq!(written.graph, state.graph);
+    assert_eq!(written.slots, state.slots);
+    assert!(!doc.encode().unwrap().contains("next_node_id"));
+}
+
+/// A duplicate UUID or dangling reference cannot silently resolve to a valid runtime index.
+#[test]
+fn ambiguous_uuid_references_are_rejected() {
+    let state: WrapperState = serde_json::from_str(MISSING).unwrap();
+    let mut duplicate = state.clone();
+    duplicate.graph.nodes[0].id = duplicate.graph.nodes[1].id;
+    let mut missing = state.clone();
+    missing.graph.links[0].to.node = NodeInstanceId::new();
+    let mut wrong_binding = state;
+    wrong_binding.slots[0].binding.as_mut().unwrap().node_id = wrong_binding.graph.nodes[0].id;
+    for broken in [duplicate, missing, wrong_binding] {
+        assert!(Document::decode(&serde_json::to_string(&broken).unwrap()).is_err());
+    }
+    let mut old: serde_json::Value = serde_json::from_str(THROUGH).unwrap();
+    old["graph"]["nodes"][0]["id"] = 0.into();
+    assert!(Document::decode(&old.to_string()).is_err());
+}
+
+/// Wrapper slot and bus limits apply equally to edits and persisted inputs.
+#[test]
+fn addresses_outside_the_wrapper_layout_are_rejected() {
+    use audio_graph_engine::{AudioIn, AudioOut, SlotIn, encode_node_data};
+    let mut doc = Document::new();
+    let original = doc.encode().unwrap();
+    for node in [
+        NodeKind::SlotIn(SlotIn { slot: 32 }),
+        NodeKind::AudioIn(AudioIn {
+            bus: 2,
+            channels: 2,
+        }),
+        NodeKind::AudioOut(AudioOut {
+            bus: 1,
+            channels: 2,
+        }),
+    ] {
+        let mut state: WrapperState = serde_json::from_str(&original).unwrap();
+        let payload = encode_node_data(&node).unwrap();
+        let record = &mut state.graph.nodes[0];
+        record.type_uuid = payload.type_uuid;
+        record.data_version = payload.data_version;
+        record.data = payload.data;
+        assert!(Document::decode(&serde_json::to_string(&state).unwrap()).is_err());
+        assert!(doc.edit_graph(|graph| graph.add(node, [0.0; 2])).is_err());
+        assert_eq!(doc.encode().unwrap(), original);
+    }
+}
+
 /// The Plugin UUID is decoded by the product codec, including its ports and opaque state.
 #[test]
 fn the_plugin_fixture_is_a_concrete_product_owned_node() {
@@ -31,14 +97,13 @@ fn the_plugin_fixture_is_a_concrete_product_owned_node() {
     assert_eq!(data.type_uuid, Plugin::TYPE_ID);
     let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
     state.graph.nodes.push(NodeRecord {
-        id: 2,
+        id: NodeInstanceId::new(),
         pos: [210.0, 80.0],
         always_on: false,
         type_uuid: data.type_uuid,
         data_version: data.data_version,
         data: data.data.clone(),
     });
-    state.graph.next_node_id = 3;
     let document = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
     let NodeKind::Plugin(plugin) = &document.graph().node(2).unwrap().kind else {
         panic!("Plugin fixture was not decoded")
@@ -89,14 +154,13 @@ fn duplicate_native_bus_rows_retain_the_complete_document() {
             }
             let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
             state.graph.nodes.push(NodeRecord {
-                id: 2,
+                id: NodeInstanceId::new(),
                 pos: [210.0, 80.0],
                 always_on: false,
                 type_uuid: data.type_uuid,
                 data_version: data.data_version,
                 data: data.data,
             });
-            state.graph.next_node_id = 3;
             let json = serde_json::to_string(&state).unwrap();
             let mut wrapper = Wrapper::default();
             wrapper.wrapper_params().state.replace(json.clone());
@@ -152,10 +216,7 @@ fn invalid_native_widths_retain_the_original_project() {
     }
 }
 
-fn missing_child_with_sockets(
-    inputs: usize,
-    outputs: usize,
-) -> (WrapperState, audio_graph_engine::NodeId) {
+fn missing_child_with_sockets(inputs: usize, outputs: usize) -> (WrapperState, NodeInstanceId) {
     let mut state: WrapperState = serde_json::from_str(MISSING).unwrap();
     let child = state
         .graph
@@ -210,13 +271,14 @@ fn published_plugin_socket_counts_round_trip() {
     let saved = Document::decode(&json).unwrap().encode().unwrap();
     let doc = Document::decode(&saved).unwrap();
     let graph = doc.graph();
-    let kind = &graph.node(id).unwrap().kind;
+    let node = graph.node_by_uuid(id).unwrap();
+    let kind = &node.kind;
     assert_eq!(kind.input_ports().len(), published.accepted_visible_inputs);
     assert_eq!(
         kind.output_ports().len(),
         published.accepted_visible_outputs
     );
-    for instances in [&[][..], &[(id, 0)][..]] {
+    for instances in [&[][..], &[(node.id, 0)][..]] {
         compile(
             graph,
             CompileEnv {
@@ -256,14 +318,13 @@ fn duplicate_parameter_targets_keep_their_distinct_rows() {
     data.data["ports"]["params"][1]["id"] = data.data["ports"]["params"][0]["id"].clone();
     let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
     state.graph.nodes.push(NodeRecord {
-        id: 2,
+        id: NodeInstanceId::new(),
         pos: [210.0, 80.0],
         always_on: false,
         type_uuid: data.type_uuid,
         data_version: data.data_version,
         data: data.data.clone(),
     });
-    state.graph.next_node_id = 3;
     let document = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
     let NodeKind::Plugin(plugin) = &document.graph().node(2).unwrap().kind else {
         panic!("Plugin fixture was not decoded")
@@ -323,7 +384,7 @@ fn published_node_ports_keep_their_saved_identities_and_types() {
         assert_eq!(data.data_version, saved.data_version);
         let mut state: WrapperState = serde_json::from_str(THROUGH).unwrap();
         state.graph.nodes = vec![NodeRecord {
-            id: 0,
+            id: NodeInstanceId::new(),
             pos: [0.0, 0.0],
             always_on: false,
             type_uuid: data.type_uuid,
@@ -331,7 +392,6 @@ fn published_node_ports_keep_their_saved_identities_and_types() {
             data: data.data,
         }];
         state.graph.links.clear();
-        state.graph.next_node_id = 1;
         let document = Document::decode(&serde_json::to_string(&state).unwrap()).unwrap();
         let kind = &document.graph().node(0).unwrap().kind;
         let check = |direction: &str, expected: &[Signature], actual: Vec<Port>| {

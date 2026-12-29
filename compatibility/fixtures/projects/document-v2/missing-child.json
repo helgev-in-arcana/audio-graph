@@ -9,7 +9,7 @@
     {
       "name": "Gain",
       "binding": {
-        "node_id": 2,
+        "node_id": "abc4ef39-1f76-4815-a0e3-a747dcecb328",
         "identity": {
           "format": "clap",
           "plugin_id": "dev.audio-graph.fixture.missing"
@@ -146,7 +146,7 @@
   "graph": {
     "nodes": [
       {
-        "id": 0,
+        "id": "24afa2cc-126b-4597-a1ab-8ff3331fb292",
         "pos": [
           60,
           80
@@ -160,7 +160,7 @@
         }
       },
       {
-        "id": 1,
+        "id": "13bb2e68-dab5-46c0-baf0-d722645eb7ec",
         "pos": [
           360,
           80
@@ -174,7 +174,7 @@
         }
       },
       {
-        "id": 2,
+        "id": "abc4ef39-1f76-4815-a0e3-a747dcecb328",
         "pos": [
           210,
           80
@@ -241,13 +241,13 @@
     "links": [
       {
         "from": {
-          "node": 0,
+          "node": "24afa2cc-126b-4597-a1ab-8ff3331fb292",
           "port": {
             "fixed": 0
           }
         },
         "to": {
-          "node": 2,
+          "node": "abc4ef39-1f76-4815-a0e3-a747dcecb328",
           "port": {
             "row": {
               "id": 0,
@@ -258,7 +258,7 @@
       },
       {
         "from": {
-          "node": 2,
+          "node": "abc4ef39-1f76-4815-a0e3-a747dcecb328",
           "port": {
             "row": {
               "id": 2,
@@ -267,13 +267,12 @@
           }
         },
         "to": {
-          "node": 1,
+          "node": "13bb2e68-dab5-46c0-baf0-d722645eb7ec",
           "port": {
             "fixed": 0
           }
         }
       }
-    ],
-    "next_node_id": 3
+    ]
   }
 }

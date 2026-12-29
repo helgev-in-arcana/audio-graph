@@ -90,6 +90,7 @@ fn round_trip(graph: Graph) -> Graph {
             };
             audio_graph_engine::Node {
                 id: node.id,
+                uuid: node.uuid,
                 pos: node.pos,
                 always_on: node.always_on,
                 kind,

@@ -34,7 +34,8 @@ pub use plugin::{Wrapper, WrapperKind};
 pub use shared::{GraphEdit, MainState, Shared};
 pub use state::{
     GraphState, NodeRecord, PluginData, PluginIdentity, PluginReference, STATE_VERSION,
-    SavedBinding, SavedSlot, Settings, WrapperState, base64_decode, base64_encode,
+    SavedBinding, SavedEndpoint, SavedLink, SavedSlot, Settings, WrapperState, base64_decode,
+    base64_encode,
 };
 pub use touched::Touched;
 

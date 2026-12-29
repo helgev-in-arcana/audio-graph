@@ -64,8 +64,8 @@ pub use nodes::{
 };
 pub use notes::{Ended, MAX_LIVE_NOTES};
 pub use persistence::{
-    NodeData, NodeDataError, NodeMigration, NodeTypeId, NodeTypeIdError, NodeTypeMetadata,
-    migrate_node_data,
+    DelayLineId, NodeData, NodeDataError, NodeInstanceId, NodeMigration, NodeTypeId,
+    NodeTypeIdError, NodeTypeMetadata, migrate_node_data,
 };
 pub use port::{Port, PortType, Remove};
 

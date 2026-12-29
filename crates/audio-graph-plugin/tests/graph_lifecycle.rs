@@ -154,6 +154,7 @@ fn bindings_follow_node_identity_across_runtime_reassignment() {
     let path = fixture_as_clap("binding-reassignment");
     let first = wrapper.shared().add_plugin(&path, [0.0; 2]).unwrap();
     let second = wrapper.shared().add_plugin(&path, [0.0; 2]).unwrap();
+    let second_uuid = wrapper.shared().graph().node(second).unwrap().uuid;
     wrapper
         .shared()
         .bind_slot(second, 0, plugin_host::ParamId(0))
@@ -171,7 +172,12 @@ fn bindings_follow_node_identity_across_runtime_reassignment() {
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
-    assert_eq!(wrapper.shared().child_instances()[0].0, second);
+    let reloaded = wrapper.shared().child_instances()[0].0;
+    assert_ne!(reloaded, second);
+    assert_eq!(
+        wrapper.shared().graph().node(reloaded).unwrap().uuid,
+        second_uuid
+    );
     assert_eq!(wrapper.shared().child_instances()[0].1.index, 0);
     assert_eq!(
         wrapper
@@ -186,7 +192,7 @@ fn bindings_follow_node_identity_across_runtime_reassignment() {
     );
     assert_eq!(
         saved(&wrapper).slots[0].binding.as_ref().unwrap().node_id,
-        second
+        second_uuid
     );
 }
 
@@ -223,23 +229,26 @@ fn failed_native_edits_do_not_leave_processing_suspended() {
     render(&mut wrapper);
 }
 
-/// Exhausted saved node identities refuse a new child without changing the document or stopping its route.
+/// Exhausted runtime node identities refuse a child without spoiling the saved route.
 #[test]
 fn node_identity_exhaustion_preserves_state_and_processing() {
     let _thread = plugin_host::init_thread().unwrap();
-    let mut state: WrapperState = serde_json::from_str(include_str!(
-        "../../../compatibility/fixtures/projects/document-v2/passthrough.json"
-    ))
-    .unwrap();
-    state.graph.next_node_id = u32::MAX;
     let mut wrapper = Wrapper::default();
-    wrapper
-        .wrapper_params()
-        .state
-        .replace(serde_json::to_string(&state).unwrap());
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .unwrap();
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            *graph = audio_graph_engine::Graph::from_parts(
+                graph.nodes.clone(),
+                graph.links.clone(),
+                u32::MAX,
+            )
+            .unwrap();
+        })
+        .unwrap();
+    wrapper.store_state();
     let before = wrapper.wrapper_params().state.current();
     let graph = wrapper.shared().graph();
     assert_eq!(
@@ -269,13 +278,14 @@ fn rejected_imports_restore_the_live_child_instead_of_the_document_cache() {
             .unwrap();
         let path = fixture_as_clap(&format!("import-rollback-{relocated}"));
         let child = wrapper.shared().load(&path).unwrap();
+        let child_uuid = wrapper.shared().graph().node(child).unwrap().uuid;
         if relocated {
             let mut state = saved(&wrapper);
             state
                 .graph
                 .nodes
                 .iter_mut()
-                .find(|node| node.id == child)
+                .find(|node| node.id == child_uuid)
                 .unwrap()
                 .data["reference"]["path_hint"] = "absent-original-location.clap".into();
             wrapper
@@ -325,7 +335,7 @@ fn rejected_imports_restore_the_live_child_instead_of_the_document_cache() {
             .graph
             .nodes
             .iter()
-            .find(|node| node.id == child)
+            .find(|node| node.id == child_uuid)
             .unwrap()
             .data["state"]
             .as_str()

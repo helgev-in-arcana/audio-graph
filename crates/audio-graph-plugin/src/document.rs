@@ -1,5 +1,6 @@
 use crate::state::{
     PluginRecord, PluginReference, SavedBinding, SavedSlot, Settings, WrapperState, base64_encode,
+    validate_product_settings,
 };
 use audio_graph_engine::{Graph, NodeId, NodeKind, Plugin, PluginPorts};
 use std::collections::BTreeMap;
@@ -61,7 +62,7 @@ impl Document {
             if slot
                 .binding
                 .as_ref()
-                .is_some_and(|binding| !children.contains_key(&binding.node_id))
+                .is_some_and(|binding| !binding.has_target(&graph))
             {
                 return Err("slot binding refers to a missing plugin node".into());
             }
@@ -130,7 +131,12 @@ impl Document {
                 return Err("non-finite node position".into());
             }
             if matches!(node.kind, NodeKind::Plugin(_)) {
-                if !self.children.contains_key(&node.id) {
+                if !self.children.contains_key(&node.id)
+                    || self
+                        .graph
+                        .node(node.id)
+                        .is_none_or(|old| old.uuid != node.uuid)
+                {
                     return Err("plugin ownership changes require a document operation".into());
                 }
                 plugins += 1;
@@ -142,6 +148,7 @@ impl Document {
                 .is_some_and(|old| old.kind == node.kind)
             {
                 node.kind.validate_settings()?;
+                validate_product_settings(&node.kind)?;
             }
         }
         if plugins != self.children.len() {
@@ -202,13 +209,16 @@ impl Document {
         Ok(())
     }
     pub(crate) fn remove_node(&mut self, node: NodeId) {
+        let Some(uuid) = self.graph.node(node).map(|n| n.uuid) else {
+            return;
+        };
         self.graph.remove(node);
         self.children.remove(&node);
         for slot in &mut self.slots {
             if slot
                 .binding
                 .as_ref()
-                .is_some_and(|binding| binding.node_id == node)
+                .is_some_and(|binding| binding.node_id == uuid)
             {
                 slot.binding = None;
             }
@@ -224,7 +234,7 @@ impl Document {
     pub fn bind_slot(&mut self, slot: usize, binding: Option<SavedBinding>) -> Result<(), String> {
         if binding
             .as_ref()
-            .is_some_and(|binding| !self.children.contains_key(&binding.node_id))
+            .is_some_and(|binding| !binding.has_target(&self.graph))
         {
             return Err("binding target is not a plugin node".into());
         }
@@ -267,6 +277,14 @@ impl Document {
         self.children.get_mut(&node).ok_or("no plugin node")?.state = Some(base64_encode(bytes));
         self.changed();
         Ok(())
+    }
+}
+
+impl SavedBinding {
+    fn has_target(&self, graph: &Graph) -> bool {
+        graph
+            .node_by_uuid(self.node_id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Plugin(_)))
     }
 }
 

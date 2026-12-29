@@ -138,7 +138,7 @@
   "graph": {
     "nodes": [
       {
-        "id": 0,
+        "id": "a33a5cbd-c0b9-42d3-9bc9-c76bce2c4ff6",
         "pos": [
           60,
           80
@@ -152,7 +152,7 @@
         }
       },
       {
-        "id": 1,
+        "id": "9f6f70f5-9201-474c-a3b1-590324a1d2fe",
         "pos": [
           360,
           80
@@ -169,19 +169,18 @@
     "links": [
       {
         "from": {
-          "node": 0,
+          "node": "a33a5cbd-c0b9-42d3-9bc9-c76bce2c4ff6",
           "port": {
             "fixed": 0
           }
         },
         "to": {
-          "node": 1,
+          "node": "9f6f70f5-9201-474c-a3b1-590324a1d2fe",
           "port": {
             "fixed": 0
           }
         }
       }
-    ],
-    "next_node_id": 2
+    ]
   }
 }

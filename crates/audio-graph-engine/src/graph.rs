@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::NodeInstanceId;
 pub(crate) use crate::identity::NodeId;
 use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
 use crate::port::{PortKey, PortType};
@@ -11,6 +12,7 @@ pub type LineId = u32;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: NodeId,
+    pub uuid: NodeInstanceId,
     pub pos: [f32; 2],
     pub always_on: bool,
     pub kind: NodeKind,
@@ -64,7 +66,11 @@ impl Graph {
 
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = HashSet::new();
+        let mut persistent = HashSet::new();
         for node in &self.nodes {
+            if !persistent.insert(node.uuid) {
+                return Err(format!("duplicate node UUID {}", node.uuid));
+            }
             if node.id >= self.next_id || !ids.insert(node.id) {
                 return Err("node identities or the next node identity are invalid".into());
             }
@@ -133,6 +139,7 @@ impl Graph {
         self.next_id = id.checked_add(1)?;
         self.nodes.push(Node {
             id,
+            uuid: NodeInstanceId::new(),
             pos,
             always_on: false,
             kind,
@@ -186,6 +193,10 @@ impl Graph {
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_by_uuid(&self, uuid: NodeInstanceId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.uuid == uuid)
     }
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {

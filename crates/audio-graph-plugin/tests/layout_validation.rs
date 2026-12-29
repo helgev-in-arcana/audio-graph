@@ -120,12 +120,13 @@ fn restore_keeps_the_unusable_child_record_and_plays_the_other_branch() {
     let _thread = plugin_host::init_thread().unwrap();
     let (mut wrapper, good) = playing_fixture("layout-restore-good");
     let branch = add_branch(&wrapper, good, "layout-restore-bad");
+    let uuid = wrapper.shared().graph().node(branch).unwrap().uuid;
     let mut state = saved(&wrapper);
     let record = state
         .graph
         .nodes
         .iter_mut()
-        .find(|node| node.id == branch)
+        .find(|node| node.id == uuid)
         .unwrap();
     record.data["state"] = base64_encode(&blob(3.0, 3.0)).into();
     wrapper
@@ -314,13 +315,14 @@ fn a_valid_saved_record_retains_its_data_when_the_runtime_needs_another_row() {
     let _thread = plugin_host::init_thread().unwrap();
     let (mut wrapper, good) = playing_fixture("merged-restore-good");
     let branch = add_branch(&wrapper, good, "merged-restore-bad.one-input");
+    let uuid = wrapper.shared().graph().node(branch).unwrap().uuid;
     limit_saved_ports(wrapper.shared(), branch, false);
     let mut state = saved(&wrapper);
     state
         .graph
         .nodes
         .iter_mut()
-        .find(|node| node.id == branch)
+        .find(|node| node.id == uuid)
         .unwrap()
         .data["state"] = base64_encode(&blob(3.0, 2.0)).into();
     wrapper

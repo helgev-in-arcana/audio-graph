@@ -4,57 +4,80 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// Identifies a node contract without depending on source or display names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeTypeId(Uuid);
-
-impl NodeTypeId {
-    pub const fn from_u128(value: u128) -> Self {
-        Self(Uuid::from_u128(value))
-    }
-}
-
-impl fmt::Display for NodeTypeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.hyphenated().fmt(f)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeTypeIdError;
 
 impl fmt::Display for NodeTypeIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected a lowercase, hyphenated node UUID")
+        f.write_str("expected a lowercase, hyphenated UUID")
     }
 }
 
 impl std::error::Error for NodeTypeIdError {}
 
-impl FromStr for NodeTypeId {
-    type Err = NodeTypeIdError;
+macro_rules! persistent_id {
+    ($id:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $id(Uuid);
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let parsed = Uuid::parse_str(value).map_err(|_| NodeTypeIdError)?;
-        if parsed.hyphenated().to_string() != value {
-            return Err(NodeTypeIdError);
+        impl $id {
+            pub const fn from_u128(value: u128) -> Self {
+                Self(Uuid::from_u128(value))
+            }
         }
-        Ok(Self(parsed))
-    }
-}
 
-impl Serialize for NodeTypeId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
+        impl fmt::Display for $id {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.hyphenated().fmt(f)
+            }
+        }
 
-impl<'de> Deserialize<'de> for NodeTypeId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
-    }
+        impl FromStr for $id {
+            type Err = NodeTypeIdError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                let parsed = Uuid::parse_str(value).map_err(|_| NodeTypeIdError)?;
+                if parsed.hyphenated().to_string() != value {
+                    return Err(NodeTypeIdError);
+                }
+                Ok(Self(parsed))
+            }
+        }
+
+        impl Serialize for $id {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $id {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                value.parse().map_err(serde::de::Error::custom)
+            }
+        }
+    };
 }
+persistent_id!(NodeTypeId);
+persistent_id!(NodeInstanceId);
+persistent_id!(DelayLineId);
+
+macro_rules! generated_id {
+    ($id:ident) => {
+        impl $id {
+            pub fn new() -> Self {
+                Self(Uuid::new_v4())
+            }
+        }
+        impl Default for $id {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+}
+generated_id!(NodeInstanceId);
+generated_id!(DelayLineId);
 
 /// The envelope stays independent of the settings owned by one node kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
