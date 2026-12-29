@@ -115,7 +115,7 @@ impl Node for CcIn {
         ui.horizontal(|ui| {
             ui.label("CC");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.cc).range(0..=127))
+                .add(super::widgets::bounded_drag(&mut self.cc, 0..=127))
                 .on_hover_text(match self.cc {
                     1 => "modulation wheel",
                     2 => "breath",
@@ -138,7 +138,7 @@ impl Node for CcIn {
             }
             if let Some(channel) = &mut self.channel {
                 changed |= ui
-                    .add(egui::DragValue::new(channel).range(0..=15))
+                    .add(super::widgets::bounded_drag(channel, 0..=15))
                     .changed();
             }
         });

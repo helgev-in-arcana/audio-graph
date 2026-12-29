@@ -10,7 +10,6 @@ use crate::port::{Port, PortKey, PortType, RowId, next_row};
 /// The same reasoning as a `Mix`'s eight inputs: past this it is a wall of
 /// sockets, and a second split fed from one of these bands reads better than a
 /// taller node — the bands nest, so nothing is lost by splitting twice.
-#[cfg(feature = "ui")]
 const MAX_BANDS: usize = 8;
 
 /// The highest key there is, and so the top of the first output.
@@ -24,8 +23,7 @@ const TOP_KEY: u8 = 127;
 ///
 /// With descending splits every key leaves one output. The first band starts
 /// at 127, the last ends at 0, and each boundary separates two adjacent bands.
-/// A saved list in another order uses those same boundaries for each output;
-/// it can contain both empty and overlapping bands.
+/// Out-of-order splits would leave empty or overlapping bands.
 ///
 /// One band is allowed, and is the whole keyboard on one socket. The count
 /// falls out of the splits with no floor under it — `n` splits are `n + 1`
@@ -63,12 +61,14 @@ pub struct SplitBand {
 }
 
 crate::nodes::persistence::impl_codec!(KeySplit, |node: &KeySplit| {
-    super::persistence::row_count(node.bands.len(), 0, KeySplit::SPLIT_LIMIT)?;
-    super::persistence::midi_values(
-        "band high key",
-        node.bands.iter().map(|row| row.high),
-        TOP_KEY,
-    )?;
+    super::persistence::row_count(node.bands.len(), 0, MAX_BANDS - 1)?;
+    let mut above = TOP_KEY;
+    for row in &node.bands {
+        if row.high >= above {
+            return Err(format!("split key {} must be below {above}", row.high));
+        }
+        above = row.high;
+    }
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
         std::iter::once(node.first_band).chain(node.bands.iter().map(|row| row.id)),
@@ -76,8 +76,6 @@ crate::nodes::persistence::impl_codec!(KeySplit, |node: &KeySplit| {
 });
 
 impl KeySplit {
-    const SPLIT_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 1;
-
     pub fn new(splits: impl IntoIterator<Item = u8>) -> Self {
         let bands: Vec<_> = splits
             .into_iter()
@@ -206,9 +204,6 @@ impl Node for KeySplit {
         // The neighbours are read out before the split itself is borrowed, and
         // they are what hold the list descending: a band may be dragged up to
         // one below the band above it and down to one above the band below.
-        // A patch is a file and may hold a list no edit could produce, so the
-        // floor is held at the ceiling rather than allowed past it: touching
-        // the control on such a patch is what puts the band back in order.
         let ceiling = if index == 0 {
             TOP_KEY
         } else {
@@ -226,19 +221,10 @@ impl Node for KeySplit {
 
         let mut changed = false;
         ui.horizontal(|ui| {
-            let mut value = i32::from(row.high);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut value)
-                        .range(i32::from(floor)..=i32::from(ceiling))
-                        .clamp_existing_to_range(false),
-                )
+            changed |= ui
+                .add(super::widgets::bounded_drag(&mut row.high, floor..=ceiling))
                 .on_hover_text("the highest key of this band; it runs down to one above the next")
-                .changed()
-            {
-                row.high = value.clamp(i32::from(floor), i32::from(ceiling)) as u8;
-                changed = true;
-            }
+                .changed();
             // The number is what a DAW agrees with and the name is what the
             // split is chosen by ear as, so both are shown — see `key_name`.
             ui.weak(key_name(row.high));
@@ -255,7 +241,7 @@ impl Node for KeySplit {
     }
 
     fn add_output(&mut self) {
-        if self.bands.len() >= Self::SPLIT_LIMIT {
+        if self.bands.len() + 1 >= MAX_BANDS {
             return;
         }
         let high = match self.bands.last() {

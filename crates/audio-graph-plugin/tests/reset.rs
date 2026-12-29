@@ -53,7 +53,7 @@ fn one_block_of_delay() -> Wrapper {
                 NodeKind::DelayRead(DelayRead {
                     line: 0,
                     ty: PortType::STEREO,
-                    max_time: seconds,
+                    max_time: seconds.max(0.01),
                     time: seconds,
                 }),
                 [400.0, 0.0],

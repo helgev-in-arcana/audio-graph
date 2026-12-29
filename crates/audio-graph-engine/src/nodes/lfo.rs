@@ -37,13 +37,35 @@ pub enum Rate {
     Beats(Beats),
 }
 
-crate::nodes::persistence::impl_codec!(Lfo, |node: &Lfo| {
-    let hz = match node.rate {
-        Rate::Hz(rate) => Some(rate),
-        Rate::Beats(_) => None,
-    };
-    super::persistence::finite([node.phase, node.depth, node.offset].into_iter().chain(hz))
-});
+impl Rate {
+    pub(super) const HZ: std::ops::RangeInclusive<f64> = 0.0..=40.0;
+}
+
+const PHASE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+const AMOUNT: std::ops::RangeInclusive<f64> = -1.0..=1.0;
+
+crate::nodes::persistence::impl_codec!(
+    Lfo,
+    |node: &Lfo| {
+        use super::persistence::bounded;
+        match node.rate {
+            Rate::Hz(rate) => bounded("frequency (Hz)", rate, Rate::HZ)?,
+            Rate::Beats(beats) => beats.validate()?,
+        }
+        bounded("phase", node.phase, PHASE)?;
+        bounded("depth", node.depth, AMOUNT)?;
+        bounded("offset", node.offset, AMOUNT)
+    },
+    |node: &mut Lfo| {
+        use super::persistence::clamp;
+        if let Rate::Hz(hz) = &mut node.rate {
+            *hz = clamp(*hz, Rate::HZ);
+        }
+        node.phase = clamp(node.phase, PHASE);
+        node.depth = clamp(node.depth, AMOUNT);
+        node.offset = clamp(node.offset, AMOUNT);
+    },
+);
 
 impl Lfo {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -101,32 +123,17 @@ impl Node for Lfo {
         ui.horizontal(|ui| {
             ui.label("phase");
             changed |= ui
-                .add(
-                    egui::DragValue::new(&mut self.phase)
-                        .speed(0.01)
-                        .range(0.0..=1.0)
-                        .clamp_existing_to_range(false),
-                )
+                .add(super::widgets::bounded_drag(&mut self.phase, PHASE).speed(0.01))
                 .changed();
         });
         ui.horizontal(|ui| {
             ui.label("depth");
             changed |= ui
-                .add(
-                    egui::DragValue::new(&mut self.depth)
-                        .speed(0.01)
-                        .range(-1.0..=1.0)
-                        .clamp_existing_to_range(false),
-                )
+                .add(super::widgets::bounded_drag(&mut self.depth, AMOUNT).speed(0.01))
                 .changed();
             ui.label("centre");
             changed |= ui
-                .add(
-                    egui::DragValue::new(&mut self.offset)
-                        .speed(0.01)
-                        .range(-1.0..=1.0)
-                        .clamp_existing_to_range(false),
-                )
+                .add(super::widgets::bounded_drag(&mut self.offset, AMOUNT).speed(0.01))
                 .changed();
         });
         changed

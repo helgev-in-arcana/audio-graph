@@ -146,6 +146,28 @@ pub(crate) mod decimals {
 /// not the way the patch implies.
 pub(crate) const CAUTION: egui::Color32 = egui::Color32::from_rgb(200, 140, 60);
 
+/// Keyboard steps can follow the widget's own clamp. Enforce bounds at every write,
+/// leaving the displayed live signal and saved settings untouched on idle frames.
+pub(super) fn bounded_drag<T: egui::emath::Numeric>(
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+) -> egui::DragValue<'_> {
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let drag = egui::DragValue::from_get_set(move |edit| {
+        if let Some(number) = edit.filter(|number| number.is_finite()) {
+            *value = T::from_f64(number.clamp(lo, hi));
+        }
+        value.to_f64()
+    })
+    .range(range)
+    .clamp_existing_to_range(false);
+    if T::INTEGRAL {
+        drag.max_decimals(0).speed(0.25)
+    } else {
+        drag
+    }
+}
+
 /// A control that is only in effect while its socket is empty.
 ///
 /// The rule could be a line of prose under the node — "b is used only while its
@@ -239,16 +261,9 @@ pub(crate) fn slot_picker(ui: &mut egui::Ui, slot: &mut usize, cx: &NodeUi<'_>) 
         // One-based on screen, zero-based in the data: the DAW's automation
         // lanes are called "Slot 1".."Slot 32", and disagreeing with them is how
         // a user binds the wrong control.
-        let mut shown = *slot + 1;
-        if ui
-            .add(
-                egui::DragValue::new(&mut shown)
-                    .range(1..=slots)
-                    .clamp_existing_to_range(false),
-            )
-            .changed()
-        {
-            *slot = shown.clamp(1, slots) - 1;
+        let mut shown = slot.saturating_add(1);
+        if ui.add(bounded_drag(&mut shown, 1..=slots)).changed() {
+            *slot = shown - 1;
             changed = true;
         }
         ui.label(format!(
@@ -285,14 +300,7 @@ pub(crate) fn key_control(ui: &mut egui::Ui, label: &str, key: &mut u8) -> bool 
         if !label.is_empty() {
             ui.label(label);
         }
-        let mut value = i32::from(*key);
-        if ui
-            .add(egui::DragValue::new(&mut value).range(0..=127))
-            .changed()
-        {
-            *key = value.clamp(0, 127) as u8;
-            changed = true;
-        }
+        changed |= ui.add(bounded_drag(key, 0..=127)).changed();
         key_name_label(ui, *key);
     });
     changed
@@ -353,13 +361,7 @@ pub(crate) fn rate_control(ui: &mut egui::Ui, rate: &mut Rate) -> bool {
         match rate {
             Rate::Hz(hz) => {
                 changed |= ui
-                    .add(
-                        egui::DragValue::new(hz)
-                            .speed(0.05)
-                            .range(0.0..=40.0)
-                            .clamp_existing_to_range(false)
-                            .suffix(" Hz"),
-                    )
+                    .add(bounded_drag(hz, Rate::HZ).speed(0.05).suffix(" Hz"))
                     .changed();
             }
             Rate::Beats(beats) => {
@@ -398,12 +400,7 @@ fn beats_parts(
     beats: &mut Beats,
 ) -> (bool, egui::Rect) {
     let mut changed = ui
-        .add(
-            egui::DragValue::new(&mut beats.num)
-                .speed(0.1)
-                .range(1..=Beats::MAX_NUM)
-                .clamp_existing_to_range(false),
-        )
+        .add(bounded_drag(&mut beats.num, 1..=Beats::MAX_NUM).speed(0.1))
         .on_hover_text("beats")
         .changed();
     ui.label("/");
@@ -442,22 +439,12 @@ fn beats_parts(
 pub(crate) fn ratio_control(ui: &mut egui::Ui, ratio: &mut Ratio) -> bool {
     let first_floor = u32::from(ratio.second == 0);
     let mut changed = ui
-        .add(
-            egui::DragValue::new(&mut ratio.first)
-                .speed(0.1)
-                .range(first_floor..=Ratio::MAX)
-                .clamp_existing_to_range(false),
-        )
+        .add(bounded_drag(&mut ratio.first, first_floor..=Ratio::MAX).speed(0.1))
         .changed();
     ui.label(":");
     let second_floor = u32::from(ratio.first == 0);
     changed |= ui
-        .add(
-            egui::DragValue::new(&mut ratio.second)
-                .speed(0.1)
-                .range(second_floor..=Ratio::MAX)
-                .clamp_existing_to_range(false),
-        )
+        .add(bounded_drag(&mut ratio.second, second_floor..=Ratio::MAX).speed(0.1))
         .changed();
     changed
 }
@@ -502,6 +489,92 @@ pub(crate) fn shorten(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host save during an arrow step or text edit can never observe an out-of-range value.
+    #[test]
+    fn bounded_edits_apply_before_focus_is_lost() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut value = 1.99;
+        let mut frame = |events: Vec<Event>, focus: bool| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let field = ui.add(bounded_drag(&mut value, 0.01..=2.0).speed(0.01));
+                    if focus {
+                        field.request_focus();
+                    }
+                },
+            )
+            .drop_without_applying_deltas();
+            value
+        };
+        let keystroke = |key: Key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        let key = |key| keystroke(key, Modifiers::NONE);
+        frame(vec![], true);
+        frame(vec![], false);
+        assert_eq!(frame(key(Key::ArrowUp), false), 2.0);
+        assert_eq!(frame(key(Key::ArrowUp), false), 2.0);
+        assert_eq!(frame(key(Key::Escape), false), 2.0);
+        frame(vec![], true);
+        frame(keystroke(Key::A, Modifiers::COMMAND), false);
+        assert_eq!(frame(vec![Event::Text("-3".into())], false), 0.01);
+        assert_eq!(frame(key(Key::ArrowDown), false), 0.01);
+        assert_eq!(frame(key(Key::Enter), false), 0.01);
+        assert_eq!(frame(vec![], false), 0.01);
+    }
+
+    /// Dragging to either side of a field keeps the model inside the range while the pointer is down.
+    #[test]
+    fn drag_limits_do_not_wait_for_pointer_release() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut value = 0.5;
+        let mut frame = |events: Vec<Event>| {
+            let mut center = egui::Pos2::ZERO;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    center = ui
+                        .add(bounded_drag(&mut value, 0.0..=1.0).speed(0.01))
+                        .rect
+                        .center();
+                },
+            )
+            .drop_without_applying_deltas();
+            (center, value)
+        };
+        let at = frame(vec![]).0;
+        frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let end = at + egui::vec2(200.0, 0.0);
+        assert_eq!(frame(vec![Event::PointerMoved(end)]).1, 1.0);
+        let start = at - egui::vec2(200.0, 0.0);
+        assert_eq!(frame(vec![Event::PointerMoved(start)]).1, 0.0);
+    }
 
     /// Whether any rectangle the frame painted can be seen.
     fn paints_a_box(connected: bool, live: Option<f64>, hovered: bool) -> bool {

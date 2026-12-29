@@ -29,6 +29,13 @@ impl Ratio {
         Ratio { first, second }
     }
 
+    pub(super) fn validate(self) -> Result<(), String> {
+        if self.first.max(self.second) > Self::MAX || (self.first == 0 && self.second == 0) {
+            return Err(format!("invalid ratio {}:{}", self.first, self.second));
+        }
+        Ok(())
+    }
+
     /// The first part's share of the whole, 0..=1. Two zero shares — which
     /// only a hand-edited patch can hold — split evenly rather than dividing
     /// by zero.

@@ -1670,6 +1670,85 @@ mod tests {
         assert_eq!(canvas.editor.pan, Vec2::ZERO);
     }
 
+    /// Only a committed maximum can shorten the manual delay, even across multiple frames.
+    #[test]
+    fn typing_a_delay_maximum_applies_the_whole_number_or_cancels() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        for time in [0.25, 1.5] {
+            for finish in [Key::Enter, Key::Tab, Key::Escape] {
+                let mut canvas = Canvas::new();
+                canvas.graph = Graph::new();
+                let (_, read) = canvas.graph.add_delay(PortType::STEREO, [40.0, 40.0]);
+                let NodeKind::DelayRead(tap) = &mut canvas.graph.node_mut(read).unwrap().kind
+                else {
+                    unreachable!()
+                };
+                tap.time = time;
+                tap.max_time = 2.0;
+                let times = |canvas: &Canvas| match &canvas.graph.node(read).unwrap().kind {
+                    NodeKind::DelayRead(tap) => (tap.max_time, tap.time),
+                    _ => unreachable!(),
+                };
+                for _ in 0..3 {
+                    canvas.frame(vec![]);
+                }
+                let field = canvas.text_rect("2.00").center();
+                canvas.button(field, PointerButton::Primary, true);
+                canvas.button(field, PointerButton::Primary, false);
+                canvas.frame(vec![]);
+                canvas.frame(key(Key::A, Modifiers::COMMAND));
+                for digit in ["0", ".", "5"] {
+                    canvas.frame(vec![Event::Text(digit.into())]);
+                    assert_eq!(times(&canvas), (2.0, time));
+                }
+                canvas.frame(key(finish, Modifiers::NONE));
+                canvas.frame(vec![]);
+                if finish == Key::Escape {
+                    assert_eq!(times(&canvas), (2.0, time));
+                } else {
+                    assert_eq!(times(&canvas), (0.5, time.min(0.5)), "{finish:?}");
+                }
+            }
+        }
+    }
+
+    /// Dragging the maximum adjusts the manual delay before the pointer is released.
+    #[test]
+    fn dragging_a_delay_maximum_is_live() {
+        let mut canvas = Canvas::new();
+        canvas.graph = Graph::new();
+        let (_, read) = canvas.graph.add_delay(PortType::STEREO, [40.0, 40.0]);
+        let NodeKind::DelayRead(tap) = &mut canvas.graph.node_mut(read).unwrap().kind else {
+            unreachable!()
+        };
+        tap.time = 2.0;
+        tap.max_time = 2.0;
+        for _ in 0..3 {
+            canvas.frame(vec![]);
+        }
+        let field = canvas.text_rect("2.00").center();
+        canvas.button(field, egui::PointerButton::Primary, true);
+        canvas.frame(vec![egui::Event::PointerMoved(
+            field - Vec2::new(50.0, 0.0),
+        )]);
+        let NodeKind::DelayRead(tap) = &canvas.graph.node(read).unwrap().kind else {
+            unreachable!()
+        };
+        assert!(tap.max_time < 2.0);
+        assert_eq!(tap.time, tap.max_time);
+    }
+
     /// Buttons and ports retain their clicks above the node's drag surface.
     #[test]
     fn node_buttons_and_ports_keep_their_clicks() {
@@ -1761,35 +1840,31 @@ mod tests {
         canvas.frame(Vec::new());
     }
 
-    /// Opening the editor preserves saved settings outside the ranges offered for dragging.
+    /// Opening the editor must preserve valid settings at either end of their controls.
     #[test]
-    fn idle_frames_preserve_accepted_settings_outside_widget_ranges() {
-        use audio_graph_engine::{Beats, DelayWrite, PortType, Rate, Ratio, catalogue};
+    fn idle_frames_preserve_accepted_settings_at_widget_bounds() {
+        use audio_graph_engine::{Beats, Rate, Ratio, catalogue};
 
-        let mut examples = vec![NodeKind::DelayWrite(DelayWrite {
-            line: 123,
-            ty: PortType::Param,
-        })];
+        let mut examples = Vec::new();
         for (_, _, mut kind) in catalogue() {
             match &mut kind {
-                NodeKind::AudioIn(n) => n.bus = 40,
-                NodeKind::AudioOut(n) => n.bus = 40,
-                NodeKind::SlotIn(n) => n.slot = 40,
+                NodeKind::AudioIn(n) => n.bus = 1,
+                NodeKind::SlotIn(n) => n.slot = 31,
                 NodeKind::Lfo(n) => {
-                    n.rate = Rate::Hz(50.0);
-                    n.phase = 2.25;
-                    n.depth = 3.0;
-                    n.offset = -2.0;
+                    n.rate = Rate::Hz(40.0);
+                    n.phase = 1.0;
+                    n.depth = 1.0;
+                    n.offset = -1.0;
                 }
-                NodeKind::KeySplit(n) => *n = audio_graph_engine::KeySplit::new([40, 80]),
+                NodeKind::KeySplit(n) => *n = audio_graph_engine::KeySplit::new([126, 0]),
                 NodeKind::AudioTremolo(n) => {
-                    n.keys.share = Ratio::new(32, 1);
-                    n.keys.rows[0].step = Beats::new(96, 4);
-                    n.fade_in_ms = 1500.0;
+                    n.keys.share = Ratio::new(16, 0);
+                    n.keys.rows[0].step = Beats::new(64, 4);
+                    n.fade_in_ms = 1000.0;
                 }
-                NodeKind::EnvelopeFollower(n) => n.release = 5.0,
-                NodeKind::Gate(n) => n.fade_out_ms = 1500.0,
-                _ => continue,
+                NodeKind::EnvelopeFollower(n) => n.release = 4.0,
+                NodeKind::Gate(n) => n.fade_out_ms = 1000.0,
+                _ => {}
             }
             examples.push(kind);
         }

@@ -10,7 +10,6 @@ use crate::port::{Port, PortKey, PortType, RowId, next_row};
 
 /// How many values one key parameter may choose between. A `Mix`'s ceiling, for
 /// a `Mix`'s reason: past it the node is a wall of sockets.
-#[cfg(feature = "ui")]
 const MAX_VALUES: usize = 8;
 
 /// How a key-switched parameter reads its keys.
@@ -88,7 +87,7 @@ pub struct ValueRow {
 }
 
 crate::nodes::persistence::impl_codec!(KeyParam, |node: &KeyParam| {
-    super::persistence::row_count(node.rows.len(), 0, KeyParam::ROW_LIMIT)?;
+    super::persistence::row_count(node.rows.len(), 1, MAX_VALUES)?;
     super::persistence::midi_values("key", node.rows.iter().map(|row| row.key), 127)?;
     super::persistence::finite(node.rows.iter().map(|row| row.value))?;
     crate::nodes::persistence::validate_row_ids(
@@ -98,8 +97,6 @@ crate::nodes::persistence::impl_codec!(KeyParam, |node: &KeyParam| {
 });
 
 impl KeyParam {
-    const ROW_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 1;
-
     pub fn new(
         mode: KeyParamMode,
         values: impl IntoIterator<Item = (u8, f64)>,
@@ -335,7 +332,7 @@ impl Node for KeyParam {
     fn add_input(&mut self) {
         // A semitone up from the last: a bank of key switches is a run of
         // adjacent keys far more often than it is not.
-        if self.rows.len() >= Self::ROW_LIMIT {
+        if self.rows.len() >= MAX_VALUES {
             return;
         }
         let key = self

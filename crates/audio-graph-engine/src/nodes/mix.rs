@@ -65,22 +65,31 @@ pub struct MixRow {
     pub gain: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Mix, |node: &Mix| {
-    super::persistence::audio_channels(node.channels)?;
-    super::persistence::row_count(node.rows.len(), 1, Mix::ROW_LIMIT)?;
-    for row in &node.rows {
-        if !row.gain.is_finite() || !(db_to_linear(row.gain) as f32).is_finite() {
-            return Err("mix gain must have a finite audio amplitude".into());
+crate::nodes::persistence::impl_codec!(
+    Mix,
+    |node: &Mix| {
+        super::persistence::audio_channels(node.channels)?;
+        super::persistence::row_count(node.rows.len(), 1, Mix::ROW_LIMIT)?;
+        for (index, row) in node.rows.iter().enumerate() {
+            super::persistence::bounded("gain (dB)", row.gain, Mix::GAIN)
+                .map_err(|e| format!("input {}: {e}", index + 1))?;
+        }
+        crate::nodes::persistence::validate_row_ids(
+            node.next_row_id,
+            node.rows.iter().map(|row| row.id),
+        )
+    },
+    |node: &mut Mix| {
+        for row in &mut node.rows {
+            row.gain = super::persistence::clamp(row.gain, Mix::GAIN);
         }
     }
-    crate::nodes::persistence::validate_row_ids(
-        node.next_row_id,
-        node.rows.iter().map(|row| row.id),
-    )
-});
+);
 
 impl Mix {
-    const ROW_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION / 2;
+    /// Each input also needs a gain socket. Taller mixes can be built in stages.
+    const ROW_LIMIT: usize = 8;
+    const GAIN: std::ops::RangeInclusive<f64> = -100.0..=20.0;
 
     pub fn new(channels: u16, gains: impl IntoIterator<Item = f64>) -> Self {
         let rows: Vec<_> = gains
@@ -231,12 +240,8 @@ impl Node for Mix {
         };
         fallback(ui, connected, cx.input(port), &mut row.gain, |ui, gain| {
             ui.add(
-                egui::DragValue::new(gain)
+                super::widgets::bounded_drag(gain, Self::GAIN)
                     .speed(0.1)
-                    .range(-100.0..=20.0)
-                    // The range is for dragging. A wired gain is applied
-                    // unclamped, so that is how it is shown.
-                    .clamp_existing_to_range(false)
                     .fixed_decimals(decimals::DB)
                     .suffix(" dB"),
             )
@@ -244,11 +249,9 @@ impl Node for Mix {
         })
     }
 
-    /// Eight is the ceiling: past that a mix is a wall of sockets, and a second
-    /// Mix reads better than a taller one.
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        (self.rows.len() < 8).then_some("another input")
+        (self.rows.len() < Self::ROW_LIMIT).then_some("another input")
     }
 
     fn add_input(&mut self) {

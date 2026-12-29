@@ -20,10 +20,12 @@ pub(crate) trait NodeCodec: Sized {
     fn validate(&self) -> Result<(), String> {
         Ok(())
     }
+
+    fn repair_bounds(&mut self) {}
 }
 
 macro_rules! impl_codec {
-    ($node:ty $(, $validate:expr)?) => {
+    ($node:ty $(, $validate:expr $(, $repair:expr)?)? $(,)?) => {
         impl crate::nodes::persistence::NodeCodec for $node {
             const TYPE_ID: crate::NodeTypeId = Self::TYPE_ID;
             const DATA_VERSION: u32 = Self::DATA_VERSION;
@@ -37,15 +39,38 @@ macro_rules! impl_codec {
                 serde_json::to_value(self).map_err(|error| error.to_string())
             }
 
-            fn validate(&self) -> Result<(), String> {
-                $(($validate)(self)?;)?
-                Ok(())
-            }
+            $(
+                fn validate(&self) -> Result<(), String> {
+                    ($validate)(self)
+                }
+
+                $(fn repair_bounds(&mut self) {
+                    ($repair)(self);
+                })?
+            )?
         }
     };
 }
 
 pub(crate) use impl_codec;
+
+pub(super) const FADE_MS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
+
+pub(super) fn bounded(
+    field: &str,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+) -> Result<(), String> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{field} {value} is outside {range:?}"))
+    }
+}
+
+pub(super) fn clamp(value: f64, range: std::ops::RangeInclusive<f64>) -> f64 {
+    value.clamp(*range.start(), *range.end())
+}
 
 pub(super) fn finite(values: impl IntoIterator<Item = f64>) -> Result<(), String> {
     if values.into_iter().all(f64::is_finite) {
@@ -144,6 +169,18 @@ fn encode<T: NodeCodec>(node: &T) -> Result<NodeData, NodeDataError> {
     })
 }
 
+fn repair<T: NodeCodec>(saved: &NodeData) -> Option<NodeData> {
+    if saved.data_version != T::DATA_VERSION {
+        return None;
+    }
+    let mut node = T::decode_current(saved.data.clone()).ok()?;
+    if node.validate().is_ok() {
+        return None;
+    }
+    node.repair_bounds();
+    encode(&node).ok()
+}
+
 macro_rules! codecs {
     ($($node:ident),+ $(,)?) => {
         const NODE_TYPES: &[NodeTypeMetadata] = &[$(metadata::<$node>(),)+ metadata::<NoteIn>()];
@@ -170,6 +207,14 @@ macro_rules! codecs {
                 id if id == NoteIn::TYPE_ID => decode::<NoteIn>(saved).map(|_| NodeKind::NoteIn),
                 id if id == Plugin::TYPE_ID => Err(NodeDataError::ProductOwned(id)),
                 id => Err(NodeDataError::UnknownType(id)),
+            }
+        }
+
+        /// Only current, structurally complete payloads with a known correction can be previewed.
+        pub fn repair_node_settings(saved: &NodeData) -> Option<NodeData> {
+            match saved.type_uuid {
+                $(id if id == $node::TYPE_ID => repair::<$node>(saved),)+
+                _ => None,
             }
         }
 

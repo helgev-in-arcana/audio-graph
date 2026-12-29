@@ -76,7 +76,12 @@ fn mask<const N: u32>(named: &[u8], mode: FilterMode) -> u128 {
     }
 }
 
+/// Longer lists can be split across a second node.
+const MAX_ROWS: usize = 8;
+
 crate::nodes::persistence::impl_codec!(NoteFilter, |node: &NoteFilter| {
+    super::persistence::row_count(node.channels.len(), 0, MAX_ROWS)?;
+    super::persistence::row_count(node.controllers.len(), 0, MAX_ROWS)?;
     super::persistence::midi_values("channel", node.channels.iter().copied(), 15)?;
     super::persistence::midi_values("controller", node.controllers.iter().copied(), 127)
 });
@@ -150,9 +155,6 @@ fn list(
     mode: &mut FilterMode,
     max: u8,
 ) -> bool {
-    /// Past this the node is a wall of rows and a second filter reads better.
-    const MAX_ROWS: usize = 8;
-
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(label);
@@ -178,7 +180,9 @@ fn list(
     let mut remove = None;
     for (index, value) in values.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            changed |= ui.add(egui::DragValue::new(value).range(0..=max)).changed();
+            changed |= ui
+                .add(super::widgets::bounded_drag(value, 0..=max))
+                .changed();
             if ui.small_button("−").clicked() {
                 remove = Some(index);
             }

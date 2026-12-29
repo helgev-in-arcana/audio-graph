@@ -44,6 +44,9 @@ crate::nodes::persistence::impl_codec!(AudioIn, |node: &AudioIn| {
 });
 
 impl AudioIn {
+    /// Main and sidechain input roles in the persisted graph.
+    pub const BUS_COUNT: u16 = 2;
+
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x70a586257a694a10a3c443e42a66961f);
 
@@ -72,7 +75,28 @@ impl Node for AudioIn {
 
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        bus_control(ui, &mut self.bus)
+        let mut shown = u32::from(self.bus) + 1;
+        let changed = ui
+            .horizontal(|ui| {
+                ui.label("bus");
+                let changed = ui
+                    .add(super::widgets::bounded_drag(
+                        &mut shown,
+                        1..=u32::from(Self::BUS_COUNT),
+                    ))
+                    .changed();
+                ui.weak(match shown {
+                    1 => "main",
+                    2 => "sidechain",
+                    _ => "aux",
+                });
+                changed
+            })
+            .inner;
+        if changed {
+            self.bus = (shown - 1) as u16;
+        }
+        changed
     }
 }
 
@@ -89,39 +113,14 @@ impl AudioIn {
     }
 }
 
-/// The bus picker both audio nodes share.
-#[cfg(feature = "ui")]
-fn bus_control(ui: &mut egui::Ui, bus: &mut u16) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("bus");
-        // Display as 1-based index (1: Main, 2: Sidechain).
-        let mut shown = u32::from(*bus) + 1;
-        if ui
-            .add(
-                egui::DragValue::new(&mut shown)
-                    .range(1..=2)
-                    .clamp_existing_to_range(false),
-            )
-            .changed()
-        {
-            *bus = (shown - 1) as u16;
-            changed = true;
-        }
-        ui.weak(match *bus {
-            0 => "main",
-            1 => "sidechain",
-            _ => "aux",
-        });
-    });
-    changed
-}
-
 crate::nodes::persistence::impl_codec!(AudioOut, |node: &AudioOut| {
     super::persistence::audio_channels(node.channels)
 });
 
 impl AudioOut {
+    /// AudioGraph publishes only the main output bus.
+    pub const BUS_COUNT: u16 = 1;
+
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x187ebac14ae54189894694493f77c92a);
 
@@ -155,11 +154,6 @@ impl Node for AudioOut {
             });
         }
         Ok(())
-    }
-
-    #[cfg(feature = "ui")]
-    fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        bus_control(ui, &mut self.bus)
     }
 }
 

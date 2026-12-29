@@ -7,7 +7,6 @@ use crate::port::{Port, PortKey, PortType};
 
 /// How many keys one node may swallow. Past this the node is a wall of rows,
 /// and a second mute reads better than a taller one.
-#[cfg(feature = "ui")]
 const MAX_KEYS: usize = 8;
 
 /// Takes named keys out of a note stream and passes the rest on: for keys that
@@ -28,6 +27,7 @@ pub struct NoteMute {
 }
 
 crate::nodes::persistence::impl_codec!(NoteMute, |node: &NoteMute| {
+    super::persistence::row_count(node.keys.len(), 0, MAX_KEYS)?;
     super::persistence::midi_values("key", node.keys.iter().copied(), 127)
 });
 

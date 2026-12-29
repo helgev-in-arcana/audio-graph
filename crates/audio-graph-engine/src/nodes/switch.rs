@@ -9,7 +9,6 @@ use crate::port::{Port, PortKey, RowId, next_row};
 
 /// How many values one switch may choose between. A `Mix`'s ceiling, for a
 /// `Mix`'s reason: past it the node is a wall of sockets.
-#[cfg(feature = "ui")]
 const MAX_VALUES: usize = 8;
 
 /// Points given to each number on a row: room for `≥ -10.00` at the default
@@ -62,7 +61,7 @@ pub struct Case {
 }
 
 crate::nodes::persistence::impl_codec!(Switch, |node: &Switch| {
-    super::persistence::row_count(node.cases.len(), 0, Switch::CASE_LIMIT)?;
+    super::persistence::row_count(node.cases.len(), 0, MAX_VALUES - 1)?;
     super::persistence::finite(
         std::iter::once(node.base).chain(
             node.cases
@@ -77,8 +76,6 @@ crate::nodes::persistence::impl_codec!(Switch, |node: &Switch| {
 });
 
 impl Switch {
-    const CASE_LIMIT: usize = crate::port::MAX_PORTS_PER_DIRECTION - 2;
-
     pub fn new(base: f64, cases: impl IntoIterator<Item = (f64, f64)>) -> Self {
         let cases: Vec<_> = cases
             .into_iter()
@@ -272,7 +269,7 @@ impl Node for Switch {
     }
 
     fn add_input(&mut self) {
-        if self.cases.len() >= Self::CASE_LIMIT {
+        if self.count() >= MAX_VALUES {
             return;
         }
         let threshold = self.cases.last().map_or(0.5, |row| row.threshold + 0.5);

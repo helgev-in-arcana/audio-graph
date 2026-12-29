@@ -34,9 +34,16 @@ pub struct MidiDelay {
     pub sync: bool,
 }
 
-crate::nodes::persistence::impl_codec!(MidiDelay, |node: &MidiDelay| {
-    super::persistence::finite([node.seconds])
-});
+const SECONDS: std::ops::RangeInclusive<f64> = 0.0..=60.0;
+
+crate::nodes::persistence::impl_codec!(
+    MidiDelay,
+    |node: &MidiDelay| {
+        node.beats.validate()?;
+        super::persistence::bounded("delay (s)", node.seconds, SECONDS)
+    },
+    |node: &mut MidiDelay| node.seconds = super::persistence::clamp(node.seconds, SECONDS),
+);
 
 impl MidiDelay {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -131,10 +138,8 @@ impl Node for MidiDelay {
             // shown the same way; the range is only for dragging.
             *time = time.max(0.0);
             ui.add(
-                egui::DragValue::new(time)
+                super::widgets::bounded_drag(time, SECONDS)
                     .speed(0.01)
-                    .range(0.0..=60.0)
-                    .clamp_existing_to_range(false)
                     .fixed_decimals(if sync {
                         decimals::PLAIN
                     } else {

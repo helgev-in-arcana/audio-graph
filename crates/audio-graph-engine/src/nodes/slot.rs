@@ -34,7 +34,7 @@ impl SlotIn {
 
 impl Node for SlotIn {
     fn title(&self) -> String {
-        format!("Slot {} In", self.slot + 1)
+        format!("Slot {} In", self.slot as u128 + 1)
     }
 
     fn input_ports(&self) -> Vec<Port> {

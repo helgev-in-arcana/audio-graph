@@ -391,7 +391,7 @@ fn non_child_deletion_does_not_restart_the_playing_children() {
             assert!(graph.connect(notes, PortKey::Fixed(0), child, PortKey::Fixed(0)));
             (
                 graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0; 2]),
-                graph.add(NodeKind::Constant(Constant { value: 2.0 }), [0.0; 2]),
+                graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0; 2]),
             )
         })
         .unwrap();

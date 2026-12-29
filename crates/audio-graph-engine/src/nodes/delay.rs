@@ -135,12 +135,30 @@ impl DelayWrite {
     }
 }
 
-crate::nodes::persistence::impl_codec!(DelayRead, |node: &DelayRead| {
-    validate_delay_type(node.ty)?;
-    super::persistence::finite([node.max_time, node.time])
-});
+const MAX_TIME: std::ops::RangeInclusive<f64> = 0.01..=2.0;
+
+crate::nodes::persistence::impl_codec!(
+    DelayRead,
+    |node: &DelayRead| {
+        validate_delay_type(node.ty)?;
+        super::persistence::bounded("maximum delay (s)", node.max_time, MAX_TIME)?;
+        if !(node.time > 0.0 && node.time <= node.max_time) {
+            return Err(format!(
+                "delay {} s must be positive and at most {} s",
+                node.time, node.max_time
+            ));
+        }
+        Ok(())
+    },
+    DelayRead::limit_times
+);
 
 impl DelayRead {
+    fn limit_times(&mut self) {
+        self.max_time = super::persistence::clamp(self.max_time, MAX_TIME);
+        self.time = self.time.min(self.max_time);
+    }
+
     pub const TYPE_ID: crate::NodeTypeId =
         crate::NodeTypeId::from_u128(0x78c62cf77c4d4a84bbae8d46bdd0778d);
 
@@ -221,14 +239,7 @@ impl Node for DelayRead {
         let floor = self.floor(cx);
         ui.horizontal(|ui| {
             ui.label("max (s)");
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut self.max_time)
-                        .speed(0.01)
-                        .range(0.01..=2.0)
-                        .clamp_existing_to_range(false),
-                )
-                .changed();
+            changed |= self.max_time_control(ui);
         });
         if matches!(self.ty, PortType::Audio { .. }) {
             ui.weak(format!("at least {:.1} ms (one sub-block)", floor * 1000.0));
@@ -248,14 +259,11 @@ impl Node for DelayRead {
         if port != 0 {
             return false;
         }
-        let floor = self.floor(cx);
-        let ceiling = self.max_time.max(floor);
+        let floor = self.floor(cx).min(self.max_time);
         fallback(ui, connected, cx.input(port), &mut self.time, |ui, time| {
             ui.add(
-                egui::DragValue::new(time)
+                super::widgets::bounded_drag(time, floor..=self.max_time)
                     .speed(0.001)
-                    .range(floor..=ceiling)
-                    .clamp_existing_to_range(false)
                     .fixed_decimals(decimals::SECONDS)
                     .suffix(" s"),
             )
@@ -267,6 +275,37 @@ impl Node for DelayRead {
 
 #[cfg(feature = "ui")]
 impl DelayRead {
+    fn max_time_control(&mut self, ui: &mut egui::Ui) -> bool {
+        // A prefix such as "0" in "0.5" must not shorten the manual delay.
+        let mut maximum = self.max_time;
+        let field = ui
+            .add(
+                super::widgets::bounded_drag(&mut maximum, MAX_TIME)
+                    .speed(0.01)
+                    .update_while_editing(false),
+            )
+            .on_hover_text("Lowering the maximum also shortens a longer manual delay");
+        // egui reports lost focus for two frames. After Escape, DragValue can
+        // still submit the cancelled text on the second frame.
+        let cancelled = ui
+            .data_mut(|data| data.remove_temp::<bool>(field.id))
+            .is_some();
+        if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            ui.data_mut(|data| data.insert_temp(field.id, true));
+            return false;
+        }
+        if cancelled || self.max_time == maximum {
+            return false;
+        }
+        self.max_time = maximum;
+        let time = self.time;
+        self.limit_times();
+        if self.time != time {
+            ui.weak(format!("time → {} s", self.time));
+        }
+        true
+    }
+
     /// The shortest time this read can be set to, in seconds: one sub-block
     /// for audio, which is one chunk of the loop it closes, and one parameter
     /// row for a value.
@@ -281,5 +320,26 @@ impl DelayRead {
     /// See [`DelayWrite::catalogue_defaults`].
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, DelayRead)> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reducing a line's capacity updates its manual time in the same edit.
+    #[test]
+    fn smaller_maximum_only_shortens_times_beyond_it() {
+        let mut delay = DelayRead {
+            line: 0,
+            ty: PortType::STEREO,
+            max_time: 0.5,
+            time: 1.5,
+        };
+        delay.limit_times();
+        assert_eq!(delay.time, 0.5);
+        delay.max_time = 2.0;
+        delay.limit_times();
+        assert_eq!(delay.time, 0.5);
     }
 }

@@ -54,7 +54,11 @@ pub struct TremoloKeys {
 
 impl TremoloKeys {
     pub(super) fn validate(&self) -> Result<(), String> {
-        super::persistence::row_count(self.rows.len(), 0, MAX_TREMOLO_ROWS)?;
+        super::persistence::row_count(self.rows.len(), 1, MAX_TREMOLO_ROWS)?;
+        self.share.validate()?;
+        for row in &self.rows {
+            row.step.validate()?;
+        }
         super::persistence::midi_values(
             "key",
             self.rows.iter().map(|row| row.key).chain([self.stop_key]),

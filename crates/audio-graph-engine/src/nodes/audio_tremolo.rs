@@ -137,11 +137,24 @@ impl TremoloKernel {
     }
 }
 
-crate::nodes::persistence::impl_codec!(AudioTremolo, |node: &AudioTremolo| {
-    super::persistence::audio_channels(node.channels)?;
-    node.keys.validate()?;
-    super::persistence::finite([node.fade_in_ms, node.fade_out_ms])
-});
+crate::nodes::persistence::impl_codec!(
+    AudioTremolo,
+    |node: &AudioTremolo| {
+        super::persistence::audio_channels(node.channels)?;
+        node.keys.validate()?;
+        super::persistence::bounded("fade in (ms)", node.fade_in_ms, super::persistence::FADE_MS)?;
+        super::persistence::bounded(
+            "fade out (ms)",
+            node.fade_out_ms,
+            super::persistence::FADE_MS,
+        )
+    },
+    |node: &mut AudioTremolo| {
+        use super::persistence::{FADE_MS, clamp};
+        node.fade_in_ms = clamp(node.fade_in_ms, FADE_MS);
+        node.fade_out_ms = clamp(node.fade_out_ms, FADE_MS);
+    }
+);
 
 impl AudioTremolo {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -215,10 +228,7 @@ impl Node for AudioTremolo {
                 ui.label(label);
                 changed |= ui
                     .add(
-                        egui::DragValue::new(value)
-                            .speed(0.1)
-                            .range(0.0..=1000.0)
-                            .clamp_existing_to_range(false),
+                        super::widgets::bounded_drag(value, super::persistence::FADE_MS).speed(0.1),
                     )
                     .on_hover_text("zero cuts hard, which clicks on anything loud")
                     .changed();

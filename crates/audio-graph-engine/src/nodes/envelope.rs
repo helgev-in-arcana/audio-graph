@@ -50,9 +50,20 @@ impl Default for EnvelopeFollower {
     }
 }
 
-crate::nodes::persistence::impl_codec!(EnvelopeFollower, |node: &EnvelopeFollower| {
-    super::persistence::finite([node.attack, node.release])
-});
+const ATTACK: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+const RELEASE: std::ops::RangeInclusive<f64> = 0.0..=4.0;
+
+crate::nodes::persistence::impl_codec!(
+    EnvelopeFollower,
+    |node: &EnvelopeFollower| {
+        super::persistence::bounded("attack (s)", node.attack, ATTACK)?;
+        super::persistence::bounded("release (s)", node.release, RELEASE)
+    },
+    |node: &mut EnvelopeFollower| {
+        node.attack = super::persistence::clamp(node.attack, ATTACK);
+        node.release = super::persistence::clamp(node.release, RELEASE);
+    },
+);
 
 impl EnvelopeFollower {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -127,19 +138,14 @@ impl Node for EnvelopeFollower {
                 Detect::Rms => "RMS",
             },
         );
-        for (label, value, most) in [
-            ("attack (s)", &mut self.attack, 1.0),
-            ("release (s)", &mut self.release, 4.0),
+        for (label, value, range) in [
+            ("attack (s)", &mut self.attack, ATTACK),
+            ("release (s)", &mut self.release, RELEASE),
         ] {
             ui.horizontal(|ui| {
                 ui.label(label);
                 changed |= ui
-                    .add(
-                        egui::DragValue::new(value)
-                            .speed(0.005)
-                            .range(0.0..=most)
-                            .clamp_existing_to_range(false),
-                    )
+                    .add(super::widgets::bounded_drag(value, range).speed(0.005))
                     .changed();
             });
         }

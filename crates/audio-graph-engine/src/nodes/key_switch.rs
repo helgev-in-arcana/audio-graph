@@ -11,7 +11,6 @@ use crate::port::{Port, PortKey, PortType, RowId, next_row};
 ///
 /// The same reasoning as a `Mix`'s eight inputs: past this it is a wall of
 /// sockets, and a second key switch reads better than a taller one.
-#[cfg(feature = "ui")]
 const MAX_WAYS: usize = 8;
 
 /// What a key switch does with the keys it watches.
@@ -96,7 +95,7 @@ pub struct KeyRow {
 }
 
 crate::nodes::persistence::impl_codec!(KeySwitch, |node: &KeySwitch| {
-    super::persistence::row_count(node.rows.len(), 0, crate::compile::MAX_GATED_OUTPUTS)?;
+    super::persistence::row_count(node.rows.len(), 1, MAX_WAYS)?;
     super::persistence::midi_values("key", node.rows.iter().map(|row| row.key), 127)?;
     crate::nodes::persistence::validate_row_ids(
         node.next_row_id,
@@ -296,7 +295,7 @@ impl Node for KeySwitch {
     fn add_output(&mut self) {
         // A semitone up from the last one: a bank of key switches is a run of
         // adjacent keys far more often than it is not.
-        if self.rows.len() >= crate::compile::MAX_GATED_OUTPUTS {
+        if self.rows.len() >= MAX_WAYS {
             return;
         }
         let key = self

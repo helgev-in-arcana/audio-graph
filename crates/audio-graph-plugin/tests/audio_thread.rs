@@ -244,8 +244,9 @@ fn the_old_program_is_freed_on_the_main_thread() {
     shared.publish_graph();
     assert!(shared.adopt_program(&mut engine));
 
-    for rate in 1..64 {
-        lfo_into(&shared, rate as f64);
+    for step in 1..64 {
+        let rate = f64::from(step) * 0.5;
+        lfo_into(&shared, rate);
         shared.publish_graph();
         assert!(
             shared.adopt_program(&mut engine),

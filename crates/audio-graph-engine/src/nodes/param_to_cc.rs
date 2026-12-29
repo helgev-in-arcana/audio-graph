@@ -95,7 +95,7 @@ impl Node for ParamToCc {
         ui.horizontal(|ui| {
             ui.label("CC");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.cc).range(0..=127))
+                .add(super::widgets::bounded_drag(&mut self.cc, 0..=127))
                 .on_hover_text(match self.cc {
                     1 => "modulation wheel",
                     7 => "channel volume",
@@ -106,7 +106,7 @@ impl Node for ParamToCc {
                 .changed();
             ui.label("ch");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.channel).range(0..=15))
+                .add(super::widgets::bounded_drag(&mut self.channel, 0..=15))
                 .changed();
         });
         changed

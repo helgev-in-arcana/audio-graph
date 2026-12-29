@@ -46,10 +46,24 @@ pub struct Gate {
     pub fade_out_ms: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Gate, |node: &Gate| {
-    super::persistence::audio_channels(node.channels)?;
-    super::persistence::finite([node.threshold, node.fade_in_ms, node.fade_out_ms])
-});
+crate::nodes::persistence::impl_codec!(
+    Gate,
+    |node: &Gate| {
+        super::persistence::audio_channels(node.channels)?;
+        super::persistence::finite([node.threshold])?;
+        super::persistence::bounded("fade in (ms)", node.fade_in_ms, super::persistence::FADE_MS)?;
+        super::persistence::bounded(
+            "fade out (ms)",
+            node.fade_out_ms,
+            super::persistence::FADE_MS,
+        )
+    },
+    |node: &mut Gate| {
+        use super::persistence::{FADE_MS, clamp};
+        node.fade_in_ms = clamp(node.fade_in_ms, FADE_MS);
+        node.fade_out_ms = clamp(node.fade_out_ms, FADE_MS);
+    }
+);
 
 impl Gate {
     /// Whether the gain has any distance to travel in time, and so whether the
@@ -186,10 +200,7 @@ impl Node for Gate {
                 ui.label(label);
                 changed |= ui
                     .add(
-                        egui::DragValue::new(value)
-                            .speed(0.1)
-                            .range(0.0..=1000.0)
-                            .clamp_existing_to_range(false),
+                        super::widgets::bounded_drag(value, super::persistence::FADE_MS).speed(0.1),
                     )
                     .on_hover_text("zero switches hard, which clicks on anything loud")
                     .changed();

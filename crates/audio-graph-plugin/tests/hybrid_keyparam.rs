@@ -107,7 +107,7 @@ fn key_parameter_edits_reach_audio_and_socket_values() {
     wrapper
         .shared()
         .edit_graph_data(|graph| {
-            let constant = graph.add(NodeKind::Constant(Constant { value: -18.0 }), [0.0; 2]);
+            let constant = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0; 2]);
             connect(graph, constant, 0, param, 1);
             graph.disconnect(param, PortKey::Fixed(0));
         })
@@ -120,7 +120,7 @@ fn key_parameter_edits_reach_audio_and_socket_values() {
             .is_empty(),
         "the aliased output must not use the preceding program's register map"
     );
-    heard(&mut wrapper, &mut daw, param, -18.0);
+    heard(&mut wrapper, &mut daw, param, 0.25);
     wrapper.deactivate();
 }
 

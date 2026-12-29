@@ -20,7 +20,7 @@ mod stages;
 pub use resolve::CompileEnv;
 use resolve::ResolvedGraph;
 
-pub(crate) use cx::{AudioCx, DeclareCx, MAX_GATED_OUTPUTS, ParamCx};
+pub(crate) use cx::{AudioCx, DeclareCx, ParamCx};
 pub(crate) use notes::NoteCx;
 
 use crate::graph::{Graph, LineId, NodeId};
@@ -81,14 +81,14 @@ impl std::fmt::Display for CompileError {
                 write!(
                     f,
                     "node {node} names slot {}, which does not exist",
-                    slot + 1
+                    *slot as u128 + 1
                 )
             }
             CompileError::TypeMismatch { node, port } => {
                 write!(
                     f,
                     "input {} of node {node} is fed something of another type",
-                    port + 1
+                    u16::from(*port) + 1
                 )
             }
             CompileError::DuplicateDelayWrite { line } => {
@@ -356,6 +356,24 @@ mod tests {
     use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
     const SLOTS: usize = 32;
+
+    /// One-based diagnostics remain printable at the last addressable input and slot.
+    #[test]
+    fn diagnostics_widen_before_numbering_from_one() {
+        let port = CompileError::TypeMismatch {
+            node: 1,
+            port: u8::MAX,
+        };
+        assert!(port.to_string().starts_with("input 256 "));
+        let slot = CompileError::BadSlot {
+            node: 1,
+            slot: usize::MAX,
+        };
+        assert!(
+            slot.to_string()
+                .contains(&format!("slot {},", usize::MAX as u128 + 1))
+        );
+    }
 
     /// Somewhere for a parameter chain to go.
     ///

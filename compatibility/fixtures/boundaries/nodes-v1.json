@@ -1,14 +1,17 @@
 {
   "data_version": 1,
   "row_counts": [
-    { "uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7", "path": "/rows", "accepted": [1, 9, 128] },
-    { "uuid": "9353fde1-402d-4147-88dd-33e2031ad4df", "path": "/cases", "accepted": [0, 254] },
-    { "uuid": "de870b7f-c040-4aca-92d5-de5df26feab8", "path": "/rows", "accepted": [0, 255] },
-    { "uuid": "51b9554b-4d1a-49de-ad0e-0c138a67fbad", "path": "/rows", "accepted": [0, 128] },
-    { "uuid": "473a615e-4d3c-41df-ad8d-34b029cb502e", "path": "/bands", "accepted": [0, 255] },
+    { "uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7", "path": "/rows", "accepted": [1, 8] },
+    { "uuid": "9353fde1-402d-4147-88dd-33e2031ad4df", "path": "/cases", "accepted": [0, 7] },
+    { "uuid": "de870b7f-c040-4aca-92d5-de5df26feab8", "path": "/rows", "accepted": [1, 8] },
+    { "uuid": "51b9554b-4d1a-49de-ad0e-0c138a67fbad", "path": "/rows", "accepted": [1, 8] },
+    { "uuid": "473a615e-4d3c-41df-ad8d-34b029cb502e", "path": "/bands", "accepted": [0, 7] },
     { "uuid": "f70ca1ea-6c16-4e35-bc24-34903f3fdcea", "path": "/inputs", "accepted": [2, 8] },
-    { "uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee", "path": "/keys/rows", "accepted": [0, 8] },
-    { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/keys/rows", "accepted": [0, 8] }
+    { "uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee", "path": "/keys/rows", "accepted": [1, 8] },
+    { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/keys/rows", "accepted": [1, 8] },
+    { "uuid": "f5ed9da2-f42d-4740-bf94-9a6b311d83e1", "path": "/keys", "accepted": [0, 8] },
+    { "uuid": "6da99656-3f47-4a68-87a0-7eccdcf009e5", "path": "/channels", "accepted": [0, 8] },
+    { "uuid": "6da99656-3f47-4a68-87a0-7eccdcf009e5", "path": "/controllers", "accepted": [0, 8] }
   ],
   "field_values": [
     { "uuid": "70a58625-7a69-4a10-a3c4-43e42a66961f", "path": "/channels", "accepted": [1, 2] },
@@ -19,8 +22,21 @@
     { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/channels", "accepted": [1, 2] },
     { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/ty/Audio/channels", "accepted": [1, 2] },
     { "uuid": "cf14e529-35a0-4460-b5a2-a5d074076090", "path": "/ty/Audio/channels", "accepted": [1, 2] },
-    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/max_time", "accepted": [-1.0, 0.0, 15.0] },
-    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/time", "accepted": [-1.0, 0.0, 15.0] },
-    { "uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae", "path": "/seconds", "accepted": [-1.0, 0.0, 90.0] }
+    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/max_time", "accepted": [0.01, 2.0] },
+    { "uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d", "path": "/time", "accepted": [0.00001, 2.0] },
+    { "uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae", "path": "/seconds", "accepted": [0.0, 60.0] },
+    { "uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7", "path": "/rows/0/gain", "accepted": [-100.0, 20.0] },
+    { "uuid": "5db6c8cb-f6c9-4709-b401-49a435b2f8d5", "path": "/value", "accepted": [0.0, 1.0] },
+    { "uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733", "path": "/rate", "accepted": [{"Hz":0.0}, {"Hz":40.0}] },
+    { "uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733", "path": "/phase", "accepted": [0.0, 1.0] },
+    { "uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733", "path": "/depth", "accepted": [-1.0, 1.0] },
+    { "uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733", "path": "/offset", "accepted": [-1.0, 1.0] },
+    { "uuid": "1a66f39b-b42f-41f9-a56e-e2dcb49f9515", "path": "/attack", "accepted": [0.0, 1.0] },
+    { "uuid": "1a66f39b-b42f-41f9-a56e-e2dcb49f9515", "path": "/release", "accepted": [0.0, 4.0] },
+    { "uuid": "1fd8ed7d-26de-465e-af4c-bcd5b15c34f6", "path": "/fade_out_ms", "accepted": [0.0, 1000.0] },
+    { "uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0", "path": "/fade_in_ms", "accepted": [0.0, 1000.0] },
+    { "uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee", "path": "/keys/share", "accepted": [{"first":0,"second":16}, {"first":16,"second":0}] },
+    { "uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae", "path": "/beats/num", "accepted": [1, 64] },
+    { "uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae", "path": "/beats/den", "accepted": [1, 2, 4, 8, 16, 32, 64] }
   ]
 }

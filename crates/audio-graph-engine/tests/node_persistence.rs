@@ -325,7 +325,7 @@ fn midi_selectors_accept_the_last_valid_value_and_reject_the_next() {
         (CcIn::TYPE_ID, "/cc", 127),
         (ParamToCc::TYPE_ID, "/channel", 15),
         (ParamToCc::TYPE_ID, "/cc", 127),
-        (KeySplit::TYPE_ID, "/bands/0/high", 127),
+        (KeySplit::TYPE_ID, "/bands/0/high", 126),
         (KeySwitch::TYPE_ID, "/rows/0/key", 127),
         (KeyParam::TYPE_ID, "/rows/0/key", 127),
         (NoteMute::TYPE_ID, "/keys/0", 127),
@@ -362,6 +362,9 @@ fn resize_saved_rows(record: &mut NodeData, field: &str, count: usize) {
                 row = json!(row_id);
             } else if has_row_ids {
                 row["id"] = json!(row_id);
+                if field == "/bands" {
+                    row["high"] = json!(127usize.saturating_sub(row_id));
+                }
             }
             row
         })
@@ -431,26 +434,32 @@ fn published_node_boundaries_remain_readable() {
     for case in cases.field_values {
         for value in case.accepted {
             let mut record = original(case.uuid);
+            if case.path == "/max_time" {
+                record.data["time"] = value.clone();
+            }
             *record.data.pointer_mut(&case.path).unwrap() = value;
             check(record, &case.path);
         }
     }
 }
 
-/// Saved rows may exceed editor limits but cannot exceed the addresses or runtime storage they require.
+/// The row ranges the editor offers are exactly those a project can open.
 #[test]
-fn dynamic_rows_use_their_signal_domain_bounds() {
+fn saved_rows_match_the_editor() {
     for (id, field, min, max) in [
-        (Mix::TYPE_ID, "/rows", 1, 128),
-        (Switch::TYPE_ID, "/cases", 0, 254),
-        (KeyParam::TYPE_ID, "/rows", 0, 255),
-        (KeySwitch::TYPE_ID, "/rows", 0, 128),
-        (KeySplit::TYPE_ID, "/bands", 0, 255),
+        (Mix::TYPE_ID, "/rows", 1, 8),
+        (Switch::TYPE_ID, "/cases", 0, 7),
+        (KeyParam::TYPE_ID, "/rows", 1, 8),
+        (KeySwitch::TYPE_ID, "/rows", 1, 8),
+        (KeySplit::TYPE_ID, "/bands", 0, 7),
         (NoteMerge::TYPE_ID, "/inputs", 2, 8),
-        (MidiTremolo::TYPE_ID, "/keys/rows", 0, 8),
-        (AudioTremolo::TYPE_ID, "/keys/rows", 0, 8),
+        (MidiTremolo::TYPE_ID, "/keys/rows", 1, 8),
+        (AudioTremolo::TYPE_ID, "/keys/rows", 1, 8),
+        (NoteMute::TYPE_ID, "/keys", 0, 8),
+        (NoteFilter::TYPE_ID, "/channels", 0, 8),
+        (NoteFilter::TYPE_ID, "/controllers", 0, 8),
     ] {
-        for count in [0, 1, min, max, max + 1] {
+        for count in [0, 1, min, max, max + 1, 128, 254, 255] {
             let mut record = beta_payload(id);
             resize_saved_rows(&mut record, field, count);
             assert_eq!(
@@ -462,13 +471,102 @@ fn dynamic_rows_use_their_signal_domain_bounds() {
     }
 }
 
-/// Gain outside the slider range remains valid as long as a sample can represent the linear amplitude.
+/// A queued row addition cannot exceed the limit even if the button was still visible.
 #[test]
-fn mix_gains_are_limited_by_representation_instead_of_slider_range() {
-    for (gain, valid) in [(80.0, true), (-1000.0, true), (10_000.0, false)] {
+fn row_additions_stop_at_the_persistent_limit() {
+    for (id, field, inputs, max) in [
+        (Mix::TYPE_ID, "/rows", true, 8),
+        (Switch::TYPE_ID, "/cases", true, 7),
+        (KeyParam::TYPE_ID, "/rows", true, 8),
+        (KeySwitch::TYPE_ID, "/rows", false, 8),
+        (KeySplit::TYPE_ID, "/bands", false, 7),
+        (NoteMerge::TYPE_ID, "/inputs", true, 8),
+    ] {
+        let mut saved = beta_payload(id);
+        resize_saved_rows(&mut saved, field, max - 1);
+        let mut node = decode_node_data(saved).unwrap();
+        for _ in 0..2 {
+            if inputs {
+                node.add_input();
+            } else {
+                node.add_output();
+            }
+            let saved = encode_node_data(&node).unwrap();
+            assert_eq!(
+                saved.data.pointer(field).unwrap().as_array().unwrap().len(),
+                max
+            );
+            assert_eq!(decode_node_data(saved).unwrap(), node);
+        }
+        #[cfg(feature = "ui")]
+        assert!(node.add_input_label().is_none() && node.add_output_label().is_none());
+    }
+}
+
+/// A repair is a proposal that changes only invalid values and yields a valid, saveable node.
+#[test]
+fn repairs_bound_known_settings_without_changing_other_fields() {
+    for (id, path, invalid, fixed) in [
+        (Mix::TYPE_ID, "/rows/0/gain", 80.0, 20.0),
+        (Mix::TYPE_ID, "/rows/0/gain", -1000.0, -100.0),
+        (Constant::TYPE_ID, "/value", -0.1, 0.0),
+        (Constant::TYPE_ID, "/value", 1.1, 1.0),
+        (EnvelopeFollower::TYPE_ID, "/attack", 1.1, 1.0),
+        (EnvelopeFollower::TYPE_ID, "/release", 4.1, 4.0),
+        (Gate::TYPE_ID, "/fade_out_ms", -0.1, 0.0),
+        (AudioTremolo::TYPE_ID, "/fade_in_ms", 1500.0, 1000.0),
+        (Lfo::TYPE_ID, "/phase", -0.1, 0.0),
+        (Lfo::TYPE_ID, "/depth", 1.1, 1.0),
+        (Lfo::TYPE_ID, "/offset", -1.1, -1.0),
+        (DelayRead::TYPE_ID, "/max_time", 15.0, 2.0),
+        (DelayRead::TYPE_ID, "/time", 15.0, 2.0),
+        (MidiDelay::TYPE_ID, "/seconds", -1.0, 0.0),
+        (MidiDelay::TYPE_ID, "/seconds", 90.0, 60.0),
+    ] {
+        let mut record = beta_payload(id);
+        *record.data.pointer_mut(path).unwrap() = json!(invalid);
+        assert!(decode_node_data(record.clone()).is_err());
+        let change = repair_node_settings(&record).unwrap();
+        assert_eq!(record.data.pointer(path), Some(&json!(invalid)));
+        *record.data.pointer_mut(path).unwrap() = json!(fixed);
+        assert_eq!(change, record);
+        assert!(repair_node_settings(&change).is_none());
+        assert_eq!(
+            encode_node_data(&decode_node_data(change).unwrap()).unwrap(),
+            record
+        );
+    }
+}
+
+/// A boundary change cannot silently reorder bands, rewrite beat units, or choose a host-dependent minimum.
+#[test]
+fn repairs_do_not_guess_missing_semantics() {
+    for (id, path, invalid) in [
+        (DelayRead::TYPE_ID, "/time", json!(0.0)),
+        (DelayRead::TYPE_ID, "/time", json!(-1.0)),
+        (
+            MidiTremolo::TYPE_ID,
+            "/keys/share",
+            json!({"first":0,"second":0}),
+        ),
+        (AudioTremolo::TYPE_ID, "/keys/share/first", json!(17)),
+        (AudioTremolo::TYPE_ID, "/keys/rows/0/step/den", json!(3)),
+        (Lfo::TYPE_ID, "/rate/Beats/num", json!(0)),
+        (MidiDelay::TYPE_ID, "/beats/num", json!(65)),
+        (MidiDelay::TYPE_ID, "/beats/den", json!(0)),
+        (KeySplit::TYPE_ID, "/bands/1/high", json!(64)),
+        (KeySplit::TYPE_ID, "/bands/1/high", json!(80)),
+    ] {
+        let mut record = beta_payload(id);
+        *record.data.pointer_mut(path).unwrap() = invalid;
+        assert!(decode_node_data(record.clone()).is_err(), "{id} {path}");
+        assert!(repair_node_settings(&record).is_none());
+    }
+    for version in [0, 2] {
         let mut record = beta_payload(Mix::TYPE_ID);
-        record.data["rows"][0]["gain"] = json!(gain);
-        assert_eq!(decode_node_data(record).is_ok(), valid);
+        record.data_version = version;
+        record.data["rows"][0]["gain"] = json!(80.0);
+        assert!(repair_node_settings(&record).is_none());
     }
 }
 

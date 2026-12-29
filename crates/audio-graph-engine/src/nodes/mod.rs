@@ -827,7 +827,7 @@ mod tests {
     use super::*;
     use crate::port::{PortType, Remove};
 
-    /// Outputless catalogue nodes run without a downstream reader, except for a router with no destinations.
+    /// Outputless catalogue nodes run without a downstream reader.
     #[test]
     fn every_catalogue_sink_is_a_compilation_root() {
         use std::collections::BTreeSet;
@@ -846,17 +846,6 @@ mod tests {
         kinds.push(NodeKind::Plugin(Plugin {
             ports: PluginPorts::default(),
         }));
-        kinds.push(NodeKind::KeySwitch(KeySwitch::new(
-            KeySwitchMode::Select,
-            [],
-            false,
-        )));
-        kinds.push(NodeKind::KeyParam(KeyParam::new(
-            KeyParamMode::Select,
-            [],
-            false,
-        )));
-
         let mut seen = BTreeSet::new();
         for kind in kinds {
             let id = match &kind {
@@ -864,12 +853,7 @@ mod tests {
                 _ => crate::encode_node_data(&kind).unwrap().type_uuid,
             };
             seen.insert(id);
-            let empty_router =
-                matches!(&kind, NodeKind::KeySwitch(switch) if switch.rows.is_empty());
-            let outputless = kind.output_ports().is_empty();
-            if empty_router {
-                assert!(outputless && !kind.is_sink());
-            } else if outputless {
+            if kind.output_ports().is_empty() {
                 assert!(kind.is_sink(), "{} has no execution root", kind.title());
             } else if matches!(kind, NodeKind::Plugin(_)) {
                 assert!(!kind.is_sink());
@@ -887,11 +871,24 @@ mod tests {
         );
     }
 
-    /// Drawing the delay controls must preserve saved values outside their drag ranges.
+    /// An empty selector cannot be saved or cause an upstream chain to run on its own.
+    #[test]
+    fn empty_selectors_are_neither_persistent_nor_roots() {
+        let switch = NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Select, [], false));
+        let param = NodeKind::KeyParam(KeyParam::new(KeyParamMode::Select, [], false));
+        assert!(switch.output_ports().is_empty());
+        assert!(!param.output_ports().is_empty());
+        for selector in [switch, param] {
+            assert!(!selector.is_sink());
+            assert!(crate::encode_node_data(&selector).is_err());
+        }
+    }
+
+    /// A changed sample rate can put a valid manual time below the current processing floor.
     #[test]
     fn viewing_delay_settings_preserves_their_saved_times() {
         let mut midi = MidiDelay {
-            seconds: -1.0,
+            seconds: 60.0,
             beats: Beats::new(1, 1),
             sync: false,
         };
@@ -912,7 +909,7 @@ mod tests {
             learning: None,
             actions: Vec::new(),
         };
-        for (max_time, time) in [(15.0, -1.0), (-1.0, 0.25)] {
+        for (max_time, time) in [(0.01, 0.00001), (2.0, 2.0)] {
             let mut read = DelayRead {
                 line: 0,
                 ty: PortType::STEREO,
@@ -926,7 +923,7 @@ mod tests {
             });
             assert_eq!(
                 (read.max_time, read.time, midi.seconds),
-                (max_time, time, -1.0)
+                (max_time, time, 60.0)
             );
         }
     }

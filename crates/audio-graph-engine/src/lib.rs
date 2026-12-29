@@ -47,7 +47,9 @@ pub use ir::{
     Program, ProgramPublisher, QUANTUM_CHOICES, RateSpec, Reg, UnresolvedLink, UnresolvedReason,
     Waveform,
 };
-pub use nodes::persistence::{builtin_node_types, decode_node_data, encode_node_data};
+pub use nodes::persistence::{
+    builtin_node_types, decode_node_data, encode_node_data, repair_node_settings,
+};
 pub use nodes::{
     AudioIn, AudioMath, AudioOut, AudioTremolo, Beats, CcIn, Constant, DelayRead, DelayWrite,
     EnvelopeFollower, FilterMode, Gate, KeyParam, KeyParamMode, KeySplit, KeySwitch, KeySwitchMode,

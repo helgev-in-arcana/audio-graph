@@ -44,6 +44,13 @@ impl Beats {
         }
     }
 
+    pub(super) fn validate(self) -> Result<(), String> {
+        if !(1..=Self::MAX_NUM).contains(&self.num) || !Self::DENOMINATORS.contains(&self.den) {
+            return Err(format!("invalid beat fraction {}/{}", self.num, self.den));
+        }
+        Ok(())
+    }
+
     /// How many beats this is.
     pub fn value(self) -> f64 {
         let straight = f64::from(self.num) / f64::from(self.den.max(1));

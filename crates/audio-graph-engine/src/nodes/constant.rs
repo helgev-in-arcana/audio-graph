@@ -15,9 +15,13 @@ pub struct Constant {
     pub value: f64,
 }
 
-crate::nodes::persistence::impl_codec!(Constant, |node: &Constant| {
-    super::persistence::finite([node.value])
-});
+const VALUE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
+crate::nodes::persistence::impl_codec!(
+    Constant,
+    |node: &Constant| super::persistence::bounded("constant", node.value, VALUE),
+    |node: &mut Constant| node.value = super::persistence::clamp(node.value, VALUE),
+);
 
 impl Constant {
     pub const TYPE_ID: crate::NodeTypeId =
@@ -51,8 +55,7 @@ impl Node for Constant {
 
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        ui.add(egui::Slider::new(&mut self.value, 0.0..=1.0))
-            .changed()
+        ui.add(egui::Slider::new(&mut self.value, VALUE)).changed()
     }
 }
 
