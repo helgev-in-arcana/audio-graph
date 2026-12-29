@@ -92,10 +92,9 @@ flows. These APIs are intended for workspace use and are not yet stable.
 
 ## Tests
 
-From the repository root, build the native fixtures before running the tests:
+Run the tests from the repository root. Cargo builds the native fixtures automatically.
 
 ```sh
-cargo build --workspace --locked
 cargo test -p plugin-host --locked
 ```
 

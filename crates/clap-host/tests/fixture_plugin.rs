@@ -819,36 +819,9 @@ fn the_host_polls_the_descriptors_a_plugin_registers() {
     );
 }
 
-/// Where `cargo` put the fixture's shared library.
-///
-/// A `.clap` on Windows and Linux *is* the shared library, so the artifact is
-/// loadable as it stands and nothing has to be copied or renamed.
-///
-/// **Panics rather than skipping when it is missing:** cargo does not build another
-/// package's `cdylib` on its own.
 pub fn fixture_path() -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary has a path");
-    // .../target/<profile>/deps/<test>.exe
-    let build_dir = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("the test binary is two levels below the build directory");
-    let names = [
-        "clap_test_plugin.dll",
-        "libclap_test_plugin.so",
-        "libclap_test_plugin.dylib",
-    ];
-    names
-        .iter()
-        .map(|n| build_dir.join(n))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "clap-test-plugin is not in {}.\n\
-                 Run `cargo build --workspace` before `cargo test --workspace`.",
-                build_dir.display()
-            )
-        })
+    use plugin_test_support::{CLAP, library};
+    library(CLAP)
 }
 
 #[test]

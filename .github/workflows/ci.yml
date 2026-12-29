@@ -100,27 +100,20 @@ jobs:
           key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # CLAP and VST3 host tests load their fixture cdylibs. cargo will not build
-      # another package's cdylib on its own, so it is built once before the
-      # tests run.
-      #
-      # `--locked` belongs on this call and no other: once it passes, Cargo.lock
-      # already agrees with the resolved graph, so nothing later in the run can
-      # rewrite it. One word, and a lock that has come loose is found while the
-      # pull request is open rather than at the tag.
-      - name: Build the test fixtures
-        run: cargo build --workspace --locked
-
+      # Run tests first so a separate build cannot mask missing fixture dependencies.
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # The Linux window tests open real X windows, so the runner needs an X
       # server. Running them under Xvfb is what keeps "not one test in CI opens
       # a window" from being true of Linux.
       - name: Test (under an X server)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --workspace
+        run: xvfb-run -a cargo test --workspace --locked
+
+      - name: Build without test dependencies
+        run: cargo build --workspace --locked
 
       # Whether this crate still stands without the editor is not something
       # the run above can answer: `audio-graph-plugin` pulls it in with

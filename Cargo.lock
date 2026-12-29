@@ -125,6 +125,7 @@ dependencies = [
  "audio-graph-settings",
  "baseview",
  "clap-sys",
+ "clap-test-plugin",
  "dotenvy",
  "egui",
  "log",
@@ -135,10 +136,12 @@ dependencies = [
  "plugin-host",
  "plugin-module",
  "plugin-scan",
+ "plugin-test-support",
  "raw-window-handle",
  "serde",
  "serde_json",
  "subhost-adapter",
+ "vst3-test-plugin",
 ]
 
 [[package]]
@@ -351,10 +354,12 @@ name = "clap-host"
 version = "0.2.0"
 dependencies = [
  "clap-sys",
+ "clap-test-plugin",
  "host-window",
  "log",
  "plugin-host-api",
  "plugin-module",
+ "plugin-test-support",
 ]
 
 [[package]]
@@ -915,10 +920,13 @@ name = "host-cli"
 version = "0.2.0"
 dependencies = [
  "audio-graph-engine",
+ "audio-graph-plugin",
  "audio-graph-settings",
+ "clap-test-plugin",
  "libc",
  "plugin-host",
  "plugin-scan",
+ "plugin-test-support",
  "serde_json",
  "subhost-adapter",
 ]
@@ -1745,6 +1753,7 @@ dependencies = [
  "host-window",
  "log",
  "plugin-host-api",
+ "plugin-test-support",
  "serde",
  "serde_json",
  "vst3-host",
@@ -1773,9 +1782,14 @@ dependencies = [
  "log",
  "plugin-host",
  "plugin-module",
+ "plugin-test-support",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "plugin-test-support"
+version = "0.2.0"
 
 [[package]]
 name = "polling"
@@ -2126,8 +2140,10 @@ dependencies = [
 name = "subhost-adapter"
 version = "0.2.0"
 dependencies = [
+ "clap-test-plugin",
  "log",
  "plugin-host",
+ "plugin-test-support",
  "serde",
  "serde_json",
 ]
@@ -2472,9 +2488,11 @@ dependencies = [
  "log",
  "plugin-host-api",
  "plugin-module",
+ "plugin-test-support",
  "serde",
  "serde_json",
  "vst3",
+ "vst3-test-plugin",
  "windows-sys 0.61.2",
 ]
 

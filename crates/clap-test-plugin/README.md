@@ -28,8 +28,8 @@ A deterministic CLAP plugin, built as a `cdylib`, so that `clap-host` and
 - **The fixture must exist for the tests to mean anything.** Its absence is a
   panic, not a skip: a green run with the fixture missing would be a green run
   that proved nothing.
-- **Cargo does not build another package's `cdylib` on its own.** Run
-  `cargo build --workspace --locked` before `cargo test --workspace --locked`.
+- **The fixture is a dev-dependency.** `cargo test` builds the `rlib` and
+  `cdylib` together. Tests locate the native library beside the test executable.
 
 The fixture also exposes controls for metadata changes, event-capacity failures,
 callbacks, and native resource lifetime. Tests in `clap-host`, `plugin-host`,

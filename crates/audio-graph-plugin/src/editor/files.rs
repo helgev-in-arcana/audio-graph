@@ -635,17 +635,10 @@ mod tests {
     #[test]
     fn export_reports_which_child_used_the_last_capture() {
         use plugin_host::ParamId;
-        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        use plugin_test_support::{CLAP, copy_as};
 
         let _thread = plugin_host::init_thread().unwrap();
-        let build = std::env::current_exe().unwrap();
-        let build = build.parent().unwrap().parent().unwrap();
-        let fixture = build.join("editor-export-cache.clap");
-        std::fs::copy(
-            build.join(format!("{DLL_PREFIX}clap_test_plugin{DLL_SUFFIX}")),
-            &fixture,
-        )
-        .unwrap();
+        let fixture = copy_as(CLAP, "editor-export-cache.clap");
         let wrapper = Wrapper::default();
         let shared = wrapper.shared();
         shared

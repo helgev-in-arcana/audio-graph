@@ -38,6 +38,9 @@ egui = { version = "0.36", default-features = false, features = ["default_fonts"
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+clap-test-plugin.workspace = true
+vst3-test-plugin.workspace = true
+plugin-test-support.workspace = true
 dotenvy.workspace = true
 clap-sys.workspace = true
 plugin-module.workspace = true

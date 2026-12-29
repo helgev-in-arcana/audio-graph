@@ -14,24 +14,15 @@ impl HostContext for Host {
 }
 
 fn artifact(format: Format) -> PathBuf {
-    let executable = std::env::current_exe().unwrap();
-    let directory = executable.parent().unwrap().parent().unwrap();
-    let source = [
-        "audio_graph_plugin.dll",
-        "libaudio_graph_plugin.so",
-        "libaudio_graph_plugin.dylib",
-    ]
-    .into_iter()
-    .map(|name| directory.join(name))
-    .find(|path| path.is_file())
-    .expect("build audio-graph-plugin before inspecting its exported contract");
-    let target = directory.join(format!(
-        "exported-contract-{}.{}",
-        std::process::id(),
-        format.extension()
-    ));
-    std::fs::copy(source, &target).unwrap();
-    target
+    use plugin_test_support::{WRAPPER, copy_as};
+    copy_as(
+        WRAPPER,
+        format!(
+            "exported-contract-{}.{}",
+            std::process::id(),
+            format.extension()
+        ),
+    )
 }
 
 fn clap_buses(path: &std::path::Path, id: &str) -> (Vec<Value>, Vec<Value>) {

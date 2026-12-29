@@ -195,30 +195,22 @@ mod tests {
     /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
     #[test]
     fn the_reference_writer_loads_and_plays_through_both_formats() {
+        use plugin_test_support::{CLAP, WRAPPER, copy_as};
         let _thread = plugin_host::init_thread().unwrap();
-        let executable = std::env::current_exe().unwrap();
-        let directory = executable.parent().unwrap().parent().unwrap();
-        let native = |stem: &str| {
-            [
-                format!("{stem}.dll"),
-                format!("lib{stem}.so"),
-                format!("lib{stem}.dylib"),
-            ]
-            .into_iter()
-            .map(|name| directory.join(name))
-            .find(|path| path.is_file())
-            .unwrap_or_else(|| panic!("build {stem} before running the native writer test"))
-        };
-        let child = directory.join(format!("cli-contract-child-{}.clap", std::process::id()));
-        std::fs::copy(native("clap_test_plugin"), &child).unwrap();
+        let child = copy_as(
+            CLAP,
+            format!("cli-contract-child-{}.clap", std::process::id()),
+        );
         let (reference, ports) = describe(child.to_str().unwrap()).unwrap();
         for format in [Format::Clap, Format::Vst3] {
-            let path = directory.join(format!(
-                "cli-contract-wrapper-{}.{}",
-                std::process::id(),
-                format.extension()
-            ));
-            std::fs::copy(native("audio_graph_plugin"), &path).unwrap();
+            let path = copy_as(
+                WRAPPER,
+                format!(
+                    "cli-contract-wrapper-{}.{}",
+                    std::process::id(),
+                    format.extension()
+                ),
+            );
             let class = plugin_host::scan_module(&path)
                 .unwrap()
                 .into_iter()

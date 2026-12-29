@@ -137,14 +137,16 @@ cargo run -p host-cli -- <コマンド> <引数...>
 
 ホストの試験には [CLAP fixture](../crates/clap-test-plugin/README.md) と
 [VST3 fixture](../crates/vst3-test-plugin/README.md) を使います。
-別パッケージのcdylibを先に用意するため、workspaceをビルドしてからテストします。
+各クレートが必要なテスト用プラグインを `dev-dependencies` に指定しているため、
+リポジトリ直下で `cargo test` を実行するだけで、プラグインのビルドから試験まで行えます。
+[plugin-test-support](../crates/plugin-test-support/src/lib.rs) がテスト実行ファイルと同じディレクトリから
+動的ライブラリを探します。形式を拡張子で判定する試験では、専用の名前でコピーしてから読み込みます。
 
 ```sh
-cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test -p audio-graph-engine --locked
 ```
 
 最後の試験はUIを有効にしないエンジン構成の確認です。workspace全体ではfeatureが統合されるため、別途実行します。
-Linuxのウィンドウ試験にはXサーバーが必要で、CIでは `xvfb-run -a cargo test --workspace` を使います。
+Linuxのウィンドウ試験にはXサーバーが必要で、CIでは `xvfb-run -a cargo test --workspace --locked` を使います。
 任意のインストール済みプラグインを使う試験は [`.env.example`](../.env.example) の明示的なパス指定に従います。

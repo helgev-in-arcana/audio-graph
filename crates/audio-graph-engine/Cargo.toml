@@ -8,7 +8,7 @@ readme = "README.md"
 [features]
 # The editor half of a node: its controls, and what the add-node menu offers.
 # Only the wrapper turns this on -- the CLI and the adapter link this crate with
-# no egui in the tree at all, which `cargo tree -p host-cli` checks.
+# no egui in the normal dependency tree (`cargo tree -p host-cli -e normal`).
 ui = ["dep:egui"]
 
 [dependencies]

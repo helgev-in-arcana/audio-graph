@@ -106,12 +106,11 @@ input. `insert_preset` and `insert_group` allocate new placement and delay IDs.
 From the repository root:
 
 ```sh
-cargo build --workspace --locked
 cargo test -p audio-graph-plugin --locked
 cargo xtask bundle audio-graph-plugin --release --locked
 ```
 
-The workspace build provides native fixtures for the integration tests. Bundling
+`cargo test` builds the native fixtures for the unit and integration tests. Bundling
 produces `target/bundled/AudioGraph.vst3` and `AudioGraph.clap`. Optional tests
 against installed plugins use [`AUDIO_GRAPH_TEST_PLUGINS`](../../.env.example).
 

@@ -49,10 +49,9 @@ CLAP's continuously advancing `steady_time`.
 
 Hosted editor support follows [host-window](../host-window/README.md#backends).
 The [deterministic CLAP fixture](../clap-test-plugin/README.md) covers audio,
-events, state, callbacks, and GUI lifetime. Build it before running the tests:
+events, state, callbacks, and GUI lifetime. Cargo builds it with the tests.
 
 ```sh
-cargo build --workspace --locked
 cargo test -p clap-host --locked
 ```
 

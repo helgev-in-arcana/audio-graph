@@ -15,23 +15,13 @@ use plugin_scan::catalogue;
 /// A busy native module retains old metadata and remains eligible for a later scan.
 #[test]
 fn busy_modules_are_not_cached_as_broken() {
-    let profile = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let source = profile.join(format!(
-        "{}clap_test_plugin{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
+    use plugin_test_support::{CLAP, library};
+    let source = library(CLAP);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = profile.join(format!("catalogue-busy-{}-{unique}", std::process::id()));
+    let dir = source.with_file_name(format!("catalogue-busy-{}-{unique}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let binary = dir.join("fixture.clap");
     std::fs::copy(source, &binary).unwrap();

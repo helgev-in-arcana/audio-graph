@@ -406,13 +406,11 @@ fn a_different_product_requires_explicit_parameter_assignment() {
 #[test]
 fn direct_and_daw_assignments_follow_their_last_owner() {
     use audio_graph_engine::{Constant, PortKey};
-    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    use plugin_test_support::{VST3, copy_as};
 
     let _thread = plugin_host::init_thread().unwrap();
     let clap = harness::fixture_as_clap("assignment-owner");
-    let vst3 = clap.with_extension("vst3");
-    let source = clap.with_file_name(format!("{DLL_PREFIX}vst3_test_plugin{DLL_SUFFIX}"));
-    std::fs::copy(source, &vst3).expect("build vst3-test-plugin before running this test");
+    let vst3 = copy_as(VST3, "assignment-owner.vst3");
     let mut wrapper = Wrapper::default();
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)

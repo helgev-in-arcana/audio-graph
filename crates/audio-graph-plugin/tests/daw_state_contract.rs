@@ -51,20 +51,11 @@ fn field(fields: std::collections::BTreeMap<String, String>) -> String {
 }
 
 fn artifact(format: Format) -> PathBuf {
-    let executable = std::env::current_exe().unwrap();
-    let directory = executable.parent().unwrap().parent().unwrap();
-    let source = [
-        "audio_graph_plugin.dll",
-        "libaudio_graph_plugin.so",
-        "libaudio_graph_plugin.dylib",
-    ]
-    .iter()
-    .map(|name| directory.join(name))
-    .find(|path| path.is_file())
-    .expect("build audio-graph-plugin before running its exported state contract");
-    let target = directory.join(format!("state-contract-outer.{}", format.extension()));
-    std::fs::copy(source, &target).unwrap();
-    target
+    use plugin_test_support::{WRAPPER, copy_as};
+    copy_as(
+        WRAPPER,
+        format!("state-contract-outer.{}", format.extension()),
+    )
 }
 
 fn pack(format: Format, document: &serde_json::Value) -> Vec<u8> {

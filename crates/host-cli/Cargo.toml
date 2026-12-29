@@ -17,3 +17,9 @@ serde_json.workspace = true
 # and nothing in std reports one.
 [target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# The writer contract test loads the wrapper through its native entry points.
+audio-graph-plugin = { path = "../audio-graph-plugin" }
+clap-test-plugin.workspace = true
+plugin-test-support.workspace = true

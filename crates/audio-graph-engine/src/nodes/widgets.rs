@@ -2,7 +2,7 @@
 //!
 //! Only compiled with the `ui` feature, which only the wrapper turns on. The CLI
 //! and the adapter link the same crate without egui in the tree at all —
-//! `cargo tree -p host-cli` is the check.
+//! `cargo tree -p host-cli -e normal` is the check.
 //!
 //! The feature exists so that a node's controls can sit in the node's own file
 //! rather than in a second `match` in the editor crate. Putting the canvas on

@@ -57,17 +57,12 @@ fn host() -> SubHost {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let build = exe.parent().unwrap().parent().unwrap();
-    let source = build.join(format!(
-        "{}clap_test_plugin{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
-    let directory = build.join("adapter-contracts").join(name);
+    use plugin_test_support::{CLAP, library};
+    let source = library(CLAP);
+    let directory = source.with_file_name("adapter-contracts").join(name);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("fixture.clap");
-    std::fs::copy(source, &path).expect("build clap-test-plugin before running contract tests");
+    std::fs::copy(source, &path).expect("copy the CLAP fixture");
     path
 }
 
