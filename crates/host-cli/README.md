@@ -30,6 +30,11 @@ and restores — is exercised from here without a DAW in the loop.
 
 ## Invariants
 
+- The diagnostic writer constructs the document envelope independently and
+  resolves saved links and slot bindings by placement UUID. It creates test
+  patches with empty bindings and no child state. Use the plugin's export
+  command to preserve a live project.
+
 - **The sweep probes each module in a child process.** A third-party plugin that
   corrupts its own heap on teardown would otherwise take the whole sweep with
   it, and losing the results for the other fifty is not an acceptable way to

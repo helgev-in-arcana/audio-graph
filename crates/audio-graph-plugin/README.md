@@ -43,6 +43,11 @@ and resets child processing without replacing the patch. The graph toolbar has
 a separate `Reset` that restores the default graph, while `Clear` makes it empty.
 Graph replacement and loading a saved document are main-thread operations.
 
+The graph and standalone node exports use `Document::encode` and `Document::encode_node`.
+Use `Document::from_bytes` and `NodePreset::from_bytes` for external input, including
+empty or non-UTF-8 files. A failed read returns a `Recovery` with the untouched
+input. `insert_preset` and `insert_group` allocate new placement and delay IDs.
+
 ## Not this crate's job
 
 - **Hosting mechanics.** Native loading, runtime parameter targets, latency and
@@ -72,15 +77,24 @@ Graph replacement and loading a saved document are main-thread operations.
   retry it using matching catalogue entries. Connections whose ports are
   temporarily unavailable remain pending until the ports return or the user
   explicitly discards them.
-- **An unreadable document remains intact.** A document that cannot be decoded
-  is retained, playback is silent, and the editor offers an explicit new-graph
-  action. Loading a readable preset also resumes normal operation.
+- **A replacement is provisional until it can run.** The candidate document
+  and native processors have to agree before publication. Failure restores
+  the previous occupant and its last runnable routing. A parameter row owned
+  by a different product keeps its wire outside the executable graph until
+  reassigned or reunited with its owner.
+- **An unreadable document remains intact.** Playback is silent during recovery.
+  The editor offers exact copies of the source and identifiable records. A repair,
+  reset or removal takes effect only after confirmation and validation of the
+  whole candidate. A new host delivery invalidates old recovery actions.
 - **Unsupported data is never silently normalized.** Unknown type UUIDs,
   future document or node versions, duplicate JSON keys and unknown fields retain
   the original document without editing, compilation or child loading.
 - **A successful native snapshot updates an existing document.** Missing or
   failed children keep their last state. Snapshot application checks document
   epoch/revision and native instance identity before updating a whole batch.
+  External exports refresh the fallback state while leaving the DAW's
+  committed cache alone. Using a fallback requires consent and identifies
+  the affected child in the export panel.
 - **Save capture respects the native owner thread.** Native CLAP/VST3 save
   callbacks capture current child state; non-owner and reentrant calls use the
   committed cache. A newly received preset takes precedence over older capture.

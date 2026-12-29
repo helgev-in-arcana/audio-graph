@@ -135,6 +135,14 @@ adapts host buffers and binds the sub-plugin processors.
 
 ### Some state has to survive a program swap
 
+Each placement has a persistent `NodeInstanceId` and a local `NodeId` for the
+active document. A delay ring follows the combination of `DelayLineId` and
+its writer for as long as that pairing stays in consecutive publications.
+Moving a writer away and back breaks continuity even if the audio thread
+skips the intermediate program. A read with no writer has no ring and returns
+zero. A writer with no input advances the shared ring with zeros so every
+tap can finish its tail. The sample loop uses compact indices.
+
 Recompiling happens on every drag of every control. State that represents where
 a running process *is* — LFO phases, delay ring contents, latch registers, the
 current note expression values — is carried across the swap rather than reset. An
