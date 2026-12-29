@@ -1,3 +1,6 @@
+use audio_graph_engine::NodeId;
+use std::collections::BTreeMap;
+
 /// Independent error conditions in the current document, each retaining only its latest message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSource {
@@ -14,6 +17,8 @@ pub enum ErrorSource {
 #[derive(Default)]
 pub(crate) struct Notifications {
     messages: [Option<String>; 5],
+    // Children can recover independently while a document save error is still active.
+    unavailable: BTreeMap<NodeId, String>,
 }
 
 impl Notifications {
@@ -26,14 +31,38 @@ impl Notifications {
 
     pub fn clear(&mut self, source: ErrorSource) {
         self.messages[source as usize] = None;
+        if source == ErrorSource::State {
+            self.unavailable.clear();
+        }
     }
 
-    pub fn message(&self, source: ErrorSource) -> Option<&str> {
-        self.messages[source as usize].as_deref()
+    pub fn child_unavailable(&mut self, node: NodeId, reason: String) {
+        self.unavailable.insert(node, reason);
+    }
+
+    pub fn clear_child(&mut self, node: NodeId) {
+        self.unavailable.remove(&node);
+    }
+
+    pub fn message(&self, source: ErrorSource) -> Option<String> {
+        let mut message = self.messages[source as usize].clone();
+        if source == ErrorSource::State {
+            for reason in self.unavailable.values() {
+                if let Some(text) = &mut message {
+                    text.push_str("; ");
+                }
+                message.get_or_insert_default().push_str(reason);
+            }
+        }
+        message
     }
 
     pub fn messages(&self) -> impl Iterator<Item = &str> {
-        self.messages.iter().filter_map(Option::as_deref)
+        self.messages
+            .iter()
+            .flatten()
+            .chain(self.unavailable.values())
+            .map(String::as_str)
     }
 }
 

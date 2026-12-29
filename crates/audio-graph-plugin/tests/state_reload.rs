@@ -1,7 +1,7 @@
 mod harness;
 mod support;
 use audio_graph_engine::{CompileEnv, NodeId, NodeKind, Plugin};
-use audio_graph_plugin::{Document, GraphEdit, Wrapper, WrapperKind, WrapperState};
+use audio_graph_plugin::{Document, ErrorSource, GraphEdit, Wrapper, WrapperKind, WrapperState};
 use harness::{Block, Daw, LIVE, fixture_as_clap, fx_layout};
 
 fn prepared(name: &str) -> (Wrapper, NodeId, std::path::PathBuf) {
@@ -162,6 +162,7 @@ fn a_moved_plugin_comes_back_after_a_scan() {
         path.with_extension("gone").display().to_string().into();
     reload(&mut wrapper, &state);
     assert!(wrapper.shared().child_instances().is_empty());
+    assert!(wrapper.shared().error_message(ErrorSource::State).is_some());
     let epoch = wrapper.shared().document_generation();
     let classes = plugin_host::scan_module(&path)
         .unwrap()
@@ -181,12 +182,41 @@ fn a_moved_plugin_comes_back_after_a_scan() {
         error: None,
     }];
     assert_eq!(wrapper.shared().find_missing_children(&known), Ok(1));
+    assert_eq!(wrapper.shared().error_message(ErrorSource::State), None);
     assert_eq!(wrapper.shared().document_generation(), epoch);
     assert_eq!(wrapper.shared().child_instances()[0].0, child);
     assert_eq!(wrapper.shared().find_missing_children(&known), Ok(0));
+    assert_eq!(wrapper.shared().error_message(ErrorSource::State), None);
     let mut block = Block::silent(64);
     block.fill(0.25).process(&mut wrapper, &mut Daw::playing());
     assert!(block.peak() > 0.0);
+}
+
+/// Resolving one child must leave the other child's warning and an unrelated save error intact.
+#[test]
+fn missing_child_warnings_follow_their_own_node() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, a, path) = prepared("missing-notices");
+    let b = wrapper.shared().load(&path).unwrap();
+    wrapper.store_state();
+    let mut state = saved(&wrapper);
+    for (child, name) in [(a, "Child A"), (b, "Child B")] {
+        let reference = &mut record(&mut state, &wrapper, child).data["reference"];
+        reference["display_name"] = name.into();
+        reference["path_hint"] = "not-installed.clap".into();
+        reference["plugin_id"] = "absent.fixture".into();
+    }
+    reload(&mut wrapper, &state);
+    let shared = wrapper.shared();
+    let epoch = shared.document_generation();
+    let warning = || shared.error_message(ErrorSource::State).unwrap();
+    assert!(warning().contains("Child A") && warning().contains("Child B"));
+    shared.report_error(epoch, ErrorSource::State, "save failed");
+    shared.load_into(a, &path).unwrap();
+    assert!(!warning().contains("Child A"));
+    assert!(warning().contains("Child B") && warning().contains("save failed"));
+    shared.edit_graph(epoch, GraphEdit::RemoveNode(b)).unwrap();
+    assert_eq!(warning(), "save failed");
 }
 
 /// Alpha, future and malformed documents remain intact and silent until explicit replacement.

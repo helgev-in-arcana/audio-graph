@@ -127,6 +127,7 @@ impl Shared {
             self.params.state.edited();
             patch.compile_error = None;
             patch.notifications.clear(ErrorSource::Graph);
+            patch.notifications.clear_child(node);
         }
         self.main().children = children;
         self.install_program(program, resolution, processors);

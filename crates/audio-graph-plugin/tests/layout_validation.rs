@@ -290,6 +290,7 @@ fn invalid_live_layout_preserves_the_previous_ports_and_state() {
     shared.store_state();
     assert_eq!(saved(&wrapper), state);
     assert_eq!(shared.find_missing_children(&[]), Ok(1));
+    assert_eq!(shared.error_message(ErrorSource::State), None);
     assert_eq!(shared.child_instances().len(), 2);
     assert_eq!(render(&mut wrapper), 0.5);
     shared.store_state();

@@ -677,10 +677,7 @@ impl Shared {
 
     /// Available even when the editor has never opened. Non-audio threads only.
     pub fn error_message(&self, source: ErrorSource) -> Option<String> {
-        self.patch()
-            .notifications
-            .message(source)
-            .map(str::to_owned)
+        self.patch().notifications.message(source)
     }
 
     /// Audio thread: zero means no report, so the document is encoded as its generation plus one.
@@ -865,11 +862,14 @@ impl Shared {
                 if owns_child {
                     self.suspend();
                 }
-                self.patch()
+                let mut patch = self.patch();
+                patch
                     .content
                     .editable_mut()
                     .ok_or("document is retained")?
                     .remove_node(node);
+                patch.notifications.clear_child(node);
+                drop(patch);
                 if owns_child {
                     let mut main = self.main();
                     let MainState { host, children, .. } = &mut *main;
@@ -1073,8 +1073,9 @@ impl Shared {
         &self,
         known: &[plugin_scan::catalogue::Module],
     ) -> Result<usize, String> {
-        let records: Vec<_> = self
-            .patch()
+        let patch = self.patch();
+        let epoch = patch.document;
+        let records: Vec<_> = patch
             .content
             .editable()
             .map(|document| {
@@ -1084,6 +1085,7 @@ impl Shared {
                     .collect()
             })
             .unwrap_or_default();
+        drop(patch);
         let missing: Vec<_> = {
             let main = self.main();
             records
@@ -1096,19 +1098,21 @@ impl Shared {
         }
         self.suspend();
         let mut restored = 0;
-        let mut problems = Vec::new();
         for (node, record) in missing {
-            match self.restore_child(node, &record, known) {
-                Ok(()) => restored += 1,
-                Err(error) => problems.push(format!("{}: {error}", record.reference.display_name)),
+            let result = self.restore_child(node, &record, known);
+            let mut patch = self.patch();
+            if patch.document != epoch {
+                return Ok(0);
             }
-        }
-        if !problems.is_empty() {
-            self.report_error(
-                self.document_generation(),
-                ErrorSource::State,
-                &problems.join("; "),
-            );
+            match result {
+                Ok(()) => {
+                    patch.notifications.clear_child(node);
+                    restored += 1;
+                }
+                Err(error) => patch
+                    .notifications
+                    .child_unavailable(node, format!("{}: {error}", record.reference.display_name)),
+            }
         }
         self.finish_child_edit(Ok(restored))
     }
@@ -1337,7 +1341,6 @@ impl Shared {
 
     fn prepare_stopped_children(&self) -> Result<(), String> {
         let mut pending = Vec::new();
-        let mut unavailable = Vec::new();
         for (node, source) in self.child_instances() {
             let layout = self
                 .main()
@@ -1353,18 +1356,8 @@ impl Shared {
             if let Err(error) = PluginPorts::from_layout(&layout, latency)
                 .and_then(|ports| self.accept_ports(node, ports))
             {
-                let mut main = self.main();
-                let MainState { host, children, .. } = &mut *main;
-                children.remove(node, host);
-                unavailable.push(format!("plugin node {node}: {error}"));
+                self.detach_unavailable_child(node, format!("plugin node {node}: {error}"));
             }
-        }
-        if !unavailable.is_empty() {
-            self.report_error(
-                self.document_generation(),
-                ErrorSource::State,
-                &unavailable.join("; "),
-            );
         }
         if pending.is_empty() {
             Ok(())
@@ -1500,16 +1493,18 @@ impl Shared {
         moved
     }
 
+    fn detach_unavailable_child(&self, node: NodeId, reason: String) {
+        self.patch().notifications.child_unavailable(node, reason);
+        let mut main = self.main();
+        let MainState { host, children, .. } = &mut *main;
+        children.remove(node, host);
+    }
+
     /// Native metadata refresh preserves saved endpoints even while a port is unavailable.
     pub fn discover_ports(&self, node: NodeId) -> Result<(), String> {
         if let Err(error) = self.update_ports(node) {
             self.suspend();
-            {
-                let mut main = self.main();
-                let MainState { host, children, .. } = &mut *main;
-                children.remove(node, host);
-            }
-            self.report_error(self.document_generation(), ErrorSource::State, &error);
+            self.detach_unavailable_child(node, error.clone());
             return self.finish_child_edit(Err(error));
         }
         self.publish_graph();
