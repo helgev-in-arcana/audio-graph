@@ -6,6 +6,7 @@
 //! can be left behind at the index it used to occupy.
 
 use super::*;
+use crate::ir::RingOwner;
 
 /// Move a delay line's contents into a differently sized ring.
 ///
@@ -45,8 +46,10 @@ pub(super) fn copy_ring<T: Copy>(
 
 /// One slot of state that follows its node across a program swap.
 pub(super) trait Slot {
-    fn node(&self) -> u32;
-    fn set_node(&mut self, node: u32);
+    type Key: Copy + Eq;
+    const EMPTY: Self::Key;
+    fn node(&self) -> Self::Key;
+    fn set_node(&mut self, node: Self::Key);
     /// Start over, for a node the previous program did not have.
     fn clear(&mut self);
 }
@@ -54,12 +57,23 @@ pub(super) trait Slot {
 /// A line whose ring the main thread sizes and the program carries in. See
 /// [`Rings`].
 pub(super) trait Ring: Slot {
-    type Sample: Copy;
+    type Sample: Copy + Default;
     /// Samples the ring holds per sample of delay.
     const CHANNELS: usize;
     /// The ring, how many samples per channel it holds, and where the next
     /// write goes.
     fn parts(&mut self) -> (&mut Vec<Self::Sample>, &mut usize, &mut usize);
+
+    /// A transport reset keeps the active ring. A new owner receives a
+    /// zeroed ring from the publisher, so clearing the retired one would
+    /// only copy zeros over zeros on the audio thread.
+    fn silence(&mut self) {
+        let (ring, len, head) = self.parts();
+        if *len > 0 {
+            ring.fill(Self::Sample::default());
+        }
+        *head = 0;
+    }
 }
 
 /// Swaps in the rings a new program carries for its lines, keeping what still
@@ -77,6 +91,9 @@ pub(super) fn adopt_rings<L: Ring>(held: &mut [L], next: &mut Rings<L::Sample>) 
             continue;
         }
         let want = next.len.get(line).copied().unwrap_or(0);
+        if *len == want {
+            continue;
+        }
         match next.rings.get_mut(line) {
             Some(fresh) if !fresh.is_empty() => {
                 std::mem::swap(ring, fresh);
@@ -84,8 +101,7 @@ pub(super) fn adopt_rings<L: Ring>(held: &mut [L], next: &mut Rings<L::Sample>) 
                 copy_ring(fresh, *len, ring, want, head, L::CHANNELS);
                 *len = want;
             }
-            _ if *len != want => *len = 0,
-            _ => {}
+            _ => *len = 0,
         }
     }
 }
@@ -101,7 +117,7 @@ pub(super) struct ParamLine {
     /// Samples in `ring`, or zero while the line has none.
     pub(super) len: usize,
     pub(super) head: usize,
-    node: u32,
+    owner: Option<RingOwner>,
 }
 
 impl ParamLine {
@@ -110,7 +126,7 @@ impl ParamLine {
             ring: Vec::new(),
             len: 0,
             head: 0,
-            node: u32::MAX,
+            owner: None,
         }
     }
 }
@@ -132,16 +148,16 @@ impl Ring for AudioLine {
 }
 
 impl Slot for ParamLine {
-    fn node(&self) -> u32 {
-        self.node
+    type Key = Option<RingOwner>;
+    const EMPTY: Self::Key = None;
+    fn node(&self) -> Self::Key {
+        self.owner
     }
-    fn set_node(&mut self, node: u32) {
-        self.node = node;
+    fn set_node(&mut self, owner: Self::Key) {
+        self.owner = owner;
     }
-    /// Emptied where it stands. `len` still describes the ring, which a new
-    /// line either reuses or has replaced by one of its own.
     fn clear(&mut self) {
-        self.ring.fill(0.0);
+        self.len = 0;
         self.head = 0;
     }
 }
@@ -157,7 +173,7 @@ pub(super) struct AudioLine {
     /// decides whether a ring handed over with the program replaces this one.
     pub(super) len: usize,
     pub(super) head: usize,
-    node: u32,
+    owner: Option<RingOwner>,
 }
 
 impl AudioLine {
@@ -166,22 +182,22 @@ impl AudioLine {
             ring: Vec::new(),
             len: 0,
             head: 0,
-            node: u32::MAX,
+            owner: None,
         }
     }
 }
 
 impl Slot for AudioLine {
-    fn node(&self) -> u32 {
-        self.node
+    type Key = Option<RingOwner>;
+    const EMPTY: Self::Key = None;
+    fn node(&self) -> Self::Key {
+        self.owner
     }
-    fn set_node(&mut self, node: u32) {
-        self.node = node;
+    fn set_node(&mut self, owner: Self::Key) {
+        self.owner = owner;
     }
-    /// Emptied where it stands. `len` still describes the ring, which a new
-    /// line either reuses or has replaced by one of its own.
     fn clear(&mut self) {
-        self.ring.fill(0.0);
+        self.len = 0;
         self.head = 0;
     }
 }
@@ -206,6 +222,8 @@ impl Lfo {
 }
 
 impl Slot for Lfo {
+    type Key = u32;
+    const EMPTY: u32 = u32::MAX;
     fn node(&self) -> u32 {
         self.node
     }
@@ -236,6 +254,8 @@ impl Latch {
 }
 
 impl Slot for Latch {
+    type Key = u32;
+    const EMPTY: u32 = u32::MAX;
     fn node(&self) -> u32 {
         self.node
     }
@@ -263,6 +283,8 @@ impl DspState {
 }
 
 impl Slot for DspState {
+    type Key = u32;
+    const EMPTY: u32 = u32::MAX;
     fn node(&self) -> u32 {
         self.node
     }
@@ -281,13 +303,19 @@ impl Slot for DspState {
 /// audio line is 96 000 samples a channel. A slot whose node is new starts
 /// over; one past the new program's count keeps its memory and forgets its
 /// node, which no program will name.
-pub(super) fn reorder<S: Slot>(slots: &mut [S], order: &mut [usize], want: &[u32]) {
+pub(super) fn reorder<S: Slot>(slots: &mut [S], order: &mut [usize], want: &[S::Key]) {
     let lines = want.len().min(slots.len());
     for (i, slot) in order[..lines].iter_mut().enumerate() {
-        *slot = slots
-            .iter()
-            .position(|s| s.node() == want[i])
-            .unwrap_or(NOT_PRESENT);
+        // Several writerless lines can coexist. Treating absence as a key
+        // would move the same slot twice, mixing unrelated delay histories.
+        *slot = if want[i] == S::EMPTY {
+            NOT_PRESENT
+        } else {
+            slots
+                .iter()
+                .position(|s| s.node() == want[i])
+                .unwrap_or(NOT_PRESENT)
+        };
     }
 
     // Move the surviving slots into place first. Clearing as we went would
@@ -311,13 +339,13 @@ pub(super) fn reorder<S: Slot>(slots: &mut [S], order: &mut [usize], want: &[u32
     }
     // Whatever is left in a new node's slot belonged to a node that is gone.
     for i in 0..lines {
-        if order[i] == NOT_PRESENT {
+        if order[i] == NOT_PRESENT && want[i] != S::EMPTY {
             slots[i].clear();
         }
         slots[i].set_node(want[i]);
     }
     for slot in slots[lines..].iter_mut() {
-        slot.set_node(u32::MAX);
+        slot.set_node(S::EMPTY);
     }
 }
 

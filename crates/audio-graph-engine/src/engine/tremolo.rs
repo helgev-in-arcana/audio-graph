@@ -433,6 +433,8 @@ impl TremoloLine {
 }
 
 impl Slot for TremoloLine {
+    type Key = u32;
+    const EMPTY: u32 = u32::MAX;
     fn node(&self) -> u32 {
         self.node
     }

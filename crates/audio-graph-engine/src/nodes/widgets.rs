@@ -15,6 +15,7 @@
 //! facts about the world outside the graph.
 
 use crate::nodes::{Beats, Rate, Ratio};
+use crate::{DelayLineId, Graph, NodeKind, PortType};
 
 /// Standard width of a node's body in canvas units.
 ///
@@ -78,6 +79,7 @@ pub struct Touch {
 /// needing to know what a plugin format is.
 pub struct NodeUi<'a> {
     pub node: crate::NodeId,
+    pub delay_lines: &'a [DelayLineView],
     pub plugin_name: Option<&'a str>,
     pub instance: Option<subhost_adapter::InstanceId>,
     /// How many slots the wrapper has, so a slot picker cannot point past the
@@ -229,28 +231,90 @@ pub(crate) fn fallback(
     }
 }
 
-/// Which delay line a half belongs to.
-///
-/// One-based on screen for the same reason a slot is: the two halves are paired
-/// by this number and nothing else, so it has to be readable at a glance.
-pub(crate) fn line_control(ui: &mut egui::Ui, line: &mut u32) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("line");
-        let mut shown = u64::from(*line) + 1;
-        if ui
-            .add(
-                egui::DragValue::new(&mut shown)
-                    .range(1..=16)
-                    .clamp_existing_to_range(false),
-            )
-            .changed()
-        {
-            *line = (shown.max(1) - 1) as u32;
-            changed = true;
+/// All endpoints in one frame use the same display numbers, even while the user
+/// moves an endpoint to a different line.
+pub struct DelayLineView {
+    id: DelayLineId,
+    ty: PortType,
+    has_writer: bool,
+    conflict: bool,
+}
+
+impl DelayLineView {
+    pub fn refresh(lines: &mut Vec<Self>, graph: &Graph) {
+        lines.clear();
+        for node in &graph.nodes {
+            let (id, ty, writes) = match &node.kind {
+                NodeKind::DelayWrite(w) => (w.line, w.ty, true),
+                NodeKind::DelayRead(r) => (r.line, r.ty, false),
+                _ => continue,
+            };
+            if let Some(line) = lines.iter_mut().find(|l| l.id == id) {
+                line.conflict |= line.ty != ty || (writes && line.has_writer);
+                line.has_writer |= writes;
+            } else {
+                lines.push(Self {
+                    id,
+                    ty,
+                    has_writer: writes,
+                    conflict: false,
+                });
+            }
         }
-    });
-    changed
+    }
+
+    fn accepts(&self, ty: PortType, writes: bool) -> bool {
+        !self.conflict && self.ty == ty && !(writes && self.has_writer)
+    }
+
+    fn label(&self, index: usize) -> String {
+        let number = index + 1;
+        if self.conflict {
+            format!("{number} (conflict)")
+        } else if !self.has_writer {
+            format!("{number} (no writer)")
+        } else {
+            number.to_string()
+        }
+    }
+}
+
+impl NodeUi<'_> {
+    pub(crate) fn line_label(&self, id: DelayLineId) -> String {
+        self.delay_lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.id == id)
+            .map_or_else(|| "?".into(), |(index, line)| line.label(index))
+    }
+}
+
+pub(crate) fn line_control(
+    ui: &mut egui::Ui,
+    cx: &NodeUi<'_>,
+    line: &mut DelayLineId,
+    ty: PortType,
+    writes: bool,
+) -> bool {
+    let original = *line;
+    egui::ComboBox::from_label("line")
+        .selected_text(cx.line_label(original))
+        .show_ui(ui, |ui| {
+            for (index, option) in cx.delay_lines.iter().enumerate() {
+                if option.id == original || option.accepts(ty, writes) {
+                    ui.push_id(option.id, |ui| {
+                        ui.selectable_value(line, option.id, option.label(index))
+                            .on_hover_text(option.id.to_string());
+                    });
+                }
+            }
+            if ui.selectable_label(false, "New line").clicked() {
+                *line = DelayLineId::new();
+            }
+        })
+        .response
+        .on_hover_text(original.to_string());
+    *line != original
 }
 
 /// Renders wrapper slot selector and displays current binding name and live value.
@@ -574,6 +638,34 @@ mod tests {
         assert_eq!(frame(vec![Event::PointerMoved(end)]).1, 1.0);
         let start = at - egui::vec2(200.0, 0.0);
         assert_eq!(frame(vec![Event::PointerMoved(start)]).1, 0.0);
+    }
+
+    /// Only compatible taps may share a line, and a second writer needs an empty destination.
+    #[test]
+    fn delay_picker_follows_lines_instead_of_display_numbers() {
+        let mut graph = Graph::new();
+        let (writer, read) = graph.add_delay(PortType::STEREO, [0.0; 2]);
+        let (other, _) = graph.add_delay(PortType::Param, [0.0; 2]);
+        graph.add(graph.node(read).unwrap().kind.clone(), [0.0; 2]);
+        let mut lines = Vec::new();
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines.len(), 2);
+        let audio = lines[0].id;
+        assert_ne!(audio, lines[1].id);
+        assert!(lines[0].accepts(PortType::STEREO, false));
+        assert!(!lines[0].accepts(PortType::STEREO, true));
+        assert!(!lines[0].accepts(PortType::Audio { channels: 1 }, false));
+        assert!(!lines[0].accepts(PortType::Param, false));
+        graph.remove(writer);
+        graph.nodes.rotate_left(1);
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines[1].id, audio);
+        assert_eq!(lines[1].label(1), "2 (no writer)");
+        assert!(lines[1].accepts(PortType::STEREO, true));
+        graph.add(graph.node(other).unwrap().kind.clone(), [0.0; 2]);
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines[0].label(0), "1 (conflict)");
+        assert!(!lines[0].accepts(PortType::Param, false));
     }
 
     /// Whether any rectangle the frame painted can be seen.

@@ -7,7 +7,6 @@ pub(crate) use crate::identity::NodeId;
 use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
 use crate::port::{PortKey, PortType};
 use serde::{Deserialize, Serialize};
-pub type LineId = u32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -164,7 +163,7 @@ impl Graph {
     pub fn try_add_delay(&mut self, ty: PortType, pos: [f32; 2]) -> Option<(NodeId, NodeId)> {
         // Reserve both identities before adding either endpoint of the delay line.
         self.next_id.checked_add(2)?;
-        let line = self.free_line();
+        let line = crate::DelayLineId::new();
         let write = self.add(NodeKind::DelayWrite(DelayWrite { line, ty }), pos);
         let read = self.add(
             NodeKind::DelayRead(DelayRead {
@@ -176,19 +175,6 @@ impl Graph {
             [pos[0] + 170.0, pos[1]],
         );
         Some((write, read))
-    }
-
-    /// The lowest line number no node mentions.
-    pub fn free_line(&self) -> LineId {
-        let mut line = 0;
-        while self.nodes.iter().any(|n| match n.kind {
-            NodeKind::DelayWrite(DelayWrite { line: l, .. })
-            | NodeKind::DelayRead(DelayRead { line: l, .. }) => l == line,
-            _ => false,
-        }) {
-            line += 1;
-        }
-        line
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {

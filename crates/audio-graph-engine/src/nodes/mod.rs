@@ -515,12 +515,7 @@ impl NodeKind {
     /// The title as the canvas shows it — see [`Node::ui_title`].
     #[cfg(feature = "ui")]
     pub fn ui_title(&self, cx: &widgets::NodeUi<'_>) -> String {
-        // `for_kind!` binds mutably, and this takes `&self`. One arm of its
-        // own is cheaper than a second macro.
-        match self {
-            NodeKind::Plugin(node) => node.ui_title(cx),
-            other => other.title(),
-        }
+        for_kind!(self, node => node.ui_title(cx))
     }
 
     /// This node's title-bar controls — see [`Node::title_controls`].
@@ -894,6 +889,7 @@ mod tests {
         };
         let mut context = widgets::NodeUi {
             node: 0,
+            delay_lines: &[],
             plugin_name: None,
             instance: None,
             slot_count: 32,
@@ -911,7 +907,7 @@ mod tests {
         };
         for (max_time, time) in [(0.01, 0.00001), (2.0, 2.0)] {
             let mut read = DelayRead {
-                line: 0,
+                line: crate::DelayLineId::new(),
                 ty: PortType::STEREO,
                 max_time,
                 time,

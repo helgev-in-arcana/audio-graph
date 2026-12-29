@@ -10,7 +10,7 @@
 use super::resolve::ResolvedGraph as Graph;
 use crate::compile::stages::Plan;
 use crate::graph::NodeId;
-use crate::ir::{AudioOp, CustomAudio, Span};
+use crate::ir::{AudioOp, CustomAudio, RingOwner, Span};
 use subhost_adapter::InstanceIo;
 
 use crate::compile::notes::Notes;
@@ -20,9 +20,7 @@ use crate::compile::{AudioCx, CompileError, Line};
 pub(super) struct Audio {
     pub ops: Vec<AudioOp>,
     pub custom_audio: Vec<CustomAudio>,
-    /// Audio line index → its `DelayWrite` node, so a program swap can carry
-    /// the ring contents over.
-    pub delay_nodes: Vec<NodeId>,
+    pub delay_nodes: Vec<Option<RingOwner>>,
     /// DSP state index → the node that took it out.
     pub dsp_nodes: Vec<NodeId>,
     /// Audio line index → the longest any read on it asks for, in seconds.
@@ -491,9 +489,10 @@ mod tests {
         );
 
         // Feed the plugin from its own output, through a delay line.
+        let line = crate::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::STEREO,
                 max_time: 1.0,
                 time: 0.01,
@@ -502,7 +501,7 @@ mod tests {
         );
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::STEREO,
             }),
             [0.0, 0.0],
@@ -536,9 +535,10 @@ mod tests {
         // The other: an input through a feedback delay.
         let input = stereo_in(&mut graph);
         let echo = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+        let line = crate::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::STEREO,
                 max_time: 1.0,
                 time: 0.01,
@@ -547,7 +547,7 @@ mod tests {
         );
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::STEREO,
             }),
             [0.0, 0.0],
@@ -580,9 +580,10 @@ mod tests {
         graph.connect_at(input, 0, node, 0);
         graph.connect_at(node, 0, output, 0);
 
+        let line = crate::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::Param,
                 max_time: 1.0,
                 time: 0.01,
@@ -591,7 +592,7 @@ mod tests {
         );
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
@@ -619,7 +620,8 @@ mod tests {
 
         // Two feedback delays, and a plugin in the middle of the chain.
         let between = plugin(&mut graph, 0);
-        let loop_at = |graph: &mut Graph, line: u32, from: NodeId| -> NodeId {
+        let loop_at = |graph: &mut Graph, from: NodeId| -> NodeId {
+            let line = crate::DelayLineId::new();
             let read = graph.add(
                 NodeKind::DelayRead(DelayRead {
                     line,
@@ -642,9 +644,9 @@ mod tests {
             graph.connect_at(mix, 0, write, 0);
             mix
         };
-        let first = loop_at(&mut graph, 0, input);
+        let first = loop_at(&mut graph, input);
         graph.connect_at(first, 0, between, 0);
-        let second = loop_at(&mut graph, 1, between);
+        let second = loop_at(&mut graph, between);
         graph.connect_at(second, 0, output, 0);
 
         let program = compile(&graph, SLOTS).unwrap();

@@ -6,8 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::DelayLineId;
 use crate::compile::{AudioCx, CompileError, DeclareCx, ParamCx};
-use crate::graph::LineId;
 use crate::ir::{AudioOp, Op};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
@@ -22,7 +22,7 @@ use crate::port::{Port, PortKey, PortType};
 #[serde(deny_unknown_fields)]
 pub struct DelayWrite {
     #[serde(rename = "line")]
-    pub line: LineId,
+    pub line: DelayLineId,
     #[serde(rename = "ty")]
     pub ty: PortType,
 }
@@ -38,7 +38,7 @@ pub struct DelayWrite {
 #[serde(deny_unknown_fields)]
 pub struct DelayRead {
     #[serde(rename = "line")]
-    pub line: LineId,
+    pub line: DelayLineId,
     #[serde(rename = "ty")]
     pub ty: PortType,
     /// Requested ring duration in seconds. Readers on the same line share the largest request.
@@ -80,7 +80,12 @@ impl Node for DelayWrite {
     }
 
     fn title(&self) -> String {
-        format!("Delay {} write", u64::from(self.line) + 1)
+        "Delay write".into()
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_title(&self, cx: &NodeUi<'_>) -> String {
+        format!("Delay {} write", cx.line_label(self.line))
     }
 
     fn input_ports(&self) -> Vec<Port> {
@@ -100,10 +105,8 @@ impl Node for DelayWrite {
             return Ok(());
         }
         let line = cx.line_index(self.line);
-        // If the input is unconnected, no write operation is emitted.
-        if let Some(reg) = cx.input(0) {
-            cx.emit_deferred(Op::DelayWrite { line, a: reg });
-        }
+        let a = cx.input_or_zero(0)?;
+        cx.emit_deferred(Op::DelayWrite { line, a });
         Ok(())
     }
 
@@ -117,13 +120,16 @@ impl Node for DelayWrite {
             // stage, so the buffer is not free until then.
             cx.consume_later(buf);
             cx.emit_deferred(AudioOp::DelayWrite { line, a: buf });
+        } else {
+            // All taps must see the same head, advancing once per chunk.
+            cx.emit_deferred(AudioOp::DelaySilence { line });
         }
         Ok(())
     }
 
     #[cfg(feature = "ui")]
-    fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        line_control(ui, &mut self.line)
+    fn controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
+        line_control(ui, cx, &mut self.line, self.ty, true)
     }
 }
 
@@ -167,7 +173,12 @@ impl DelayRead {
 
 impl Node for DelayRead {
     fn title(&self) -> String {
-        format!("Delay {} read", u64::from(self.line) + 1)
+        "Delay read".into()
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_title(&self, cx: &NodeUi<'_>) -> String {
+        format!("Delay {} read", cx.line_label(self.line))
     }
 
     /// The single input port controls the delay time via a parameter signal.
@@ -235,7 +246,7 @@ impl Node for DelayRead {
 
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
-        let mut changed = line_control(ui, &mut self.line);
+        let mut changed = line_control(ui, cx, &mut self.line, self.ty, false);
         let floor = self.floor(cx);
         ui.horizontal(|ui| {
             ui.label("max (s)");
@@ -331,7 +342,7 @@ mod tests {
     #[test]
     fn smaller_maximum_only_shortens_times_beyond_it() {
         let mut delay = DelayRead {
-            line: 0,
+            line: crate::DelayLineId::new(),
             ty: PortType::STEREO,
             max_time: 0.5,
             time: 1.5,

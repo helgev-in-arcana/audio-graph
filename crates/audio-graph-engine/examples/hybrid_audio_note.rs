@@ -24,16 +24,17 @@ fn audio_graph(name: &str, channels: u16, looped: bool) -> Graph {
     let mut source = input;
     let writer = if looped {
         let ty = PortType::Audio { channels };
+        let line = audio_graph_engine::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty,
                 max_time: 0.1,
                 time: 0.01,
             }),
             [0.0; 2],
         );
-        let write = graph.add(NodeKind::DelayWrite(DelayWrite { line: 0, ty }), [0.0; 2]);
+        let write = graph.add(NodeKind::DelayWrite(DelayWrite { line, ty }), [0.0; 2]);
         let mix = graph.add(
             NodeKind::Mix(Mix::new(channels, vec![0.0, -18.0])),
             [0.0; 2],

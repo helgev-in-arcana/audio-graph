@@ -20,7 +20,7 @@
 //! it.
 
 use super::resolve::ResolvedGraph as Graph;
-use crate::compile::{Line, NO_WRITER};
+use crate::compile::Line;
 use crate::graph::NodeId;
 use crate::ir::Chunking;
 use crate::nodes::NodeKind;
@@ -147,9 +147,9 @@ fn components(
     // unwritten read is silence whenever it is asked.
     let mut regions: Vec<Vec<bool>> = Vec::new();
     for line in lines {
-        if !matches!(line.ty, PortType::Audio { .. }) || line.writer == NO_WRITER {
+        let (PortType::Audio { .. }, Some(writer)) = (line.ty, line.writer) else {
             continue;
-        }
+        };
         let mut ends: Vec<usize> = order
             .iter()
             .enumerate()
@@ -162,7 +162,7 @@ fn components(
         if ends.is_empty() {
             continue;
         }
-        ends.extend(at(line.writer));
+        ends.extend(at(writer));
 
         let downstream = spread(&ends, forward, n);
         let upstream = spread(&ends, backward, n);

@@ -18,14 +18,14 @@
 
 use super::audio::Audio;
 use super::resolve::ResolvedGraph as Graph;
-use super::{CompileError, Line, NO_WRITER};
-use crate::graph::{LineId, NodeId};
+use super::{CompileError, Line};
 use crate::ir::{
     AudioKernel, AudioOp, Buf, CustomAudio, CustomParam, MAX_AUDIO_DELAY_LINES, MAX_AUDIO_LANES,
     MAX_BUFFER_CHANNELS, MAX_BUFFERS, MAX_COMPENSATION, MAX_COMPENSATORS, MAX_DELAY_LINES,
     MAX_DELAY_SECONDS, MAX_DSP_STATES, MAX_GRAPH_PARAMS, MAX_LATCHES, MAX_LFOS, MAX_REGISTERS,
     NoteBuf, Op, Operand, ParamBindings, ParamKernel, Reg, Span,
 };
+use crate::{DelayLineId, NodeId};
 
 /// Offset added to an output socket index when filing a note gate's lane, so it
 /// cannot collide with the lane of an input socket of the same number.
@@ -353,7 +353,7 @@ impl<'a> ParamCx<'a> {
     }
 
     /// Returns the compiled program index for `line`.
-    pub fn line_index(&self, line: LineId) -> u16 {
+    pub fn line_index(&self, line: DelayLineId) -> u16 {
         self.lines
             .iter()
             .position(|l| l.id == line)
@@ -607,8 +607,7 @@ pub(crate) struct AudioCx<'a> {
     instances: Vec<InstanceIo>,
     latency: u32,
     compensators: u16,
-    audio_lines: Vec<LineId>,
-    delay_nodes: Vec<NodeId>,
+    audio_lines: Vec<&'a Line>,
     ring_seconds: Vec<f64>,
     dsp_nodes: Vec<NodeId>,
 
@@ -651,7 +650,6 @@ impl<'a> AudioCx<'a> {
             latency: 0,
             compensators: 0,
             audio_lines: Vec::new(),
-            delay_nodes: Vec::new(),
             ring_seconds: Vec::new(),
             dsp_nodes: Vec::new(),
             notes,
@@ -704,24 +702,6 @@ impl<'a> AudioCx<'a> {
     }
 
     pub(super) fn finish(mut self) -> Audio {
-        // A line nobody writes still has to advance: its ring outlives the
-        // program it was filled by. Nothing carries anything back through such
-        // a line, so the head may as well move where the tail of the program
-        // runs.
-        for index in 0..self.audio_lines.len() as u16 {
-            let written = self
-                .ops
-                .iter()
-                .any(|op| matches!(op, AudioOp::DelayWrite { line, .. } if *line == index));
-            if !written {
-                self.ops.push(AudioOp::DelaySilence { line: index });
-            }
-        }
-        // Onto the tail of the last stage, which is where the program ends.
-        if let Some(last) = self.spans.last_mut() {
-            last.end = self.ops.len() as u32;
-        }
-
         self.instances.sort_unstable_by_key(|i| i.instance);
         let sockets = self
             .produced
@@ -734,7 +714,7 @@ impl<'a> AudioCx<'a> {
             ops: self.ops,
             spans: self.spans,
             custom_audio: self.custom_audio,
-            delay_nodes: self.delay_nodes,
+            delay_nodes: self.audio_lines.into_iter().map(Line::owner).collect(),
             dsp_nodes: self.dsp_nodes,
             ring_seconds: self.ring_seconds,
             buffers: self.pool.widths,
@@ -1021,12 +1001,8 @@ impl<'a> AudioCx<'a> {
     // --- delay lines ------------------------------------------------------
 
     /// The audio index of `line`, assigning one if this is its first mention.
-    ///
-    /// `delay_nodes` grows alongside, so index `i` always names the writer of
-    /// the line at `audio_lines[i]` — that pairing is what lets a program swap
-    /// keep the ring contents.
-    pub fn audio_line(&mut self, line: LineId) -> Result<u16, CompileError> {
-        if let Some(index) = self.audio_lines.iter().position(|&l| l == line) {
+    pub fn audio_line(&mut self, line: DelayLineId) -> Result<u16, CompileError> {
+        if let Some(index) = self.audio_lines.iter().position(|l| l.id == line) {
             return Ok(index as u16);
         }
         if self.audio_lines.len() >= MAX_AUDIO_DELAY_LINES {
@@ -1035,15 +1011,13 @@ impl<'a> AudioCx<'a> {
                 limit: MAX_AUDIO_DELAY_LINES,
             });
         }
-        self.audio_lines.push(line);
-        self.ring_seconds.push(0.0);
-        self.delay_nodes.push(
+        self.audio_lines.push(
             self.lines
                 .iter()
                 .find(|l| l.id == line)
-                .map(|l| l.writer)
-                .unwrap_or(NO_WRITER),
+                .expect("declared audio line"),
         );
+        self.ring_seconds.push(0.0);
         Ok((self.audio_lines.len() - 1) as u16)
     }
 
@@ -1068,7 +1042,7 @@ impl<'a> AudioCx<'a> {
 /// delay line by matching on `DelayWrite` and `DelayRead` itself.
 ///
 /// Deliberately in graph order rather than topological order: line numbering
-/// comes from where the writers sit in the patch, and a `DelayRead` compiled
+/// comes from where the endpoints sit in the patch, and a `DelayRead` compiled
 /// early has to already know its line index.
 pub(crate) struct DeclareCx {
     id: NodeId,
@@ -1100,7 +1074,7 @@ impl DeclareCx {
     /// otherwise depend on node creation order.
     pub fn declare_line(
         &mut self,
-        line: LineId,
+        line: DelayLineId,
         ty: PortType,
         writes: bool,
     ) -> Result<(), CompileError> {
@@ -1115,10 +1089,10 @@ impl DeclareCx {
                     return Err(CompileError::DelayTypeMismatch { line });
                 }
                 if writes {
-                    if existing.writer != NO_WRITER {
+                    if existing.writer.is_some() {
                         return Err(CompileError::DuplicateDelayWrite { line });
                     }
-                    existing.writer = self.id;
+                    existing.writer = Some(self.id);
                 }
             }
             None => {
@@ -1130,7 +1104,7 @@ impl DeclareCx {
                 }
                 self.lines.push(Line {
                     id: line,
-                    writer: if writes { self.id } else { NO_WRITER },
+                    writer: writes.then_some(self.id),
                     ty,
                 });
             }

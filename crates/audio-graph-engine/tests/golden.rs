@@ -418,13 +418,27 @@ fn mix_with_a_driven_gain() {
     check("mix_with_a_driven_gain", &graph);
 }
 
+fn fixed_delay(graph: &mut Graph, ty: PortType) -> (NodeId, NodeId) {
+    let line = audio_graph_engine::DelayLineId::from_u128(0x39adca5ec9e447d99402654037bc5e05);
+    let (write, read) = graph.add_delay(ty, [0.0; 2]);
+    let NodeKind::DelayWrite(w) = &mut graph.node_mut(write).unwrap().kind else {
+        unreachable!()
+    };
+    w.line = line;
+    let NodeKind::DelayRead(r) = &mut graph.node_mut(read).unwrap().kind else {
+        unreachable!()
+    };
+    r.line = line;
+    (write, read)
+}
+
 /// Audio fed back through a delay line. The loop is what forces sub-block
 /// chunking.
 #[test]
 fn audio_feedback_delay() {
     let mut graph = Graph::new();
     let src = audio_in(&mut graph, 0, 2);
-    let (write, read) = graph.add_delay(PortType::STEREO, [0.0, 0.0]);
+    let (write, read) = fixed_delay(&mut graph, PortType::STEREO);
     let mix = graph.add(
         NodeKind::Mix(Mix::new(2, vec![0.0, linear_to_db(0.5)])),
         [0.0, 0.0],
@@ -441,7 +455,7 @@ fn audio_feedback_delay() {
 #[test]
 fn param_delay() {
     let mut graph = Graph::new();
-    let (write, read) = graph.add_delay(PortType::Param, [0.0, 0.0]);
+    let (write, read) = fixed_delay(&mut graph, PortType::Param);
     let src = graph.add(NodeKind::SlotIn(SlotIn { slot: 2 }), [0.0, 0.0]);
     graph.connect_at(src, 0, write, 0);
     let time = graph.add(NodeKind::Constant(Constant { value: 0.1 }), [0.0, 0.0]);

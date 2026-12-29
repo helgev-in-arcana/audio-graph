@@ -262,8 +262,8 @@ pub enum AudioOp {
     },
     /// Advance an audio delay line's write head over silence.
     ///
-    /// Emitted for a line nothing writes. The read position is measured back
-    /// from the head, so a head that stopped would replay the ring forever.
+    /// An unplugged writer must advance with its taps or they replay the same
+    /// chunk until the next write.
     DelaySilence { line: u16 },
     /// Calls a prepared processor over these buffers and this chunk's notes.
     Custom {

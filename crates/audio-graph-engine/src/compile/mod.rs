@@ -23,8 +23,9 @@ use resolve::ResolvedGraph;
 pub(crate) use cx::{AudioCx, DeclareCx, ParamCx};
 pub(crate) use notes::NoteCx;
 
-use crate::graph::{Graph, LineId, NodeId};
-use crate::ir::{MAX_NOTE_BUFS, NoteOp, Op, Program, Rings, Stage};
+use crate::DelayLineId;
+use crate::graph::{Graph, NodeId};
+use crate::ir::{MAX_NOTE_BUFS, NoteOp, Op, Program, RingOwner, Rings, Stage};
 use crate::port::PortType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +55,11 @@ pub enum CompileError {
     /// Two writers on one delay line. Which one wins would otherwise depend on
     /// node creation order.
     DuplicateDelayWrite {
-        line: LineId,
+        line: DelayLineId,
     },
     /// A delay line whose two halves disagree about what they carry.
     DelayTypeMismatch {
-        line: LineId,
+        line: DelayLineId,
     },
     /// A node kind the compiler does not emit code for yet. What is left
     /// behind this is note delay lines and a plugin's own note output.
@@ -92,13 +93,12 @@ impl std::fmt::Display for CompileError {
                 )
             }
             CompileError::DuplicateDelayWrite { line } => {
-                write!(f, "two nodes both write delay line {}", line + 1)
+                write!(f, "two nodes both write delay line {line}")
             }
             CompileError::DelayTypeMismatch { line } => {
                 write!(
                     f,
-                    "the two halves of delay line {} carry different things",
-                    line + 1
+                    "the two halves of delay line {line} carry different things"
                 )
             }
             CompileError::NotYet { what } => {
@@ -132,7 +132,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
         .map(|n| n.id)
         .collect();
 
-    // Delay lines, numbered in the order their writers appear. Done before the
+    // Delay lines, numbered in the order their endpoints appear. Done before the
     // walk so that a `DelayRead` compiled early already knows its line index.
     let lines = collect_lines(graph)?;
 
@@ -236,7 +236,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
             ..Rings::default()
         },
         param_lines: Rings {
-            nodes: lines.iter().map(|l| l.writer).collect(),
+            nodes: lines.iter().map(Line::owner).collect(),
             seconds: param.ring_seconds,
             ..Rings::default()
         },
@@ -282,13 +282,17 @@ fn resolve_follows(param: &mut cx::ParamHalf, sockets: &[((NodeId, u8), crate::i
 
 /// One delay line, as the compiler sees it.
 pub(crate) struct Line {
-    pub id: LineId,
-    /// The `DelayWrite` node, which is what the line's ring state is keyed to
-    /// across a program swap.
-    pub writer: NodeId,
+    pub id: DelayLineId,
+    pub writer: Option<NodeId>,
     /// What the line carries. An audio line with a writer closes an audio loop,
     /// which is what forces the fine evaluation grain.
     pub ty: PortType,
+}
+
+impl Line {
+    fn owner(&self) -> Option<RingOwner> {
+        self.writer.map(|writer| RingOwner::new(self.id, writer))
+    }
 }
 
 /// Collects delay line declarations across all nodes in the graph.
@@ -300,11 +304,6 @@ fn collect_lines(graph: &ResolvedGraph) -> Result<Vec<Line>, CompileError> {
     }
     Ok(cx.finish())
 }
-
-/// Stands in for "this line has no writer yet". Node ids are never reused, and
-/// `Graph::next_id` cannot reach `u32::MAX` without exhausting the counter
-/// first, so no real node can collide with it.
-pub(crate) const NO_WRITER: NodeId = NodeId::MAX;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
@@ -625,9 +624,10 @@ mod tests {
     #[test]
     fn a_loop_closed_through_a_delay_is_not_a_cycle() {
         let mut graph = Graph::new();
+        let line = crate::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::Param,
                 max_time: 1.0,
                 time: 0.25,
@@ -643,7 +643,7 @@ mod tests {
         );
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
@@ -655,7 +655,10 @@ mod tests {
         graph.connect_at(scale, 0, out, 0);
 
         let program = compile(&graph, SLOTS).expect("a delay is a graph cut, not an edge");
-        assert_eq!(program.param_lines.nodes, vec![write]);
+        assert_eq!(
+            program.param_lines.nodes,
+            vec![Some(RingOwner::new(line, write))]
+        );
         assert!(
             program
                 .ops
@@ -676,9 +679,10 @@ mod tests {
     #[test]
     fn delay_writes_are_emitted_after_everything_else() {
         let mut graph = Graph::new();
+        let line = crate::DelayLineId::new();
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 7,
+                line,
                 ty: PortType::Param,
                 max_time: 1.0,
                 time: 0.1,
@@ -688,7 +692,7 @@ mod tests {
         let source = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0, 0.0]);
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 7,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
@@ -702,47 +706,73 @@ mod tests {
         assert!(matches!(last, Op::DelayWrite { .. }));
     }
 
+    /// Adding taps does not consume another line, but an independent writer does.
+    #[test]
+    fn delay_capacity_counts_distinct_lines() {
+        for (ty, limit) in [
+            (PortType::Param, crate::MAX_DELAY_LINES),
+            (PortType::STEREO, crate::MAX_AUDIO_DELAY_LINES),
+        ] {
+            let mut graph = Graph::new();
+            for _ in 0..limit {
+                let (_, read) = graph.add_delay(ty, [0.0; 2]);
+                let tap = graph.add(graph.node(read).unwrap().kind.clone(), [0.0; 2]);
+                graph.node_mut(tap).unwrap().always_on = true;
+                graph.node_mut(read).unwrap().always_on = true;
+            }
+            assert!(compile(&graph, SLOTS).is_ok());
+            let (write, read) = graph.add_delay(ty, [0.0; 2]);
+            assert!(matches!(
+                compile(&graph, SLOTS),
+                Err(CompileError::TooLarge { limit: actual, .. }) if actual == limit
+            ));
+            graph.remove(write);
+            graph.remove(read);
+            assert!(compile(&graph, SLOTS).is_ok());
+        }
+    }
+
     #[test]
     fn two_writers_on_one_line_is_an_error_not_a_coin_toss() {
         let mut graph = Graph::new();
+        let line = DelayLineId::from_u128(u128::MAX);
         for _ in 0..2 {
             graph.add(
                 NodeKind::DelayWrite(DelayWrite {
-                    line: 3,
+                    line,
                     ty: PortType::Param,
                 }),
                 [0.0, 0.0],
             );
         }
-        assert!(matches!(
-            compile(&graph, SLOTS),
-            Err(CompileError::DuplicateDelayWrite { line: 3 })
-        ));
+        let conflict = compile(&graph, SLOTS).unwrap_err();
+        assert_eq!(conflict, CompileError::DuplicateDelayWrite { line });
+        assert!(conflict.to_string().contains(&line.to_string()));
     }
 
     #[test]
     fn the_two_halves_of_a_line_must_agree_on_what_it_carries() {
         let mut graph = Graph::new();
+        let line = DelayLineId::new();
         graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 1,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
         );
         graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 1,
+                line,
                 ty: PortType::STEREO,
                 max_time: 1.0,
                 time: 0.1,
             }),
             [0.0, 0.0],
         );
-        assert!(matches!(
-            compile(&graph, SLOTS),
-            Err(CompileError::DelayTypeMismatch { line: 1 })
-        ));
+        let conflict = compile(&graph, SLOTS).unwrap_err();
+        assert_eq!(conflict, CompileError::DelayTypeMismatch { line });
+        assert!(conflict.to_string().contains(&line.to_string()));
     }
 
     /// A known type mismatch stays editable so the wire can be repaired, but cannot run.

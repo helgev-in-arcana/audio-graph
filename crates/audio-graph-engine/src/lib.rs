@@ -37,7 +37,7 @@ mod port;
 
 pub use compile::{CompileEnv, CompileError, compile};
 pub use engine::{AudioContext, BlockContext, Engine, Granularity};
-pub use graph::{Endpoint, Graph, LineId, Link, Node};
+pub use graph::{Endpoint, Graph, Link, Node};
 pub use handoff::Handoff;
 pub use identity::{NodeId, PortKey, RowId};
 pub use ir::{
@@ -60,7 +60,7 @@ pub use nodes::{
 #[cfg(feature = "ui")]
 pub use nodes::{
     NodeGroup, catalogue,
-    widgets::{InstanceView, NODE_WIDTH, NodeAction, NodeUi, Touch, node_style},
+    widgets::{DelayLineView, InstanceView, NODE_WIDTH, NodeAction, NodeUi, Touch, node_style},
 };
 pub use notes::{Ended, MAX_LIVE_NOTES};
 pub use persistence::{

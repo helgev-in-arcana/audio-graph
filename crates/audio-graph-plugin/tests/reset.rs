@@ -41,9 +41,10 @@ fn one_block_of_delay() -> Wrapper {
                 }),
                 [0.0, 0.0],
             );
+            let line = audio_graph_engine::DelayLineId::new();
             let write = graph.add(
                 NodeKind::DelayWrite(DelayWrite {
-                    line: 0,
+                    line,
                     ty: PortType::STEREO,
                 }),
                 [200.0, 0.0],
@@ -51,7 +52,7 @@ fn one_block_of_delay() -> Wrapper {
             let seconds = FRAMES as f64 / LIVE.sample_rate as f64;
             let read = graph.add(
                 NodeKind::DelayRead(DelayRead {
-                    line: 0,
+                    line,
                     ty: PortType::STEREO,
                     max_time: seconds.max(0.01),
                     time: seconds,

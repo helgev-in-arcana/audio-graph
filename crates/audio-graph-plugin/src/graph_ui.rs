@@ -7,7 +7,7 @@
 //! Adding plugins, removing nodes, and replacing the document are deferred so
 //! the main thread can update the graph and its native children together.
 
-use audio_graph_engine::PortKey;
+use audio_graph_engine::{DelayLineView, PortKey};
 use std::path::PathBuf;
 
 use audio_graph_engine::{
@@ -176,6 +176,7 @@ const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.4..=2.0;
 
 /// Canvas state that belongs to the view rather than to the patch.
 pub struct GraphEditor {
+    delay_lines: Vec<DelayLineView>,
     epoch: Option<u64>,
     pan: Vec2,
     /// Canvas scale. Applied to positions *and* to the style the nodes are
@@ -212,6 +213,7 @@ pub struct GraphEditor {
 impl Default for GraphEditor {
     fn default() -> GraphEditor {
         GraphEditor {
+            delay_lines: Vec::new(),
             epoch: None,
             pan: Vec2::ZERO,
             zoom: 1.0,
@@ -302,6 +304,7 @@ impl GraphEditor {
         let mut to_connect: Option<(NodeId, PortKey, NodeId, PortKey)> = None;
         let mut to_disconnect: Option<(NodeId, PortKey)> = None;
 
+        DelayLineView::refresh(&mut self.delay_lines, graph);
         for index in 0..graph.nodes.len() {
             let id = graph.nodes[index].id;
             let pos =
@@ -498,12 +501,6 @@ impl GraphEditor {
 
         let inputs = graph.nodes[index].kind.input_ports();
         let outputs = graph.nodes[index].kind.output_ports();
-        // Not `title()`: a plugin node is named for what is loaded in it,
-        // and only the wrapper knows what that is.
-        let title = graph.nodes[index]
-            .kind
-            .ui_title(&node_ui(ctx, id, self.learning, &[]));
-
         let zoom = self.zoom;
         let width = NODE_WIDTH * zoom;
         let body = Rect::from_min_size(pos, Vec2::new(width, 0.0));
@@ -572,6 +569,9 @@ impl GraphEditor {
             })
             .collect();
 
+        let context = || node_ui(ctx, id, self.learning, &arriving, &self.delay_lines);
+        let title = graph.nodes[index].kind.ui_title(&context());
+
         // What the node's own controls asked the wrapper for, and which socket
         // the user asked to take away. Both are carried out after the closure
         // has given the graph back.
@@ -611,7 +611,7 @@ impl GraphEditor {
                         outcome.changed = true;
                     }
                 }
-                let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                let mut cx = context();
                 outcome.changed |= graph.nodes[index].kind.title_controls(ui, &mut cx);
                 actions.append(&mut cx.actions);
             };
@@ -671,7 +671,7 @@ impl GraphEditor {
                         outcome.changed = true;
                     }
                 }
-                let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                let mut cx = context();
                 let changed = graph.nodes[index].kind.controls(ui, &mut cx);
                 actions.append(&mut cx.actions);
                 changed
@@ -705,7 +705,7 @@ impl GraphEditor {
                                 dropped_output = Some(port.key);
                             }
                             if let Ok(port_index) = u8::try_from(i) {
-                                let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                                let mut cx = context();
                                 outcome.changed |= graph.nodes[index]
                                     .kind
                                     .output_control(ui, port_index, &mut cx);
@@ -778,7 +778,7 @@ impl GraphEditor {
                                 |ui| {
                                     ui.label(port.name.as_ref());
                                     if let Ok(port_index) = u8::try_from(i) {
-                                        let mut cx = node_ui(ctx, id, self.learning, &arriving);
+                                        let mut cx = context();
                                         outcome.changed |= graph.nodes[index]
                                             .kind
                                             .input_control(ui, port_index, wired, &mut cx);
@@ -1313,9 +1313,11 @@ fn node_ui<'a>(
     node: NodeId,
     learning: Option<(NodeId, u64, u32)>,
     inputs: &'a [Option<f64>],
+    delay_lines: &'a [DelayLineView],
 ) -> NodeUi<'a> {
     NodeUi {
         node,
+        delay_lines,
         plugin_name: ctx
             .plugin_names
             .iter()

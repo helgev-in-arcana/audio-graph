@@ -356,16 +356,17 @@ fn the_end_of_a_block_is_where_the_next_one_starts_and_nothing_moves_to_find_it(
         };
         let saw = graph.add(lfo(Waveform::Saw, 300.0), [0.0, 0.0]);
         let random = graph.add(lfo(Waveform::Random, 2000.0), [0.0, 0.0]);
+        let line = crate::DelayLineId::new();
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
         );
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::Param,
                 max_time: 1.0,
                 time: 2.0 * f64::from(RESOLUTION) / RATE,
@@ -451,9 +452,10 @@ fn the_end_of_a_block_is_where_the_next_one_starts_and_nothing_moves_to_find_it(
 fn feedback_graph(time: f64) -> (Graph, NodeId) {
     let mut graph = Graph::new();
     let seed = graph.add(NodeKind::SlotIn(SlotIn { slot: 1 }), [0.0, 0.0]);
+    let line = crate::DelayLineId::new();
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::Param,
             max_time: 1.0,
             time,
@@ -477,7 +479,7 @@ fn feedback_graph(time: f64) -> (Graph, NodeId) {
     );
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::Param,
         }),
         [0.0, 0.0],
@@ -543,6 +545,123 @@ fn recompiling_does_not_empty_a_delay_line() {
         "the line was emptied by the swap: {}",
         slots[SINK]
     );
+}
+
+/// An unplugged parameter writer drains its last value and then writes zero every row.
+#[test]
+fn disconnecting_a_parameter_writer_preserves_only_the_tail() {
+    let mut graph = Graph::new();
+    let source = graph.add(NodeKind::Constant(Constant { value: 0.75 }), [0.0; 2]);
+    let (write, read) = graph.add_delay(PortType::Param, [0.0; 2]);
+    let NodeKind::DelayRead(tap) = &mut graph.node_mut(read).unwrap().kind else {
+        unreachable!()
+    };
+    tap.time = seconds(32.0);
+    let sink = param_sink(&mut graph);
+    assert!(graph.connect_at(source, 0, write, 0));
+    assert!(graph.connect_at(read, 0, sink, 0));
+
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    engine.prepare(128, &[]);
+    let mut schedule = SlotSchedule::new(SLOTS + 1, 128, 32).unwrap();
+    let mut block = |graph: &Graph| {
+        publisher.publish(compile(graph, SLOTS).unwrap(), RATE);
+        assert!(engine.adopt(&publisher));
+        assert!(engine.run_block(
+            &mut schedule,
+            &[],
+            &[],
+            128,
+            Granularity::default(),
+            RATE,
+            120.0,
+            &[],
+            &mut [],
+            &mut subhost_adapter::NoInstances,
+        ));
+        std::array::from_fn(|row| schedule.row(row)[SINK])
+    };
+    assert_eq!(block(&graph), [0.0, 0.75, 0.75, 0.75]);
+    graph.disconnect_at(write, 0);
+    assert_eq!(block(&graph), [0.75, 0.0, 0.0, 0.0]);
+    assert_eq!(block(&graph), [0.0; 4]);
+    assert!(graph.connect_at(source, 0, write, 0));
+    assert_eq!(block(&graph), [0.0, 0.75, 0.75, 0.75]);
+}
+
+/// Removing several writers cannot leak a previous row into a silent tap or erase a live line.
+#[test]
+fn writerless_parameter_lines_do_not_exchange_history() {
+    let mut graph = Graph::new();
+    let mut writers = Vec::new();
+    let mut ports = crate::PluginPorts::default();
+    for id in 0..3 {
+        assert!(ports.add_param(id, "observe"));
+    }
+    let sink = graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2]);
+    for (index, value) in [0.0, 0.75, 0.25].into_iter().enumerate() {
+        let (write, read) = graph.add_delay(PortType::Param, [0.0; 2]);
+        let NodeKind::DelayRead(tap) = &mut graph.node_mut(read).unwrap().kind else {
+            unreachable!()
+        };
+        tap.time = seconds(32.0);
+        tap.max_time = if index == 2 { 0.02 } else { 0.01 };
+        writers.push(write);
+        let input = graph.add(NodeKind::Constant(Constant { value }), [0.0; 2]);
+        assert!(graph.connect_at(input, 0, write, 0));
+        assert!(graph.connect_at(read, 0, sink, index as u8));
+    }
+    let mut engine = Engine::new();
+    let mut run = |graph: &Graph| {
+        load(&mut engine, graph);
+        let mut lanes = [0.0; SLOTS + 3];
+        engine.run(&ctx(32), &mut lanes);
+        [lanes[SLOTS], lanes[SLOTS + 1], lanes[SLOTS + 2]]
+    };
+    assert_eq!(run(&graph), [0.0; 3]);
+    graph.remove(writers[0]);
+    assert_eq!(run(&graph), [0.0, 0.75, 0.25]);
+    graph.remove(writers[1]);
+    assert_eq!(run(&graph), [0.0, 0.0, 0.25]);
+    assert_eq!(run(&graph), [0.0, 0.0, 0.25]);
+}
+
+/// Moving a writer to a new line or replacing it on the same line starts with empty state.
+#[test]
+fn both_line_and_writer_must_match_to_keep_delay_state() {
+    let (mut graph, writer) = feedback_graph(seconds(32.0));
+    let mut engine = Engine::new();
+    let mut evaluate = |graph: &Graph| {
+        load(&mut engine, graph);
+        let mut slots = lanes();
+        slots[1] = 1.0;
+        engine.run(&ctx(32), &mut slots);
+        slots[SINK]
+    };
+    assert_eq!(evaluate(&graph), 0.5);
+    assert_eq!(evaluate(&graph), 0.75);
+    let new_line = crate::DelayLineId::new();
+    for node in &mut graph.nodes {
+        match &mut node.kind {
+            NodeKind::DelayRead(read) => read.line = new_line,
+            NodeKind::DelayWrite(write) => write.line = new_line,
+            _ => {}
+        }
+    }
+    assert_eq!(evaluate(&graph), 0.5);
+    let (source, port) = graph.source_at(writer, 0).unwrap();
+    graph.remove(writer);
+    let replacement = graph.add(
+        NodeKind::DelayWrite(DelayWrite {
+            line: new_line,
+            ty: PortType::Param,
+        }),
+        [0.0; 2],
+    );
+    assert!(graph.connect_at(source, port, replacement, 0));
+    assert_eq!(evaluate(&graph), 0.5);
+    assert_eq!(evaluate(&graph), 0.75);
 }
 
 /// Verifies that parameter delay times below one sub-block are clamped to the minimum floor.
@@ -2218,6 +2337,126 @@ fn a_channel_no_op_writes_is_cleared() {
     assert!(daw_out[8..].iter().all(|&s| s == 0.0), "{daw_out:?}");
 }
 
+/// An unplugged audio writer advances once per sub-block after all its taps have read.
+#[test]
+fn disconnecting_an_audio_writer_plays_each_tap_once() {
+    let mut graph = Graph::new();
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (write, tap) = audio_delay(&mut graph, 64.0);
+    let NodeKind::DelayRead(mut later) = graph.node(tap).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    later.time = seconds(96.0);
+    let later = graph.add(NodeKind::DelayRead(later), [0.0; 2]);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0, 0.0])), [0.0; 2]);
+    assert!(graph.connect_at(input, 0, write, 0));
+    assert!(graph.connect_at(tap, 0, mix, 0));
+    assert!(graph.connect_at(later, 0, mix, 2));
+    assert!(graph.connect_at(mix, 0, output, 0));
+
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    engine.prepare(128, &[2]);
+    publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+    assert!(engine.adopt(&publisher));
+    let mut out = [0.0; 256];
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    graph.disconnect_at(write, 0);
+    publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+    assert!(engine.adopt(&publisher));
+    engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+    let mut expected = impulse(128, 0);
+    expected[32] = 1.0;
+    expected[128 + 32] = 1.0;
+    assert_eq!(out.as_slice(), expected);
+}
+
+/// Moving a writer away and back resets just its own line, even if playback skips the move.
+#[test]
+fn an_unadopted_publication_breaks_a_delay_writers_continuity() {
+    let (mut graph, param) = feedback_graph(seconds(32.0));
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (audio, tap) = audio_delay(&mut graph, 64.0);
+    assert!(graph.connect_at(input, 0, audio, 0));
+    assert!(graph.connect_at(tap, 0, output, 0));
+    for moved in [param, audio] {
+        let mut other = graph.clone();
+        let NodeKind::DelayWrite(writer) = &mut other.node_mut(moved).unwrap().kind else {
+            unreachable!()
+        };
+        writer.line = crate::DelayLineId::new();
+        for adopt_move in [false, true] {
+            let publisher = crate::ProgramPublisher::default();
+            let publish = |g| publisher.publish(compile(g, SLOTS).unwrap(), RATE);
+            let mut engine = Engine::new();
+            engine.prepare(128, &[2]);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            let mut slots = lanes();
+            slots[1] = 1.0;
+            engine.run(&ctx(32), &mut slots);
+            let mut out = [0.0; 256];
+            engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+            publish(&other);
+            if adopt_move {
+                assert!(engine.adopt(&publisher));
+            }
+            publish(&graph);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            slots[1] = 0.0;
+            engine.run(&ctx(32), &mut slots);
+            engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+            assert_eq!(slots[SINK], if moved == param { 0.0 } else { 0.25 });
+            assert_eq!(out[0], if moved == audio { 0.0 } else { 1.0 });
+            engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+            assert_eq!(out[0], 1.0, "the returned line keeps its new history");
+        }
+    }
+}
+
+/// Reactivating the same graph preserves both write positions until an explicit reset.
+#[test]
+fn reactivation_keeps_a_continuous_writers_history() {
+    let (mut graph, _) = feedback_graph(seconds(32.0));
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (audio, tap) = audio_delay(&mut graph, 64.0);
+    assert!(graph.connect_at(input, 0, audio, 0));
+    assert!(graph.connect_at(tap, 0, output, 0));
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    let activate = |engine: &mut Engine| {
+        engine.prepare(128, &[2]);
+        publisher.reset();
+        publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+        assert!(engine.adopt(&publisher));
+    };
+    activate(&mut engine);
+    let mut slots = lanes();
+    slots[1] = 1.0;
+    engine.run(&ctx(32), &mut slots);
+    let mut out = [0.0; 256];
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    drop(engine.release());
+    activate(&mut engine);
+    slots[1] = 0.0;
+    engine.run(&ctx(32), &mut slots);
+    assert_eq!(slots[SINK], 0.25);
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    assert_eq!(out[0], 1.0);
+    engine.reset();
+    engine.run(&ctx(32), &mut slots);
+    assert_eq!(slots[SINK], 0.0);
+    engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+    assert_eq!(out, [0.0; 256]);
+}
+
 /// A line whose writer loses its input keeps its ring across the swap, so
 /// the write head has to go on advancing for the line to drain.
 #[test]
@@ -3357,16 +3596,17 @@ fn a_second_delay_does_not_reach_into_the_first() {
             // A whole second loop, wired to nothing that is heard. It
             // exists to be compiled after the first one's write and to ask
             // the pool for a buffer while doing it.
+            let line = crate::DelayLineId::new();
             let other = graph.add(
                 NodeKind::DelayWrite(DelayWrite {
-                    line: 1,
+                    line,
                     ty: PortType::STEREO,
                 }),
                 [0.0, 0.0],
             );
             let tap = graph.add(
                 NodeKind::DelayRead(DelayRead {
-                    line: 1,
+                    line,
                     ty: PortType::STEREO,
                     max_time: 0.05,
                     time: seconds(64.0),
@@ -3429,18 +3669,19 @@ fn stereo_out(graph: &mut Graph) -> NodeId {
     )
 }
 
-/// The two halves of an audio delay line, on line 0, `samples` back.
+/// The two halves of an audio delay line, `samples` back.
 fn audio_delay(graph: &mut Graph, samples: f64) -> (NodeId, NodeId) {
+    let line = crate::DelayLineId::new();
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::STEREO,
         }),
         [0.0, 0.0],
     );
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::STEREO,
             // Room for the sweeps, without asking for a megabyte of ring.
             max_time: 0.05,
@@ -4163,12 +4404,12 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
 
     // Publishing again with nothing changed hands over no ring at all.
     let mut again = compile(&graph, SLOTS).unwrap();
-    let sized_again = again.size_rings(RATE, &sized);
+    again.size_rings(RATE, &sized);
     assert!(
         again.audio_lines.rings[0].is_empty(),
         "an unchanged line is left alone"
     );
-    assert_eq!(sized_again, sized);
+    assert_eq!(again.audio_lines.nodes, program.audio_lines.nodes);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4340,16 +4581,17 @@ fn delays_in_different_stages_keep_their_own_read_positions() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (first_write, first_read) = audio_delay(&mut graph, 64.0);
+    let line = crate::DelayLineId::new();
     let second_write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 1,
+            line,
             ty: PortType::STEREO,
         }),
         [0.0, 0.0],
     );
     let second_read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 1,
+            line,
             ty: PortType::STEREO,
             max_time: 0.05,
             time: seconds(96.0),
@@ -4930,16 +5172,17 @@ fn a_parameter_delay_reaches_as_far_at_any_resolution() {
     let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
     let mut graph = Graph::new();
     let slot = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
+    let line = crate::DelayLineId::new();
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::Param,
         }),
         [0.0, 0.0],
     );
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::Param,
             max_time: 1.0,
             time: DELAY,
