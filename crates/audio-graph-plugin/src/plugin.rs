@@ -95,7 +95,7 @@ impl Default for Wrapper {
             shared,
             engine: Engine::new(),
             schedule: SlotSchedule::new(LANES, 0, subhost_adapter::DEFAULT_RESOLUTION).unwrap(),
-            daw_slots: vec![0.0; SLOT_COUNT],
+            daw_slots: Vec::with_capacity(SLOT_COUNT),
             events: Vec::new(),
             events_dropped: 0,
             out_events: InstanceEventSink::new(),
@@ -171,7 +171,7 @@ impl Wrapper {
     /// Called at activate rather than eagerly, because nice-plug restores
     /// persisted fields before activate and the sub-plugin has to be loaded
     /// with the sample rate the DAW is about to give us.
-    fn restore_state(&mut self) -> bool {
+    fn restore_state(&self) {
         let received = self.params.state.received();
         let fresh = received.json.is_empty();
         let document = if fresh {
@@ -185,7 +185,7 @@ impl Wrapper {
                 self.shared
                     .retain_state(&received.json, error, received.generation);
                 self.params.state.acknowledge(received.generation);
-                return false;
+                return;
             }
         };
         self.shared.restore_document(document);
@@ -202,7 +202,9 @@ impl Wrapper {
         if self.params.state.acknowledge(received.generation) {
             self.shared.store_state();
         }
-        fresh
+        if fresh {
+            self.load_development_override();
+        }
     }
 
     /// Load a sub-plugin specified via environment variables, used for headless development and testing.
@@ -212,7 +214,7 @@ impl Wrapper {
     ///
     /// Only consulted when nothing was restored from state, so it can never
     /// override a real project.
-    fn load_development_override(&mut self) {
+    fn load_development_override(&self) {
         let Ok(path) = std::env::var("AUDIO_GRAPH_SUB") else {
             return;
         };
@@ -266,14 +268,7 @@ impl Wrapper {
         // on every activation, and a preset dropped on a patch that does have
         // one would never be read at all.
         if self.shared.state_is_unseen() {
-            // Nothing to start the blob's sub-plugins against yet: the
-            // configuration this activation carries is settled further down,
-            // and starting them here as well would leave a processor that
-            // never gets handed back.
-            self.shared.main().config = None;
-            if self.restore_state() {
-                self.load_development_override();
-            }
+            self.restore_state();
         }
 
         let max_block = config.max_buffer_size;
@@ -291,7 +286,6 @@ impl Wrapper {
 
         self.input_scratch = vec![0.0; (total_in * max_block) as usize];
         self.output_scratch = vec![0.0; (self.channels * max_block) as usize];
-        self.daw_slots = vec![0.0; SLOT_COUNT];
         self.events = Vec::with_capacity(1024);
         self.events_dropped = 0;
         self.out_events = InstanceEventSink::with_capacity(256);
@@ -825,7 +819,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use subhost_adapter::{InstanceId, SubHostContext};
 
-        let mut wrapper = Wrapper::default();
+        let wrapper = Wrapper::default();
         let state = &wrapper.params.state;
         let pending = state.state_change_flag();
         let take = || pending.swap(false, Ordering::AcqRel);
