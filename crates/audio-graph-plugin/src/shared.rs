@@ -846,9 +846,7 @@ impl Shared {
             return Ok(true);
         }
         match edit {
-            GraphEdit::AddPlugin { path, pos } => {
-                self.add_plugin(&path, pos)?;
-            }
+            GraphEdit::AddPlugin { path, pos } => return self.add_plugin(&path, pos).map(|_| true),
             GraphEdit::RemoveNode(node) => {
                 let owns_child = {
                     let patch = self.patch();

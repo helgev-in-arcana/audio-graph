@@ -12,6 +12,32 @@ fn add(path: &std::path::Path) -> GraphEdit {
     }
 }
 
+/// Adding a child through the graph editor publishes its prepared program exactly once.
+#[test]
+fn adding_a_child_does_not_republish_the_same_graph() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = Wrapper::default();
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    let shared = wrapper.shared();
+    let mut engine = audio_graph_engine::Engine::new();
+    assert!(shared.adopt_program(&mut engine));
+    let before = engine.publication();
+    let path = fixture_as_clap("single-publication");
+    assert!(
+        shared
+            .edit_graph(shared.document_generation(), add(&path))
+            .unwrap()
+    );
+    assert!(shared.adopt_program(&mut engine));
+    assert_eq!(engine.publication(), before + 1);
+    assert_eq!(
+        saved(&wrapper).graph.nodes.len(),
+        shared.graph().nodes.len()
+    );
+}
+
 /// Node deletion and whole-document replacement release native and saved ownership together.
 #[test]
 fn editing_child_nodes_releases_instances_and_preserves_explicit_empty_graphs() {
