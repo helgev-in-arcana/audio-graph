@@ -12,7 +12,7 @@
 //! and calling `resizeView` against a dead window, and crashes.
 
 use vst3::ComRef;
-use vst3::Steinberg::{IPlugFrame, IPlugView, IPlugViewTrait, ViewRect, kResultOk, kResultTrue};
+use vst3::Steinberg::{IPlugView, IPlugViewTrait, ViewRect, kResultOk, kResultTrue};
 use vst3_host::Vst3View;
 
 use crate::PLATFORM_TYPE;
@@ -175,10 +175,7 @@ impl EditorWindow {
 
 impl Drop for EditorWindow {
     fn drop(&mut self) {
-        // Enforce proper teardown sequencing when the editor is dropped.
         self.close();
-        // `frame` is dropped after the view has been told to forget it.
-        let _ = &self.frame;
     }
 }
 
@@ -216,7 +213,3 @@ fn view_size(view: &Vst3View) -> Option<Size> {
 pub fn can_resize(view: &Vst3View) -> bool {
     unsafe { native(view).canResize() == kResultTrue }
 }
-
-/// Suppress the unused-import warning on platforms without a window backend.
-#[allow(dead_code)]
-type _Unused = IPlugFrame;

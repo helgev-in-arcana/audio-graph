@@ -50,9 +50,6 @@ pub(crate) struct ClapEditor {
     /// Last size the plugin was told about, so a user-driven resize is only
     /// forwarded when it is genuinely new.
     last_reported: Size,
-    /// Guards against running the teardown twice, since `close` is called both
-    /// explicitly and from `Drop`.
-    closed: bool,
 }
 
 impl ClapEditor {
@@ -98,7 +95,6 @@ impl ClapEditor {
                 gui,
                 window,
                 last_reported: size,
-                closed: false,
             }),
             Err(e) => {
                 if let Some(destroy) = ext.destroy {
@@ -218,34 +214,20 @@ impl ClapEditor {
         }
         self.last_reported = adjusted;
     }
-
-    /// Tear the editor down in the order the format requires.
-    ///
-    /// Safe to call more than once.
-    pub(crate) fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        let ext = unsafe { &*self.gui };
-        unsafe {
-            // 1. Stop it drawing while its parent is still alive.
-            if let Some(hide) = ext.hide {
-                hide(self.plugin);
-            }
-            // 2. Let it release everything it made inside our window.
-            if let Some(destroy) = ext.destroy {
-                destroy(self.plugin);
-            }
-        }
-        // 3. The window drops last, with the field.
-    }
 }
 
 impl Drop for ClapEditor {
     fn drop(&mut self) {
-        // Ensure proper teardown sequence is always executed on drop.
-        self.close();
+        let ext = unsafe { &*self.gui };
+        // The container window must outlive the plugin's GUI.
+        unsafe {
+            if let Some(hide) = ext.hide {
+                hide(self.plugin);
+            }
+            if let Some(destroy) = ext.destroy {
+                destroy(self.plugin);
+            }
+        }
     }
 }
 
