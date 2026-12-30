@@ -411,8 +411,8 @@ impl Vst3Plugin {
 
     /// Returns every bus declared by the plugin and note input/output capabilities.
     ///
-    pub fn io_layout(&self) -> plugin_host_api::IoLayout {
-        self.io.clone()
+    pub fn io_layout(&self) -> &plugin_host_api::IoLayout {
+        &self.io
     }
 
     fn read_io_layout(&self) -> Result<plugin_host_api::IoLayout> {
@@ -453,7 +453,15 @@ impl Vst3Plugin {
         Ok(plugin_host_api::IoLayout {
             inputs: buses(audio, input)?,
             outputs: buses(audio, output)?,
-            accepts_notes: !buses(event, input)?.is_empty(),
+            note_inputs: buses(event, input)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, bus)| plugin_host_api::NoteInput {
+                    channels: Some(bus.channels),
+                    routable: index == 0,
+                    ..Default::default()
+                })
+                .collect(),
             emits_notes: !buses(event, output)?.is_empty(),
         })
     }
@@ -667,7 +675,7 @@ impl SubPluginMain for Vst3Plugin {
         &self.params
     }
 
-    fn io_layout(&self) -> plugin_host_api::IoLayout {
+    fn io_layout(&self) -> &plugin_host_api::IoLayout {
         Vst3Plugin::io_layout(self)
     }
 
@@ -1334,7 +1342,7 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
     let activation = [
         (audio, input, io.inputs.len() as i32, inputs.len()),
         (audio, output, io.outputs.len() as i32, outputs.len()),
-        (event, input, event_count(input), 1),
+        (event, input, io.note_inputs.len() as i32, 1),
         (event, output, event_count(output), 0),
     ];
     let mut setup = ProcessSetup {

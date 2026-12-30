@@ -27,7 +27,7 @@ pub use events::{
 };
 pub use ownership::{MainThread, Processor, reclaim_main_thread};
 pub use params::{
-    BusInfo, Capabilities, IoLayout, NoteDialects, ParamFlags, ParamId, ParamInfo,
+    BusInfo, Capabilities, IoLayout, NoteDialects, NoteInput, ParamFlags, ParamId, ParamInfo,
     ParamInterpolation, ParamSnapshot, ParamValue, VoiceInfo,
 };
 pub use traits::{

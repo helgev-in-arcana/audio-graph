@@ -244,15 +244,7 @@ impl SubPluginMain for Plugin {
         delegate!(&self.inner, voice_info())
     }
 
-    fn note_dialects(&self) -> plugin_host_api::NoteDialects {
-        delegate!(&self.inner, note_dialects())
-    }
-
-    fn note_end_ports(&self) -> Vec<i16> {
-        delegate!(&self.inner, note_end_ports())
-    }
-
-    fn io_layout(&self) -> IoLayout {
+    fn io_layout(&self) -> &IoLayout {
         delegate!(&self.inner, io_layout())
     }
 

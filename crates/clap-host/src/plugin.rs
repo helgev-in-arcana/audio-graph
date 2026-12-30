@@ -55,9 +55,9 @@ use clap_sys::process::{
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use plugin_host_api::{
     AudioBuffers, AudioConfig, BusInfo, Capabilities, Event, EventSink, HostContext, HostError,
-    IoLayout, MainThread, NoteDialects, ParamFlags, ParamId, ParamInfo, ParamInterpolation,
-    ParamSnapshot, ParamValue, ProcessStatus, Processor, RestartReason, Result, SubPluginMain,
-    SubPluginProcessor, TimeContext, VoiceInfo, reclaim_main_thread,
+    IoLayout, MainThread, NoteDialects, NoteInput, ParamFlags, ParamId, ParamInfo,
+    ParamInterpolation, ParamSnapshot, ParamValue, ProcessStatus, Processor, RestartReason, Result,
+    SubPluginMain, SubPluginProcessor, TimeContext, VoiceInfo, reclaim_main_thread,
 };
 
 use crate::events::{InputEvents, OutputEvents, to_transport};
@@ -78,23 +78,6 @@ const MAX_EVENTS_PER_BLOCK: usize = 2048;
 /// CLAP leaves it to the host; every plugin in practice writes far less, and a
 /// value that needs more than this to display is not one a knob can show.
 const PARAM_TEXT_CAPACITY: usize = 256;
-
-/// Every audio port of one plugin, in declaration order.
-///
-/// Only names of known ports can be refreshed while active.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PortLayout {
-    inputs: Vec<BusInfo>,
-    outputs: Vec<BusInfo>,
-}
-
-#[derive(Default)]
-struct NotePorts {
-    accepts: bool,
-    emits: bool,
-    end_ports: Vec<i16>,
-    dialects: NoteDialects,
-}
 
 /// Each wider scan includes the narrower ones, so requests can coalesce
 /// without losing a structural change to a subsequent rename.
@@ -122,9 +105,8 @@ pub struct ClapPlugin {
 
     class: ClassInfo,
     params: Vec<ParamInfo>,
-    ports: PortLayout,
+    ports: IoLayout,
     rescan: Rescan,
-    notes: NotePorts,
 
     ext_params: *const clap_plugin_params,
     ext_state: *const clap_plugin_state,
@@ -233,10 +215,6 @@ impl ClapPlugin {
         let ext_render = unsafe { extension::<clap_plugin_render>(plugin, CLAP_EXT_RENDER) };
         let ext_voice_info =
             unsafe { extension::<clap_plugin_voice_info>(plugin, CLAP_EXT_VOICE_INFO) };
-        let ext_audio_ports =
-            unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
-        let ext_note_ports =
-            unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
         // Both spellings: the id gained a version suffix when the extension
         // left draft, and plugins in the wild answer to either.
         let mut ext_ports_activation = unsafe {
@@ -253,8 +231,7 @@ impl ClapPlugin {
 
         let instance = Arc::new(MainThread::new(instance));
         let params = unsafe { read_params(plugin, ext_params) }?;
-        let ports = unsafe { read_ports(plugin, ext_audio_ports, None) }?;
-        let notes = unsafe { read_note_ports(plugin, ext_note_ports) }?;
+        let ports = unsafe { read_layout(plugin) }?;
 
         Ok(ClapPlugin {
             instance,
@@ -262,7 +239,6 @@ impl ClapPlugin {
             params,
             ports,
             rescan: Rescan::None,
-            notes,
             ext_params,
             ext_state,
             ext_latency,
@@ -312,13 +288,8 @@ impl ClapPlugin {
     }
 
     /// The plugin's declared audio buses and note capability.
-    pub fn io_layout(&self) -> IoLayout {
-        IoLayout {
-            inputs: self.ports.inputs.clone(),
-            outputs: self.ports.outputs.clone(),
-            accepts_notes: self.notes.accepts,
-            emits_notes: self.notes.emits,
-        }
+    pub fn io_layout(&self) -> &IoLayout {
+        &self.ports
     }
 
     /// Whether the plugin offers an editor at all.
@@ -657,18 +628,10 @@ impl SubPluginMain for ClapPlugin {
             self.rescan = Rescan::All;
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
-        let ports = if scan >= Rescan::AudioNames {
-            let ext = unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
-            let known = (scan == Rescan::AudioNames).then_some(&self.ports);
-            Some(unsafe { read_ports(plugin, ext, known) }?)
-        } else {
-            None
-        };
-        let notes = if scan == Rescan::All {
-            let ext = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
-            Some(unsafe { read_note_ports(plugin, ext) }?)
-        } else {
-            None
+        let ports = match scan {
+            Rescan::All => Some(unsafe { read_layout(plugin) }?),
+            Rescan::AudioNames => Some(unsafe { read_ports(plugin, Some(&self.ports)) }?),
+            _ => None,
         };
         self.rescan = Rescan::None;
         self.apply_metadata(self.instance.get().host.take_metadata_requests());
@@ -679,11 +642,12 @@ impl SubPluginMain for ClapPlugin {
             ));
         }
         self.params = params;
-        if let Some(ports) = ports {
+        if let Some(mut ports) = ports {
+            if scan == Rescan::AudioNames {
+                ports.note_inputs = std::mem::take(&mut self.ports.note_inputs);
+                ports.emits_notes = self.ports.emits_notes;
+            }
             self.ports = ports;
-        }
-        if let Some(notes) = notes {
-            self.notes = notes;
         }
         Ok(MetadataUpdate::Refreshed)
     }
@@ -692,20 +656,12 @@ impl SubPluginMain for ClapPlugin {
         &self.params
     }
 
-    fn io_layout(&self) -> IoLayout {
+    fn io_layout(&self) -> &IoLayout {
         ClapPlugin::io_layout(self)
     }
 
     fn voice_info(&self) -> Option<VoiceInfo> {
         self.voices
-    }
-
-    fn note_dialects(&self) -> NoteDialects {
-        self.notes.dialects
-    }
-
-    fn note_end_ports(&self) -> Vec<i16> {
-        self.notes.end_ports.clone()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -716,7 +672,11 @@ impl SubPluginMain for ClapPlugin {
             poly_modulation: any(ParamFlags::POLY_MODULATABLE),
             // CLAP note expressions ride the plugin's note input, and only the
             // CLAP dialect carries them; a MIDI-only port cannot.
-            note_expression: !self.notes.end_ports.is_empty(),
+            note_expression: self
+                .ports
+                .note_inputs
+                .iter()
+                .any(NoteInput::reports_note_end),
             // CLAP plugins may add and remove parameters and tell the host
             // through `clap.params`, which `tick` acts on.
             dynamic_params: true,
@@ -1044,7 +1004,7 @@ struct BindingPlan {
 /// mismatch on a bus the graph actually uses is refused here rather than
 /// papered over. Silently adapting a width is how a compressor ends up ducking
 /// against half a sidechain.
-fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
+fn bind_ports(ports: &IoLayout, config: &AudioConfig) -> Result<BindingPlan> {
     let bind = |ports: &[BusInfo], main: u32, aux: plugin_host_api::AuxBuses, direction: &str| {
         let mut bindings = Vec::with_capacity(ports.len());
         let mut caller = 0;
@@ -1583,15 +1543,12 @@ unsafe fn read_params(
 }
 
 /// # Safety
-/// `plugin` must be live and `ext` must be its audio port extension or null.
+/// `plugin` must be live.
 /// An active plugin permits only name updates on previously scanned ports.
-unsafe fn read_ports(
-    plugin: *const clap_plugin,
-    ext: *const clap_plugin_audio_ports,
-    known: Option<&PortLayout>,
-) -> Result<PortLayout> {
+unsafe fn read_ports(plugin: *const clap_plugin, known: Option<&IoLayout>) -> Result<IoLayout> {
+    let ext = unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
     if ext.is_null() {
-        return Ok(PortLayout::default());
+        return Ok(IoLayout::default());
     }
     let (Some(count), Some(get)) = (unsafe { ((*ext).count, (*ext).get) }) else {
         return Err(HostError::InvalidState(
@@ -1628,62 +1585,61 @@ unsafe fn read_ports(
             .collect()
     };
 
-    Ok(PortLayout {
+    Ok(IoLayout {
         inputs: side(true, known.map(|ports| ports.inputs.as_slice()))?,
         outputs: side(false, known.map(|ports| ports.outputs.as_slice()))?,
+        ..Default::default()
     })
 }
 
 /// # Safety
-/// `plugin` must be live; `ext` may be null.
-unsafe fn read_note_ports(
-    plugin: *const clap_plugin,
-    ext: *const clap_plugin_note_ports,
-) -> Result<NotePorts> {
+/// `plugin` must be live and inactive while its input and output lists are queried.
+unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
+    let mut layout = unsafe { read_ports(plugin, None) }?;
+    let ext = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
     if ext.is_null() {
-        return Ok(NotePorts::default());
+        return Ok(layout);
     }
     let (Some(count), Some(get)) = (unsafe { ((*ext).count, (*ext).get) }) else {
         return Err(HostError::InvalidState(
             "incomplete note port extension".into(),
         ));
     };
-
-    let inputs = unsafe { count(plugin, true) };
-    let mut notes = NotePorts {
-        accepts: inputs != 0,
-        emits: unsafe { count(plugin, false) } != 0,
-        ..NotePorts::default()
-    };
-
-    // Unioned across input ports rather than reported per port: the caller is
-    // asking what this plugin can be spoken to in, not which socket does what.
-    let mut dialects = 0u32;
-    for index in 0..inputs {
+    layout.emits_notes = unsafe { count(plugin, false) } != 0;
+    for index in 0..unsafe { count(plugin, true) } {
         let mut raw: clap_note_port_info = unsafe { std::mem::zeroed() };
         if !unsafe { get(plugin, index, true, &mut raw) } {
             return Err(HostError::InvalidState(
                 "note port enumeration failed".into(),
             ));
         }
-        dialects |= raw.supported_dialects;
-        if raw.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0
-            && let Ok(port) = i16::try_from(index)
-        {
-            notes.end_ports.push(port);
-        }
+        let supported = dialects(raw.supported_dialects);
+        let preferred = dialects(raw.preferred_dialect);
+        layout.note_inputs.push(NoteInput {
+            id: Some(raw.id),
+            channels: None,
+            supported,
+            preferred,
+            routable: i16::try_from(index).is_ok()
+                && (supported.contains(NoteDialects::CLAP)
+                    || supported.contains(NoteDialects::MIDI)
+                    || supported.contains(NoteDialects::MIDI_MPE)),
+        });
     }
+    Ok(layout)
+}
 
+fn dialects(bits: u32) -> NoteDialects {
+    let mut result = NoteDialects::NONE;
     for (bit, dialect) in [
         (CLAP_NOTE_DIALECT_CLAP, NoteDialects::CLAP),
         (CLAP_NOTE_DIALECT_MIDI, NoteDialects::MIDI),
         (CLAP_NOTE_DIALECT_MIDI_MPE, NoteDialects::MIDI_MPE),
         (CLAP_NOTE_DIALECT_MIDI2, NoteDialects::MIDI2),
     ] {
-        notes.dialects.set(dialect, dialects & bit != 0);
+        result.set(dialect, bits & bit != 0);
     }
-
-    Ok(notes)
+    result
 }
 
 #[cfg(test)]
@@ -1769,10 +1725,11 @@ mod tests {
         }
     }
 
-    fn stereo_effect() -> PortLayout {
-        PortLayout {
+    fn stereo_effect() -> IoLayout {
+        IoLayout {
             inputs: vec![port("Main", 2, true), port("Sidechain", 2, false)],
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         }
     }
 
@@ -1844,9 +1801,10 @@ mod tests {
             port("Aux", 1, false),
             port("Unused", 2, false),
         ];
-        let layout = PortLayout {
+        let layout = IoLayout {
             inputs: ports.clone(),
             outputs: ports,
+            ..Default::default()
         };
         let config = AudioConfig {
             input_channels: 0,
@@ -1887,9 +1845,10 @@ mod tests {
 
     #[test]
     fn a_width_the_plugin_does_not_have_is_refused() {
-        let mono = PortLayout {
+        let mono = IoLayout {
             inputs: vec![port("Main", 1, true)],
             outputs: vec![port("Main", 1, true)],
+            ..Default::default()
         };
         // Adapting silently is how half a buffer ends up uninitialised; the
         // VST3 backend refuses the same case.
@@ -1899,9 +1858,10 @@ mod tests {
 
     #[test]
     fn an_instrument_with_no_input_port_is_fine() {
-        let instrument = PortLayout {
+        let instrument = IoLayout {
             inputs: Vec::new(),
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         };
         let config = AudioConfig {
             input_channels: 0,
@@ -1914,9 +1874,10 @@ mod tests {
 
     #[test]
     fn extra_output_ports_are_written_somewhere_harmless() {
-        let two_out = PortLayout {
+        let two_out = IoLayout {
             inputs: vec![port("Main", 2, true)],
             outputs: vec![port("Main", 2, true), port("Aux", 2, false)],
+            ..Default::default()
         };
         let plan = bind_ports(&two_out, &AudioConfig::default()).expect("bind");
         assert_eq!(plan.outputs[1].1, Binding::Scratch(0));
@@ -1925,9 +1886,10 @@ mod tests {
 
     #[test]
     fn wiring_an_aux_the_plugin_lacks_is_refused() {
-        let plain = PortLayout {
+        let plain = IoLayout {
             inputs: vec![port("Main", 2, true)],
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         };
         let config = AudioConfig {
             aux_inputs: AuxBuses::new(&[2]),

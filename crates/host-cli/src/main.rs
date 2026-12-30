@@ -329,12 +329,12 @@ fn cmd_buses(args: &[String]) -> Result<(), String> {
     };
     show("audio in ", &layout.inputs);
     show("audio out", &layout.outputs);
-    println!("  notes in:  {}", layout.accepts_notes);
+    println!("  notes in:  {}", layout.accepts_notes());
     println!("  notes out: {}", layout.emits_notes);
 
     // The same thing again, as the graph will show it.
     println!("\nas a plugin node:");
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
+    let ports = audio_graph_engine::PluginPorts::from_layout(layout, 0)?;
     let node = audio_graph_engine::NodeKind::Plugin(audio_graph_engine::Plugin { ports });
     for port in node.input_ports() {
         println!("  in  {} ({})", port.name, port.ty.label());
@@ -431,11 +431,19 @@ fn cmd_params(args: &[String]) -> Result<(), String> {
     println!("{} [{}]", plugin.name(), plugin.class().category);
     println!("buses: {ins} in / {outs} out");
     println!("capabilities: {:?}", plugin.capabilities());
-    // Empty for VST3, which has one way to deliver a note and no name for it.
-    let dialects = SubPluginMain::note_dialects(&plugin);
-    if dialects != plugin_host::NoteDialects::NONE {
-        let names: Vec<_> = dialects.names().collect();
-        println!("note dialects: {}", names.join(", "));
+    for (index, port) in plugin.io_layout().note_inputs.iter().enumerate() {
+        println!(
+            "note input {index}: routable {}, note end {}",
+            port.routable,
+            port.reports_note_end()
+        );
+        if port.supported != plugin_host::NoteDialects::NONE {
+            println!(
+                "  dialects: {} (preferred: {})",
+                port.supported.names().collect::<Vec<_>>().join(", "),
+                port.preferred.names().collect::<Vec<_>>().join(", ")
+            );
+        }
     }
     // Only CLAP instruments answer this, so most plugins print nothing rather
     // than a line of zeroes.
@@ -1873,7 +1881,8 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
     let loaded = render::load(Path::new(plugin), args.get(2).map(String::as_str))?;
     let reference = patch_state::reference(loaded.class());
     let layout = loaded.io_layout();
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
+    let ports = audio_graph_engine::PluginPorts::from_layout(layout, 0)?;
+    let output_names: Vec<_> = layout.outputs.iter().map(|bus| bus.name.clone()).collect();
     drop(loaded);
 
     let outputs = ports.audio_out.len();
@@ -1983,11 +1992,10 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
     };
 
     let mut rendered = Vec::with_capacity(reachable);
-    for socket in 0..reachable {
+    for (socket, name) in output_names.iter().take(reachable).enumerate() {
         let outcome = run(socket)?;
         println!(
-            "  socket {socket} ({}): peak {:.6}  rms {:.6}",
-            layout.outputs[socket].name,
+            "  socket {socket} ({name}): peak {:.6}  rms {:.6}",
             outcome.audio.peak(),
             outcome.audio.rms()
         );
@@ -3245,7 +3253,7 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
     let loaded = render::load(Path::new(plugin), None)?;
     let reference = patch_state::reference(loaded.class());
     let layout = loaded.io_layout();
-    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
+    let mut ports = audio_graph_engine::PluginPorts::from_layout(layout, 0)?;
     // One parameter socket, as if the user had pressed "+ param" once.
     if let Some(first) = loaded.params().first() {
         ports.add_param(first.id.0, first.name.clone());

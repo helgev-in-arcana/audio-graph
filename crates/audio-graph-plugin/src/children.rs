@@ -78,7 +78,7 @@ impl Children {
             refresh(plugin)?;
             layout = plugin.io_layout();
         }
-        Ok((layout, plugin.latency_samples()))
+        Ok((layout.clone(), plugin.latency_samples()))
     }
     pub fn restore(
         record: &PluginRecord,

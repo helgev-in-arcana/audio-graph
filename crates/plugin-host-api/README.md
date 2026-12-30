@@ -139,8 +139,9 @@ from the updated descriptors before activating. Failed updates remain pending.
 `io_layout` only reads; request desired main widths explicitly with
 `request_main_bus_channels` while inactive.
 
-`NoteEnd` represents native voice completion. `note_end_ports` identifies input
-ports that supply it. A caller's note-off reclamation policy for other ports must
+`NoteEnd` represents native voice completion. `io_layout().note_inputs` lists native ports in order,
+including unrouted buses. Each input exposes its supported and preferred
+dialects, routing availability, and `reports_note_end()`. A caller's note-off reclamation policy for other ports must
 track actual deliveries; it must not fabricate native completion events.
 
 Note identities remain optional. A missing `note_id` is not replaced by a key

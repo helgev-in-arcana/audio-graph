@@ -51,7 +51,7 @@ fn native_layout_comparison_agrees_with_refresh() {
     renamed.inputs[0].name = "renamed".into();
     renamed.outputs[0].is_aux = true;
     check(&ports, &renamed, true);
-    renamed.accepts_notes = true;
+    renamed.note_inputs.push(Default::default());
     check(&ports, &renamed, false);
     check(&ports, &descriptors(&[1, 0, 2], &[2, 0, 2]), false);
     check(&ports, &descriptors(&[2, 0, 2], &[2, 0]), false);
@@ -467,7 +467,7 @@ fn exposed_inputs_include_notes_and_parameters_but_skip_unavailable_buses() {
         ..Default::default()
     };
     assert!(PluginPorts::validate_native_layout(&native).is_ok());
-    native.accepts_notes = true;
+    native.note_inputs.push(Default::default());
     assert!(PluginPorts::validate_native_layout(&native).is_err());
 
     let mut widths = vec![0; 511];

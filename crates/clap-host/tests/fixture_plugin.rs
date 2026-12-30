@@ -391,7 +391,15 @@ fn clap_note_ports_report_native_completion() {
         Arc::new(TestHost),
     )
     .unwrap();
-    assert_eq!(plugin.note_end_ports(), [0]);
+    let input = plugin.io_layout().note_inputs[0];
+    assert_eq!(input.id, Some(0));
+    assert_eq!(input.preferred, plugin_host_api::NoteDialects::CLAP);
+    assert!(
+        input
+            .supported
+            .contains(plugin_host_api::NoteDialects::MIDI)
+    );
+    assert!(input.reports_note_end());
     let mut processor = plugin.activate(lifecycle_config()).unwrap();
     let mut output = [0.0; 8];
     let mut buffers = AudioBuffers::new(&[0.0; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
@@ -716,7 +724,7 @@ fn metadata_refresh_obeys_activation_and_preserves_failed_requests() {
     );
     assert_eq!(plugin.params()[0].name, "Level");
     assert_eq!(plugin.io_layout().inputs[0].name, "Signal");
-    assert!(plugin.io_layout().accepts_notes);
+    assert!(plugin.io_layout().accepts_notes());
     send(7.0);
     assert_eq!(
         plugin.refresh_metadata().unwrap(),
@@ -997,7 +1005,7 @@ fn the_backend_drives_a_real_clap_module() {
     assert_eq!(io.outputs[1].name, "Aux Out");
     assert!(io.outputs[1].is_aux);
     assert_eq!(io.main_input_channels(), 2);
-    assert!(io.accepts_notes);
+    assert!(io.accepts_notes());
     assert!(!io.emits_notes);
 
     // --- a main-thread edit reaches the plugin while inactive ---------------

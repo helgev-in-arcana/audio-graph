@@ -102,7 +102,7 @@ impl PluginPorts {
     pub fn validate_native_layout(layout: &plugin_host::IoLayout) -> Result<(), String> {
         Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())?;
         let audio_inputs = layout.inputs.iter().filter(|bus| bus.channels > 0).count();
-        Self::check_socket_counts(audio_inputs + usize::from(layout.accepts_notes), 0)
+        Self::check_socket_counts(audio_inputs + usize::from(layout.accepts_notes()), 0)
     }
 
     fn check_socket_counts(inputs: usize, outputs: usize) -> Result<(), String> {
@@ -219,14 +219,14 @@ impl PluginPorts {
         Self::new(
             &widths(&layout.inputs),
             &widths(&layout.outputs),
-            layout.accepts_notes,
+            layout.accepts_notes(),
             latency,
         )
     }
 
     /// Whether refreshing these validated ports would preserve their rows, widths and note input.
     pub fn matches_native_layout(&self, layout: &plugin_host::IoLayout) -> bool {
-        if self.accepts_notes != layout.accepts_notes
+        if self.accepts_notes != layout.accepts_notes()
             || !self
                 .audio_out
                 .iter()

@@ -53,10 +53,10 @@ pub use scan::{ClassInfo, Module, PluginIdentity, scan_module, scan_module_as};
 pub use plugin_host_api::{
     AudioBuffers, AudioConfig, AuxBuses, BlockEvents, BufferLayout, BusInfo, Capabilities,
     DEFAULT_MAX_INPUT_EVENTS, Event, EventSink, HostContext, HostError, IoLayout, MAX_AUX_BUSES,
-    MainThread, MetadataUpdate, NoteDialects, NoteEvent, NoteExpression, NoteId, ParamEvent,
-    ParamFlags, ParamId, ParamInfo, ParamInterpolation, ParamSnapshot, ParamValue, ProcessStatus,
-    Processor, RestartReason, Result, SubPluginMain, SubPluginProcessor, Target, TimeContext,
-    VoiceInfo, reclaim_main_thread,
+    MainThread, MetadataUpdate, NoteDialects, NoteEvent, NoteExpression, NoteId, NoteInput,
+    ParamEvent, ParamFlags, ParamId, ParamInfo, ParamInterpolation, ParamSnapshot, ParamValue,
+    ProcessStatus, Processor, RestartReason, Result, SubPluginMain, SubPluginProcessor, Target,
+    TimeContext, VoiceInfo, reclaim_main_thread,
 };
 
 // Window plumbing a host application needs and that no backend owns.

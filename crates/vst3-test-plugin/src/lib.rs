@@ -54,11 +54,11 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 
 const PLUGIN_NAME: &str = "Gain (vst3-rs example plugin)";
 
-/// A stereo main followed by mono and stereo auxiliaries in both directions.
+/// A stereo main followed by mono and stereo auxiliaries in both directions, plus two note inputs.
 struct AuxLayout {
     fixed: bool,
     proposal_ok: Cell<bool>,
-    /// All three inputs and all three outputs require an explicit decision after setup.
+    /// Three audio inputs, three audio outputs and two event inputs each need an activation decision.
     activation_calls: Cell<u8>,
 }
 
@@ -135,6 +135,11 @@ impl IComponentTrait for GainProcessor {
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
         if mediaType == MediaTypes_::kAudio as i32 {
             self.audio_bus_count(dir)
+        } else if mediaType == MediaTypes_::kEvent as i32
+            && dir == BusDirections_::kInput as i32
+            && self.aux.is_some()
+        {
+            2
         } else {
             0
         }
@@ -153,7 +158,11 @@ impl IComponentTrait for GainProcessor {
         let bus = &mut *bus;
         bus.mediaType = mediaType;
         bus.direction = dir;
-        bus.channelCount = self.buses()[index as usize].count_ones() as i32;
+        bus.channelCount = if mediaType == MediaTypes_::kEvent as i32 {
+            [16, 4][index as usize]
+        } else {
+            self.buses()[index as usize].count_ones() as i32
+        };
         if index == 0 {
             let name = if dir == BusDirections_::kInput as i32 {
                 "Input"
@@ -181,18 +190,27 @@ impl IComponentTrait for GainProcessor {
 
     unsafe fn activateBus(
         &self,
-        _media_type: MediaType,
+        media_type: MediaType,
         dir: BusDirection,
         index: i32,
         state: TBool,
     ) -> tresult {
         if let Some(aux) = &self.aux {
-            let expected = index == 0 || (dir == BusDirections_::kInput as i32 && index == 1);
-            if state != u8::from(expected) || !(0..self.audio_bus_count(dir)).contains(&index) {
+            let (offset, expected) = if media_type == MediaTypes_::kEvent as i32 {
+                (6, index == 0)
+            } else {
+                (
+                    3 * dir,
+                    index == 0 || (dir == BusDirections_::kInput as i32 && index == 1),
+                )
+            };
+            if state != u8::from(expected)
+                || !(0..self.getBusCount(media_type, dir)).contains(&index)
+            {
                 return kResultFalse;
             }
             aux.activation_calls
-                .set(aux.activation_calls.get() | (1 << (3 * dir + index)));
+                .set(aux.activation_calls.get() | (1 << (offset + index)));
         }
         kResultOk
     }
@@ -200,7 +218,7 @@ impl IComponentTrait for GainProcessor {
     unsafe fn setActive(&self, state: TBool) -> tresult {
         if state != 0
             && let Some(aux) = &self.aux
-            && aux.activation_calls.get() != 0b111_111
+            && aux.activation_calls.get() != u8::MAX
         {
             return kResultFalse;
         }

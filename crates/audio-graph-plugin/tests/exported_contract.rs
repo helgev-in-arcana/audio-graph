@@ -195,7 +195,7 @@ fn the_native_exports_match_the_frozen_manifest() {
             }
             assert_eq!(json!(inputs), contract["inputs"], "{format} {id} inputs");
             assert_eq!(json!(outputs), contract["outputs"], "{format} {id} outputs");
-            assert!(layout.accepts_notes);
+            assert!(layout.accepts_notes());
             assert!(!layout.emits_notes);
         }
     }

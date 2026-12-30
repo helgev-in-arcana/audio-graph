@@ -309,6 +309,28 @@ pub struct BusInfo {
     pub is_aux: bool,
 }
 
+/// One native input, indexed by its position in `IoLayout::note_inputs`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoteInput {
+    /// Stable native ID where provided. Events address the port by index.
+    pub id: Option<u32>,
+    /// Native channel count where declared.
+    pub channels: Option<u16>,
+    /// Empty for an event bus without a choice of dialects.
+    pub supported: NoteDialects,
+    pub preferred: NoteDialects,
+    /// Whether this host can send notes to this port with its current routing policy.
+    pub routable: bool,
+}
+
+impl NoteInput {
+    /// A CLAP note can be identified by a later voice completion. MIDI note
+    /// delivery and VST3 events require note-off bookkeeping instead.
+    pub fn reports_note_end(&self) -> bool {
+        self.routable && self.supported.contains(NoteDialects::CLAP)
+    }
+}
+
 /// Total audio and event I/O layout reported by a plugin.
 ///
 /// Discovered rather than declared: what a plugin reports before negotiation is
@@ -321,11 +343,16 @@ pub struct IoLayout {
     /// Indices in both arrays are native bus numbers, including inactive buses.
     pub inputs: Vec<BusInfo>,
     pub outputs: Vec<BusInfo>,
-    pub accepts_notes: bool,
+    pub note_inputs: Vec<NoteInput>,
     pub emits_notes: bool,
 }
 
 impl IoLayout {
+    /// Socket discovery follows declared inputs even when a particular dialect is unavailable.
+    pub fn accepts_notes(&self) -> bool {
+        !self.note_inputs.is_empty()
+    }
+
     /// The first declared main bus is the one a width request can change.
     pub fn main_input_channels(&self) -> u16 {
         self.inputs

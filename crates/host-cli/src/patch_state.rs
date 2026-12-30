@@ -6,7 +6,7 @@ pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), 
     let plugin = crate::render::load(std::path::Path::new(path), None)?;
     Ok((
         reference(plugin.class()),
-        audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0)?,
+        audio_graph_engine::PluginPorts::from_layout(plugin.io_layout(), 0)?,
     ))
 }
 

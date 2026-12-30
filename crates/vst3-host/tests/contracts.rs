@@ -233,7 +233,7 @@ fn inactive_inputs_supply_silence_across_block_sizes() {
     }
 }
 
-/// Arrangements include unwired auxiliaries, but activation stops at the last wired bus.
+/// Negotiated audio and note layouts include inactive buses, while activation follows routing.
 #[test]
 fn negotiation_keeps_the_inactive_suffix() {
     let _thread = vst3_host::init_apartment().unwrap();
@@ -252,6 +252,11 @@ fn negotiation_keeps_the_inactive_suffix() {
             ..AudioConfig::default()
         };
         plugin.activate(config).unwrap().deactivate();
+        let [first, second] = plugin.io_layout().note_inputs.as_slice() else {
+            panic!("both native event inputs must be visible");
+        };
+        assert_eq!((first.channels, first.routable), (Some(16), true));
+        assert_eq!((second.channels, second.routable), (Some(4), false));
         plugin.request_main_bus_channels(2, 2).unwrap();
         plugin.activate(config).unwrap().deactivate();
     }

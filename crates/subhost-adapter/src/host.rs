@@ -323,7 +323,7 @@ impl SubHost {
     /// loaded, which draws as a node with no sockets rather than as an error.
     pub fn io_layout(&self, instance: usize) -> plugin_host::IoLayout {
         self.at(instance)
-            .map(|l| SubPluginMain::io_layout(&l.plugin))
+            .map(|l| SubPluginMain::io_layout(&l.plugin).clone())
             .unwrap_or_default()
     }
 
@@ -669,7 +669,15 @@ impl SubHost {
             };
             let processor = loaded.plugin.activate(config).map_err(|e| e.to_string())?;
             let latency = loaded.plugin.latency_samples();
-            let note_end_ports = loaded.plugin.note_end_ports();
+            let note_end_ports = loaded
+                .plugin
+                .io_layout()
+                .note_inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.reports_note_end())
+                .filter_map(|(i, _)| i16::try_from(i).ok())
+                .collect();
             let interpolation = loaded.plugin.capabilities().param_interpolation;
             self.latencies[instance] = latency;
             processors.push(Some(SubHostProcessor {
