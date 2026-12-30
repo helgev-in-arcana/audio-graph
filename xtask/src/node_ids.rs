@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 const LEDGER: &str = "compatibility/node-type-ids.csv";
-const FIXTURES: &str = "compatibility/fixtures/";
+// A trailing slash would follow a directory symlink even with symlink_metadata on Unix.
+const FIXTURES: &str = "compatibility/fixtures";
 
 pub fn check(root: &Path, base: &str) -> Result<()> {
     if base.is_empty() || base.starts_with('-') {
@@ -101,6 +102,7 @@ fn validate_files(root: &Path) -> Result<()> {
     match std::fs::symlink_metadata(&fixtures) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.is_dir() => bail!("fixtures require a regular directory"),
         Ok(_) => {}
     }
     let mut pending = vec![fixtures];
@@ -343,17 +345,24 @@ mod tests {
         git(&root, &["tag", "v0.2.1"]).unwrap();
         assert_rejected(&root, "v1.json");
         assert!(check(&root, "missing-baseline").is_err());
+        std::fs::remove_file(&next).unwrap();
         #[cfg(unix)]
         {
-            std::fs::remove_file(&next).unwrap();
             std::os::unix::fs::symlink(root.join(LEDGER), &fixture).unwrap();
             assert!(validate_files(&root).is_err());
             std::fs::remove_file(&fixture).unwrap();
-            std::fs::remove_dir(root.join(FIXTURES)).unwrap();
-            std::os::unix::fs::symlink(root.join("compatibility"), root.join(FIXTURES)).unwrap();
+        }
+        std::fs::remove_dir(root.join(FIXTURES)).unwrap();
+        #[cfg(unix)]
+        {
+            let target = root.join("empty");
+            std::fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, root.join(FIXTURES)).unwrap();
             assert!(validate_files(&root).is_err());
             std::fs::remove_file(root.join(FIXTURES)).unwrap();
         }
+        std::fs::write(root.join(FIXTURES), b"not a directory").unwrap();
+        assert!(validate_files(&root).is_err());
         assert!(root.is_absolute() && root.starts_with(&temporary));
         let _ = std::fs::remove_dir_all(root);
     }
