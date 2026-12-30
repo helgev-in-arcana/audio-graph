@@ -101,6 +101,14 @@ struct PortLayout {
     outputs: Vec<Port>,
 }
 
+#[derive(Default)]
+struct NotePorts {
+    accepts: bool,
+    emits: bool,
+    end_ports: Vec<i16>,
+    dialects: NoteDialects,
+}
+
 /// Where one declared port's audio comes from, or goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Binding {
@@ -124,11 +132,7 @@ pub struct ClapPlugin {
     ports: PortLayout,
     metadata_dirty: bool,
     metadata_structural: bool,
-    note_inputs: usize,
-    note_outputs: usize,
-    note_end_ports: Vec<i16>,
-    /// Diagnostic only; see `SubPluginMain::note_dialects`.
-    note_dialects: NoteDialects,
+    notes: NotePorts,
 
     ext_params: *const clap_plugin_params,
     ext_state: *const clap_plugin_state,
@@ -244,8 +248,7 @@ impl ClapPlugin {
         let instance = Arc::new(MainThread::new(instance));
         let params = unsafe { read_params(plugin, ext_params) }?;
         let ports = unsafe { read_ports(plugin, ext_audio_ports) }?;
-        let (note_inputs, note_outputs, note_end_ports, note_dialects) =
-            unsafe { read_note_ports(plugin, ext_note_ports) }?;
+        let notes = unsafe { read_note_ports(plugin, ext_note_ports) }?;
 
         Ok(ClapPlugin {
             instance,
@@ -254,10 +257,7 @@ impl ClapPlugin {
             ports,
             metadata_dirty: false,
             metadata_structural: false,
-            note_inputs,
-            note_outputs,
-            note_end_ports,
-            note_dialects,
+            notes,
             ext_params,
             ext_state,
             ext_latency,
@@ -318,8 +318,8 @@ impl ClapPlugin {
         IoLayout {
             inputs: self.ports.inputs.iter().map(bus).collect(),
             outputs: self.ports.outputs.iter().map(bus).collect(),
-            accepts_notes: self.note_inputs > 0,
-            emits_notes: self.note_outputs > 0,
+            accepts_notes: self.notes.accepts,
+            emits_notes: self.notes.emits,
         }
     }
 
@@ -670,12 +670,7 @@ impl SubPluginMain for ClapPlugin {
         }
         self.params = params;
         self.ports = ports;
-        (
-            self.note_inputs,
-            self.note_outputs,
-            self.note_end_ports,
-            self.note_dialects,
-        ) = notes;
+        self.notes = notes;
         Ok(MetadataUpdate::Refreshed)
     }
 
@@ -692,11 +687,11 @@ impl SubPluginMain for ClapPlugin {
     }
 
     fn note_dialects(&self) -> NoteDialects {
-        self.note_dialects
+        self.notes.dialects
     }
 
     fn note_end_ports(&self) -> Vec<i16> {
-        self.note_end_ports.clone()
+        self.notes.end_ports.clone()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -707,7 +702,7 @@ impl SubPluginMain for ClapPlugin {
             poly_modulation: any(ParamFlags::POLY_MODULATABLE),
             // CLAP note expressions ride the plugin's note input, and only the
             // CLAP dialect carries them; a MIDI-only port cannot.
-            note_expression: !self.note_end_ports.is_empty(),
+            note_expression: !self.notes.end_ports.is_empty(),
             // CLAP plugins may add and remove parameters and tell the host
             // through `clap.params`, which `tick` acts on.
             dynamic_params: true,
@@ -1658,17 +1653,14 @@ unsafe fn read_ports(
     })
 }
 
-/// Note port counts, whether the input speaks CLAP's own note dialect, and
-/// which dialects it accepts in total.
-///
 /// # Safety
 /// `plugin` must be live; `ext` may be null.
 unsafe fn read_note_ports(
     plugin: *const clap_plugin,
     ext: *const clap_plugin_note_ports,
-) -> Result<(usize, usize, Vec<i16>, NoteDialects)> {
+) -> Result<NotePorts> {
     if ext.is_null() {
-        return Ok((0, 0, Vec::new(), NoteDialects::NONE));
+        return Ok(NotePorts::default());
     }
     let (Some(count), Some(get)) = (unsafe { ((*ext).count, (*ext).get) }) else {
         return Err(HostError::InvalidState(
@@ -1676,14 +1668,17 @@ unsafe fn read_note_ports(
         ));
     };
 
-    let inputs = unsafe { count(plugin, true) } as usize;
-    let outputs = unsafe { count(plugin, false) } as usize;
+    let inputs = unsafe { count(plugin, true) };
+    let mut notes = NotePorts {
+        accepts: inputs != 0,
+        emits: unsafe { count(plugin, false) } != 0,
+        ..NotePorts::default()
+    };
 
     // Unioned across input ports rather than reported per port: the caller is
     // asking what this plugin can be spoken to in, not which socket does what.
     let mut dialects = 0u32;
-    let mut note_end_ports = Vec::new();
-    for index in 0..inputs as u32 {
+    for index in 0..inputs {
         let mut raw: clap_note_port_info = unsafe { std::mem::zeroed() };
         if !unsafe { get(plugin, index, true, &mut raw) } {
             return Err(HostError::InvalidState(
@@ -1694,21 +1689,20 @@ unsafe fn read_note_ports(
         if raw.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0
             && let Ok(port) = i16::try_from(index)
         {
-            note_end_ports.push(port);
+            notes.end_ports.push(port);
         }
     }
 
-    let mut supported = NoteDialects::NONE;
     for (bit, dialect) in [
         (CLAP_NOTE_DIALECT_CLAP, NoteDialects::CLAP),
         (CLAP_NOTE_DIALECT_MIDI, NoteDialects::MIDI),
         (CLAP_NOTE_DIALECT_MIDI_MPE, NoteDialects::MIDI_MPE),
         (CLAP_NOTE_DIALECT_MIDI2, NoteDialects::MIDI2),
     ] {
-        supported.set(dialect, dialects & bit != 0);
+        notes.dialects.set(dialect, dialects & bit != 0);
     }
 
-    Ok((inputs, outputs, note_end_ports, supported))
+    Ok(notes)
 }
 
 #[cfg(test)]
