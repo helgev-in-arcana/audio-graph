@@ -194,3 +194,16 @@ pub enum NoteOp {
         mute: bool,
     },
 }
+
+impl NoteOp {
+    pub(crate) fn output(&self) -> NoteBuf {
+        match *self {
+            Self::Input { out, .. }
+            | Self::Filter { out, .. }
+            | Self::Emit { out, .. }
+            | Self::Merge { out, .. }
+            | Self::Custom { out, .. }
+            | Self::Tremolo { out, .. } => out,
+        }
+    }
+}

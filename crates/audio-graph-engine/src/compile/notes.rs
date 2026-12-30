@@ -222,14 +222,7 @@ pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId,
     drop.sort_unstable();
     drop.dedup();
     for op in drop.into_iter().rev() {
-        let out = match notes.ops.remove(op) {
-            NoteOp::Input { out, .. }
-            | NoteOp::Filter { out, .. }
-            | NoteOp::Emit { out, .. }
-            | NoteOp::Merge { out, .. }
-            | NoteOp::Custom { out, .. }
-            | NoteOp::Tremolo { out, .. } => out,
-        };
+        let out = notes.ops.remove(op).output();
         notes.streams[usize::from(out)].kind = NoteStreamKind::Empty;
         notes.stages.remove(op);
     }

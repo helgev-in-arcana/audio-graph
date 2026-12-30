@@ -25,7 +25,7 @@ pub(crate) use notes::NoteCx;
 
 use crate::DelayLineId;
 use crate::graph::{Graph, NodeId};
-use crate::ir::{MAX_NOTE_BUFS, NoteOp, Op, Program, RingOwner, Rings, Stage};
+use crate::ir::{MAX_NOTE_BUFS, Op, Program, RingOwner, Rings, Stage};
 use crate::port::PortType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,14 +189,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
             outputs: param.output_spans[index],
             note_bufs: notes.ops[notes.spans[index].range()]
                 .iter()
-                .map(|op| match *op {
-                    NoteOp::Input { out, .. }
-                    | NoteOp::Emit { out, .. }
-                    | NoteOp::Filter { out, .. }
-                    | NoteOp::Merge { out, .. }
-                    | NoteOp::Custom { out, .. }
-                    | NoteOp::Tremolo { out, .. } => 1u16 << (out as usize % MAX_NOTE_BUFS),
-                })
+                .map(|op| 1u16 << (usize::from(op.output()) % MAX_NOTE_BUFS))
                 .fold(0, |mask, bit| mask | bit),
             chunking: stage.chunking,
         })

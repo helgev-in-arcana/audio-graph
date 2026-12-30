@@ -722,14 +722,7 @@ mod tests {
             let op = program
                 .note_ops
                 .iter()
-                .find(|op| match op {
-                    NoteOp::Input { out, .. }
-                    | NoteOp::Filter { out, .. }
-                    | NoteOp::Emit { out, .. }
-                    | NoteOp::Merge { out, .. }
-                    | NoteOp::Custom { out, .. }
-                    | NoteOp::Tremolo { out, .. } => *out == want,
-                })
+                .find(|op| op.output() == want)
                 .copied()
                 .expect("every note buffer a program names is written by an op");
             chain.push(op);
