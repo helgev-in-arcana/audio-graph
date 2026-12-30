@@ -3230,7 +3230,17 @@ fn live_patch() -> audio_graph_engine::Graph {
     let fast = graph.add(lfo(0.5, 0.5, 0.5), [40.0, 200.0]);
     let slow = graph.add(lfo(0.1, 0.5, 0.5), [40.0, 320.0]);
     let short = graph.add(lfo(0.2, 0.05, 0.1), [40.0, 460.0]);
-    let gain = graph.add(lfo(0.3, 20.0, -20.0), [300.0, 320.0]);
+    let gain = graph.add(lfo(0.3, 1.0, 0.0), [300.0, 180.0]);
+    let gain_db = graph.add(
+        NodeKind::RangeMap(RangeMap {
+            in_lo: -1.0,
+            in_hi: 1.0,
+            out_lo: -40.0,
+            out_hi: 0.0,
+            clamp: true,
+        }),
+        [300.0, 320.0],
+    );
 
     patch_state::connect_at(&mut graph, input, 0, mix, 0);
     patch_state::connect_at(&mut graph, fast, 0, math, 0);
@@ -3238,7 +3248,8 @@ fn live_patch() -> audio_graph_engine::Graph {
     patch_state::connect_at(&mut graph, math, 0, mix, 1);
     patch_state::connect_at(&mut graph, read, 0, mix, 2);
     patch_state::connect_at(&mut graph, slow, 0, switch, 0);
-    patch_state::connect_at(&mut graph, gain, 0, switch, 1);
+    patch_state::connect_at(&mut graph, gain, 0, gain_db, 0);
+    patch_state::connect_at(&mut graph, gain_db, 0, switch, 1);
     patch_state::connect_at(&mut graph, switch, 0, mix, 3);
     patch_state::connect_at(&mut graph, short, 0, read, 0);
     patch_state::connect_at(&mut graph, mix, 0, output, 0);

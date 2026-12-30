@@ -221,6 +221,25 @@ mod tests {
         assert_eq!(crate::SUB_HOST, audio_graph_plugin::SUB_HOST);
     }
 
+    /// The live demo must survive the wrapper's document validation and compile for playback.
+    #[test]
+    fn the_live_patch_loads_and_compiles() {
+        use audio_graph_engine::{CompileEnv, compile};
+        use audio_graph_plugin::Document;
+
+        let mut state: Value = serde_json::from_str(&Document::new().encode().unwrap()).unwrap();
+        replace_graph(&mut state, &crate::live_patch(), &[]).unwrap();
+        let patch = Document::decode(&state.to_string()).unwrap();
+        compile(
+            patch.graph(),
+            CompileEnv {
+                slot_count: crate::SUB_HOST.slot_count,
+                instances: &[],
+            },
+        )
+        .unwrap();
+    }
+
     /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
     #[test]
     fn the_reference_writer_loads_and_plays_through_both_formats() {
