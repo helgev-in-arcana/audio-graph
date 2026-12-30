@@ -133,7 +133,7 @@ impl<'a> ScheduleView<'a> {
         frames: u32,
     ) -> Result<Self, &'static str> {
         if resolution == 0
-            || (rows != frames.div_ceil(resolution).max(1) as usize && (frames != 0 || rows != 0))
+            || (rows != rows_for(frames, resolution) && (frames != 0 || rows != 0))
             || rows.checked_mul(lanes) != Some(values.len())
         {
             return Err("inconsistent schedule shape");
@@ -171,14 +171,14 @@ impl SlotSchedule {
         resolution: u32,
     ) -> Result<SlotSchedule, &'static str> {
         // One more than the rows, for the end row.
-        let capacity = (max_block.div_ceil(MIN_RESOLUTION).max(1) as usize + 1)
+        let capacity = (rows_for(max_block, MIN_RESOLUTION) + 1)
             .checked_mul(lanes)
             .filter(|n| *n <= isize::MAX as usize / size_of::<f64>())
             .ok_or("schedule capacity overflow")?;
         Ok(SlotSchedule {
             lanes,
             values: vec![0.0; capacity],
-            resolution: sanitise(resolution),
+            resolution: clamp_resolution(resolution),
             rows: 0,
             frames: 0,
             max_frames: max_block,
@@ -194,7 +194,7 @@ impl SlotSchedule {
     /// Returns the maximum number of rows the preallocated buffer can store,
     /// for callers sizing their own buffers.
     pub fn max_rows(&self) -> usize {
-        self.max_frames.div_ceil(MIN_RESOLUTION).max(1) as usize
+        rows_for(self.max_frames, MIN_RESOLUTION)
     }
 
     pub fn max_frames(&self) -> u32 {
@@ -208,9 +208,9 @@ impl SlotSchedule {
     /// Updates the parameter resolution. Allocation-free, so it is safe from
     /// the audio thread when the user moves the setting mid-playback.
     pub fn set_resolution(&mut self, resolution: u32) {
-        self.resolution = sanitise(resolution);
+        self.resolution = clamp_resolution(resolution);
         if self.rows != 0 {
-            self.rows = self.frames.div_ceil(self.resolution).max(1) as usize;
+            self.rows = rows_for(self.frames, self.resolution);
         }
     }
 
@@ -224,9 +224,7 @@ impl SlotSchedule {
             return Err("block exceeds schedule capacity");
         }
         self.frames = frames;
-        // Never zero: a block of no samples still wants one boundary, so a
-        // caller can write values without special-casing it.
-        self.rows = frames.div_ceil(self.resolution).max(1) as usize;
+        self.rows = rows_for(frames, self.resolution);
         Ok(self.rows)
     }
 
@@ -312,7 +310,12 @@ impl SlotSchedule {
     }
 }
 
-fn sanitise(resolution: u32) -> u32 {
+pub(super) fn rows_for(frames: u32, resolution: u32) -> usize {
+    // Even an empty block needs a boundary where the caller can write values.
+    frames.div_ceil(resolution).max(1) as usize
+}
+
+pub(super) fn clamp_resolution(resolution: u32) -> u32 {
     // A resolution that is not one of the offered sizes would still work, but
     // clamping keeps `max_rows` an honest bound.
     resolution.clamp(MIN_RESOLUTION, *RESOLUTION_CHOICES.last().unwrap())

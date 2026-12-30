@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::schedule::ScheduleView;
+use crate::schedule::{ScheduleView, clamp_resolution, rows_for};
 use plugin_host::{
     AudioBuffers, AudioConfig, ClassInfo, Event, EventSink, MainThread, ParamEvent, ParamId,
     ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
@@ -595,10 +595,7 @@ impl SubHost {
     /// most patches never choose. A processor handed a finer schedule than
     /// this refuses the call.
     pub fn set_resolution(&mut self, resolution: u32) {
-        self.resolution = resolution.clamp(
-            crate::schedule::MIN_RESOLUTION,
-            *crate::schedule::RESOLUTION_CHOICES.last().unwrap(),
-        );
+        self.resolution = clamp_resolution(resolution);
     }
 
     pub fn resolution(&self) -> u32 {
@@ -651,7 +648,7 @@ impl SubHost {
         // `process` is not allowed to grow it, and per instance because every
         // lane times every row would be room for parameters nothing is bound
         // to.
-        let rows = config.max_block_size.div_ceil(self.resolution).max(1) as usize + 1;
+        let rows = rows_for(config.max_block_size, self.resolution) + 1;
         let capacity = |targets: usize| {
             targets
                 .checked_mul(rows)
