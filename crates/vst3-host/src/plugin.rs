@@ -17,7 +17,7 @@
 //! audio-thread half by value, so a processor cannot exist before the sequence
 //! has run.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -100,9 +100,9 @@ pub struct Vst3Plugin {
     /// later rather than blocking the callback.
     pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
     feedback: Arc<ParamFeedback>,
-    latency: RefCell<u32>,
+    latency: u32,
     /// Whether a view could be created, once one has been tried; see `has_editor`.
-    editor_probe: std::cell::Cell<Option<bool>>,
+    editor_probe: Cell<Option<bool>>,
     context: Arc<dyn HostContext>,
 }
 
@@ -124,9 +124,8 @@ impl Vst3Plugin {
         // active plugin is asked first, and a latency that has not moved is not
         // a change. An inactive one is asked at its next activation anyway.
         if flags & kLatencyChanged != 0
-            && *self.instance.get().active.borrow()
-            && unsafe { self.instance.get().processor.getLatencySamples() }
-                == *self.latency.borrow()
+            && self.instance.get().active.get()
+            && unsafe { self.instance.get().processor.getLatencySamples() } == self.latency
         {
             flags &= !kLatencyChanged;
         }
@@ -221,7 +220,7 @@ impl Vst3Plugin {
                 _host_app: host_app,
                 _module: module.handle(),
                 controller_is_separate,
-                active: RefCell::new(false),
+                active: Cell::new(false),
             })),
             params: Vec::new(),
             param_map: None,
@@ -230,8 +229,8 @@ impl Vst3Plugin {
             metadata_structural: false,
             pending_edits,
             feedback: Arc::new(ParamFeedback::new(&[])),
-            latency: RefCell::new(0),
-            editor_probe: std::cell::Cell::new(None),
+            latency: 0,
+            editor_probe: Cell::new(None),
             context,
         };
         loaded.params = loaded
@@ -316,7 +315,7 @@ impl Vst3Plugin {
         use vst3::Steinberg::Vst::{BusDirections_, MediaTypes_, SpeakerArr};
 
         // Arrangements may only be set while deactivated.
-        if *self.instance.get().active.borrow() {
+        if self.instance.get().active.get() {
             return Err(HostError::InvalidState(
                 "bus negotiation requires an inactive plugin".into(),
             ));
@@ -589,7 +588,7 @@ impl SubPluginMain for Vst3Plugin {
         if !self.metadata_dirty {
             return Ok(MetadataUpdate::Unchanged);
         }
-        if self.metadata_structural && *self.instance.get().active.borrow() {
+        if self.metadata_structural && self.instance.get().active.get() {
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
         let params = self
@@ -605,7 +604,7 @@ impl SubPluginMain for Vst3Plugin {
             || params.iter().zip(&self.params).any(|(a, b)| {
                 (a.id, a.min, a.max, a.default, a.flags) != (b.id, b.min, b.max, b.default, b.flags)
             });
-        if mapping_changed && *self.instance.get().active.borrow() {
+        if mapping_changed && self.instance.get().active.get() {
             self.metadata_structural = true;
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
@@ -748,7 +747,7 @@ impl SubPluginMain for Vst3Plugin {
 
     fn load_state(&mut self, data: &[u8]) -> Result<()> {
         reclaim_main_thread();
-        if *self.instance.get().active.borrow() {
+        if self.instance.get().active.get() {
             return Err(HostError::InvalidState(
                 "state restoration requires an inactive plugin".into(),
             ));
@@ -797,7 +796,7 @@ impl SubPluginMain for Vst3Plugin {
     }
 
     fn latency_samples(&self) -> u32 {
-        *self.latency.borrow()
+        self.latency
     }
 
     fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
@@ -809,7 +808,7 @@ impl SubPluginMain for Vst3Plugin {
                 "refresh metadata before activation".into(),
             ));
         }
-        if *self.instance.get().active.borrow() {
+        if self.instance.get().active.get() {
             return Err(HostError::InvalidState("plugin is already active".into()));
         }
 
@@ -841,22 +840,21 @@ impl SubPluginMain for Vst3Plugin {
         )?;
         // Latency is only meaningful once the plugin is set up, which is why
         // it is read here rather than at construction.
-        *self.latency.borrow_mut() = unsafe { self.instance.get().processor.getLatencySamples() };
+        self.latency = unsafe { self.instance.get().processor.getLatencySamples() };
         // setProcessing is optional: a plugin with no realtime/offline
         // distinction returns kNotImplemented, and six of the iZotope plugins
         // here do. Treating that as a failure refuses to load them.
         let res = unsafe { self.instance.get().processor.setProcessing(1) };
         if res != kResultOk && res != kResultTrue && res != kNotImplemented {
             unsafe { self.instance.get().component.setActive(0) };
-            *self.instance.get().active.borrow_mut() = false;
             return Err(HostError::Backend {
                 context: "IAudioProcessor::setProcessing(true)".into(),
                 code: res,
             });
         }
 
-        *self.instance.get().active.borrow_mut() = true;
-        self.context.latency_changed(*self.latency.borrow());
+        self.instance.get().active.set(true);
+        self.context.latency_changed(self.latency);
 
         // Built here, on the main thread, because IEditController may only be
         // called from it — see param_map's module comment.
@@ -921,17 +919,17 @@ struct Vst3Instance {
     // Every interface and host callback must be released before the library.
     _module: Rc<ModuleInner>,
     controller_is_separate: bool,
-    active: RefCell<bool>,
+    active: Cell<bool>,
 }
 
 impl Vst3Instance {
     fn deactivate(&self) {
-        if *self.active.borrow() {
+        if self.active.get() {
             unsafe {
                 self.processor.setProcessing(0);
                 self.component.setActive(0);
             }
-            *self.active.borrow_mut() = false;
+            self.active.set(false);
         }
     }
 }
