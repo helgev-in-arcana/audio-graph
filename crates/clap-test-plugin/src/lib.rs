@@ -293,6 +293,7 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 
 /// Counts `init`/`deinit` invocations to verify balanced lifecycle initialization.
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
+static MIDI_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
 static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -311,6 +312,7 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
     } else {
         unsafe { CStr::from_ptr(path) }.to_bytes()
     };
+    MIDI_INPUT.store(name.ends_with(b".midi-input.clap"), Ordering::Release);
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
     SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
@@ -686,8 +688,24 @@ unsafe fn apply_events(
                 let e = unsafe { *header.cast::<clap_event_param_value>() };
                 instance.params.set(e.param_id, e.value);
             }
+            clap_sys::events::CLAP_EVENT_MIDI if MIDI_INPUT.load(Ordering::Acquire) => {
+                let e = unsafe { *header.cast::<clap_sys::events::clap_event_midi>() };
+                let [status, key, velocity] = e.data;
+                if e.port_index == 1
+                    && let Some(held) = instance.held.get_mut(usize::from(key))
+                {
+                    match status & 0xf0 {
+                        0x90 => *held = velocity != 0,
+                        0x80 => *held = false,
+                        _ => {}
+                    }
+                }
+            }
             CLAP_EVENT_NOTE_ON => {
                 let e = unsafe { *header.cast::<clap_event_note>() };
+                if e.port_index != 0 {
+                    continue;
+                }
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
                     .and_then(|k| instance.held.get_mut(k))
@@ -1336,7 +1354,11 @@ static EXT_NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
 };
 
 unsafe extern "C" fn note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
-    u32::from(is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active))
+    if is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active) {
+        1 + u32::from(MIDI_INPUT.load(Ordering::Acquire))
+    } else {
+        0
+    }
 }
 
 unsafe extern "C" fn note_ports_get(
@@ -1345,10 +1367,23 @@ unsafe extern "C" fn note_ports_get(
     is_input: bool,
     info: *mut clap_note_port_info,
 ) -> bool {
-    if info.is_null() || !is_input || index != 0 {
+    if info.is_null() || !is_input {
         return false;
     }
     let out = unsafe { &mut *info };
+    if index == 1 && MIDI_INPUT.load(Ordering::Acquire) {
+        *out = clap_note_port_info {
+            id: 27,
+            supported_dialects: CLAP_NOTE_DIALECT_MIDI,
+            preferred_dialect: CLAP_NOTE_DIALECT_MIDI,
+            name: [0; CLAP_NAME_SIZE],
+        };
+        write_chars(&mut out.name, "MIDI");
+        return true;
+    }
+    if index != 0 {
+        return false;
+    }
     *out = clap_note_port_info {
         id: 0,
         supported_dialects: CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI,

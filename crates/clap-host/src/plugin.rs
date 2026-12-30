@@ -55,7 +55,7 @@ use clap_sys::process::{
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use plugin_host_api::{
     AudioBuffers, AudioConfig, BusInfo, Capabilities, Event, EventSink, HostContext, HostError,
-    IoLayout, MainThread, NoteDialects, NoteInput, ParamFlags, ParamId, ParamInfo,
+    IoLayout, MainThread, NoteDialects, NoteEvent, NoteInput, ParamFlags, ParamId, ParamInfo,
     ParamInterpolation, ParamSnapshot, ParamValue, ProcessStatus, Processor, RestartReason, Result,
     SubPluginMain, SubPluginProcessor, TimeContext, VoiceInfo, reclaim_main_thread,
 };
@@ -936,6 +936,7 @@ impl SubPluginMain for ClapPlugin {
             self.instance.get().plugin,
             config,
             plan,
+            self.ports.note_inputs.iter().map(|p| p.supported).collect(),
             Ranges::of(&self.params),
             Arc::clone(&self.pending_edits),
             Arc::clone(&self.instance),
@@ -1130,6 +1131,7 @@ pub struct ClapProcessor {
     inputs: PortBuffers,
     outputs: PortBuffers,
 
+    note_inputs: Vec<NoteDialects>,
     in_events: InputEvents,
     out_events: OutputEvents,
     dirty: Arc<AtomicBool>,
@@ -1154,6 +1156,7 @@ impl ClapProcessor {
         plugin: *const clap_plugin,
         config: AudioConfig,
         plan: BindingPlan,
+        note_inputs: Vec<NoteDialects>,
         ranges: Ranges,
         pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
         instance: Arc<MainThread<ClapInstance>>,
@@ -1162,6 +1165,7 @@ impl ClapProcessor {
         ClapProcessor {
             plugin,
             config,
+            note_inputs,
             inputs: PortBuffers::new(plan.inputs, plan.silence_channels, frames),
             outputs: PortBuffers::new(plan.outputs, plan.scratch_channels, frames),
             // The caller's stream, and room for the queued edits that go in
@@ -1264,6 +1268,11 @@ impl SubPluginProcessor for ClapProcessor {
                                 value,
                                 sample_offset,
                             }));
+                    }
+                }
+                Event::Note(note) => {
+                    if let Some(note) = note_for_input(note, &self.note_inputs) {
+                        self.in_events.push(&Event::Note(note));
                     }
                 }
                 _ => self.in_events.push(event),
@@ -1621,12 +1630,52 @@ unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
             supported,
             preferred,
             routable: i16::try_from(index).is_ok()
-                && (supported.contains(NoteDialects::CLAP)
-                    || supported.contains(NoteDialects::MIDI)
-                    || supported.contains(NoteDialects::MIDI_MPE)),
+                && (supported.contains(NoteDialects::CLAP) || accepts_midi_bytes(supported)),
         });
     }
     Ok(layout)
+}
+
+fn accepts_midi_bytes(dialects: NoteDialects) -> bool {
+    dialects.contains(NoteDialects::MIDI) || dialects.contains(NoteDialects::MIDI_MPE)
+}
+
+fn note_for_input(note: NoteEvent, inputs: &[NoteDialects]) -> Option<NoteEvent> {
+    let port = note.port();
+    if port == -1
+        && matches!(
+            note,
+            NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+        )
+    {
+        return inputs
+            .iter()
+            .any(|input| input.contains(NoteDialects::CLAP))
+            .then_some(note);
+    }
+    let supported = *inputs.get(usize::try_from(port).ok()?)?;
+    match note {
+        NoteEvent::NoteEnd { .. } => None,
+        // Native delivery keeps the ID used for expression and voice completion.
+        NoteEvent::NoteOn { .. } | NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+            if supported.contains(NoteDialects::CLAP) =>
+        {
+            Some(note)
+        }
+        // MIDI has no wildcard selectors. Masking them into a channel or key would
+        // send a release to a different voice.
+        _ if accepts_midi_bytes(supported)
+            && note.channel().is_none_or(|ch| (0..16).contains(&ch))
+            && note.key().is_none_or(|key| (0..128).contains(&key)) =>
+        {
+            Some(NoteEvent::Midi {
+                port,
+                data: note.to_midi()?,
+                sample_offset: note.sample_offset(),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn dialects(bits: u32) -> NoteDialects {
@@ -1715,6 +1764,33 @@ mod tests {
         drop(plugin);
         assert_eq!(HIDES.load(Ordering::Relaxed), 1);
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 3);
+    }
+
+    /// An unavailable port or dialect must never play a key on the first port.
+    #[test]
+    fn midi_conversion_is_scoped_to_the_addressed_input() {
+        let inputs = [NoteDialects::CLAP, NoteDialects::MIDI, NoteDialects::MIDI2];
+        let off = |port, key| NoteEvent::NoteOff {
+            port,
+            key,
+            channel: 4,
+            note_id: Some(6),
+            velocity: 0.,
+            sample_offset: 9,
+        };
+        assert_eq!(note_for_input(off(0, 60), &inputs), Some(off(0, 60)));
+        assert_eq!(
+            note_for_input(off(1, 60), &inputs),
+            Some(NoteEvent::Midi {
+                port: 1,
+                data: [0x84, 60, 0],
+                sample_offset: 9
+            })
+        );
+        assert_eq!(note_for_input(off(-1, -1), &inputs), Some(off(-1, -1)));
+        for note in [off(1, -1), off(2, 60), off(3, 60)] {
+            assert_eq!(note_for_input(note, &inputs), None);
+        }
     }
 
     fn port(name: &str, channels: u16, is_main: bool) -> BusInfo {

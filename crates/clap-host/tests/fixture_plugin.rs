@@ -380,6 +380,67 @@ fn output_overflow_is_propagated_and_not_cleared_by_processing() {
     }
 }
 
+/// A MIDI-only input receives one MIDI key pair, while the native input keeps its note IDs.
+#[test]
+fn note_delivery_follows_each_ports_dialects() {
+    use plugin_host_api::NoteDialects;
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "second.midi-input.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let [native, midi] = plugin.io_layout().note_inputs.as_slice() else {
+        panic!("two note inputs")
+    };
+    assert!(native.reports_note_end());
+    assert_eq!(midi.id, Some(27));
+    assert_eq!(midi.supported, NoteDialects::MIDI);
+    assert_eq!(midi.preferred, NoteDialects::MIDI);
+    assert!(midi.routable && !midi.reports_note_end());
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut sink = EventSink::with_capacity(2);
+    let mut run = |note| {
+        let mut out = [0.0; 8];
+        let mut buffers = AudioBuffers::new(&[0.0; 8], &mut out, 2, 2, 4, BufferLayout::Planar);
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &[Event::Note(note)],
+                &TimeContext::default(),
+                &mut sink
+            ),
+            ProcessStatus::Continue
+        );
+        out[0]
+    };
+    assert_eq!(
+        run(NoteEvent::NoteOn {
+            note_id: Some(13),
+            port: 1,
+            channel: 4,
+            key: 61,
+            velocity: 1.0,
+            sample_offset: 0
+        }),
+        NOTE_LEVEL
+    );
+    assert_eq!(
+        run(NoteEvent::NoteOff {
+            note_id: Some(13),
+            port: 1,
+            channel: 4,
+            key: 61,
+            velocity: 0.0,
+            sample_offset: 0
+        }),
+        0.0
+    );
+    assert!(sink.is_empty());
+}
+
 /// Native completion identifies the input note, independently of output note ports.
 #[test]
 fn clap_note_ports_report_native_completion() {
