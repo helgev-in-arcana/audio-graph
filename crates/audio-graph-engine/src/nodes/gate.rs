@@ -177,21 +177,7 @@ impl Node for Gate {
 
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(if self.invert { "shut at" } else { "open at" });
-            changed |= ui
-                .add(egui::DragValue::new(&mut self.threshold).speed(0.01))
-                .changed();
-            changed |= ui
-                .selectable_label(self.invert, "invert")
-                .on_hover_text("pass while the control is below the threshold")
-                .clicked()
-                .then(|| self.invert = !self.invert)
-                .is_some();
-        });
-        // In and out mean opening and closing, whichever way `invert` has the
-        // threshold pointing: what fades is the gain, not the control.
+        let mut changed = super::widgets::gate_controls(ui, &mut self.threshold, &mut self.invert);
         for (label, value) in [
             ("fade in (ms)", &mut self.fade_in_ms),
             ("fade out (ms)", &mut self.fade_out_ms),

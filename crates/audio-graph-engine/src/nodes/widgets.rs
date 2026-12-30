@@ -164,6 +164,25 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
     }
 }
 
+pub(super) fn gate_controls(ui: &mut egui::Ui, threshold: &mut f64, invert: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(if *invert { "shut at" } else { "open at" });
+        changed = ui
+            .add(egui::DragValue::new(threshold).speed(0.01))
+            .changed();
+        if ui
+            .selectable_label(*invert, "invert")
+            .on_hover_text("pass while the control is below the threshold")
+            .clicked()
+        {
+            *invert = !*invert;
+            changed = true;
+        }
+    });
+    changed
+}
+
 /// A control that is only in effect while its socket is empty.
 ///
 /// The rule could be a line of prose under the node — "b is used only while its
