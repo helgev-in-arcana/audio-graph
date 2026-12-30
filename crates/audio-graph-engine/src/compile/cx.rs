@@ -17,6 +17,7 @@
 //! each node.
 
 use super::audio::Audio;
+use super::notes::Notes;
 use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
 use super::{CompileError, Line};
 use crate::ir::{
@@ -25,23 +26,8 @@ use crate::ir::{
     MAX_DELAY_SECONDS, MAX_DSP_STATES, MAX_GRAPH_PARAMS, MAX_LATCHES, MAX_LFOS, MAX_REGISTERS,
     NoteBuf, Op, Operand, ParamBindings, ParamKernel, Reg, Span,
 };
-use crate::{DelayLineId, NodeId};
-
-/// Offset added to an output socket index when filing a note gate's lane, so it
-/// cannot collide with the lane of an input socket of the same number.
-///
-/// A lane is keyed by `(node, socket)` and every other user of one means an
-/// *input* socket by it. A gate belongs to an output, and a node has both.
-/// Adding this rather than widening the key keeps every existing lookup as it
-/// was.
-const OUTPUT_SOCKET: u8 = (crate::port::MAX_PORTS_PER_DIRECTION / 2) as u8;
-
-/// Gated outputs occupy the upper half of the node's byte-sized lane key space.
-pub(crate) const MAX_GATED_OUTPUTS: usize =
-    crate::port::MAX_PORTS_PER_DIRECTION - OUTPUT_SOCKET as usize;
-
-use crate::compile::notes::Notes;
 use crate::port::PortType;
+use crate::{DelayLineId, NodeId};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
 /// What a node is handed while the parameter half is being compiled.
@@ -76,10 +62,6 @@ pub(crate) struct ParamCx<'a> {
     latch_nodes: Vec<NodeId>,
     param_targets: Vec<ParamTarget>,
     audio_lanes: Vec<((NodeId, u8), u16)>,
-    /// Output socket → the register saying whether notes leaving it pass.
-    /// Read by the gate downstream of it, never by the audio half, which reads
-    /// the lane instead.
-    note_gates: Vec<((NodeId, u8), Reg)>,
     notes: &'a Notes,
 }
 
@@ -138,7 +120,6 @@ impl<'a> ParamCx<'a> {
             latch_nodes: Vec::new(),
             param_targets: Vec::new(),
             audio_lanes: Vec::new(),
-            note_gates: Vec::new(),
             notes,
         }
     }
@@ -423,16 +404,7 @@ impl<'a> ParamCx<'a> {
     /// Booked as an audio lane, because the audio half is where the decision is
     /// applied and the two halves run at different rates.
     pub fn bind_note_gate(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
-        self.note_gates.push(((self.id, port), reg));
-        self.drive_audio(
-            OUTPUT_SOCKET
-                .checked_add(port)
-                .ok_or(CompileError::TooLarge {
-                    what: "gated output ports",
-                    limit: MAX_GATED_OUTPUTS,
-                })?,
-            reg,
-        )
+        self.drive_audio(gate_socket(port)?, reg)
     }
 
     /// Carries the value in `reg` across to the audio half, as this node's
@@ -461,6 +433,18 @@ impl<'a> ParamCx<'a> {
         self.outputs.push((lane, reg));
         Ok(())
     }
+}
+
+/// Gate lanes occupy the upper half of the byte-sized socket index so a
+/// node's input and gated output can share a port number.
+pub(super) fn gate_socket(port: u8) -> Result<u8, CompileError> {
+    const OFFSET: usize = crate::port::MAX_PORTS_PER_DIRECTION / 2;
+    (OFFSET as u8)
+        .checked_add(port)
+        .ok_or(CompileError::TooLarge {
+            what: "gated output ports",
+            limit: crate::port::MAX_PORTS_PER_DIRECTION - OFFSET,
+        })
 }
 
 /// One node's audio output, once it has been emitted.

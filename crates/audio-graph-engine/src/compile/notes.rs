@@ -26,28 +26,11 @@ use crate::ir::{
 
 use super::CompileError;
 
-/// Offset added to an output socket index when looking up a lane the parameter
-/// half filed against an *output* rather than an input.
-///
-/// Mirrors the constant in `cx`, and for the same reason: a lane is keyed by
-/// `(node, socket)` and every other user of one means an input socket by it.
-const OUTPUT_SOCKET: u8 = 128;
-
-/// Which lane an op is still waiting for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wants {
-    /// A gate's open/shut condition, filed against the node's output socket.
-    Gate,
-    /// A generator's value, filed against the node's input socket 0.
-    Value,
-}
-
 /// An op whose lane number the parameter half has yet to book.
 struct Pending {
     op: usize,
     node: NodeId,
     port: u8,
-    wants: Wants,
 }
 
 struct PendingCustom {
@@ -62,9 +45,6 @@ pub(super) struct Notes {
     pub ops: Vec<NoteOp>,
     pub custom_notes: Vec<CustomNote>,
     pub streams: Vec<NoteStream>,
-    /// Which stage each op belongs to, and the spans that fall out of it once
-    /// `resolve_lanes` has dropped the ops whose lane never materialised.
-    stages: Vec<usize>,
     pub spans: Vec<Span>,
     /// Output socket → the note buffer leaving it.
     ///
@@ -166,8 +146,7 @@ pub(super) fn compile_notes(graph: &Graph, plan: &[PlannedStage]) -> Result<Note
         ops: Vec::new(),
         custom_notes: Vec::new(),
         streams: Vec::new(),
-        stages: Vec::new(),
-        spans: Vec::new(),
+        spans: Vec::with_capacity(plan.len()),
         outputs: Vec::new(),
         pending: Vec::new(),
         pending_custom: Vec::new(),
@@ -175,74 +154,52 @@ pub(super) fn compile_notes(graph: &Graph, plan: &[PlannedStage]) -> Result<Note
         tremolo_nodes: Vec::new(),
     };
 
-    for (index, stage) in plan.iter().enumerate() {
+    for stage in plan {
+        let start = notes.ops.len() as u32;
         for node in &stage.nodes {
             route(graph, &mut notes, node)?;
         }
-        notes.stages.resize(notes.ops.len(), index);
+        notes.spans.push(Span {
+            start,
+            end: notes.ops.len() as u32,
+        });
     }
     Ok(notes)
 }
 
-/// Fill in the lanes the parameter half booked, now that it has run.
-///
-/// An op whose lane never materialised is dropped rather than left with a
-/// hole: for a generator that means the node had no value wired and there is
-/// nothing to send, and for a gate it would mean a program the engine should
-/// not have been handed.
-pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
+pub(super) fn resolve_lanes(
+    notes: &mut Notes,
+    lanes: &[((NodeId, u8), u16)],
+) -> Result<(), CompileError> {
+    let lane_for = |node, port| {
+        lanes
+            .iter()
+            .find(|&&(socket, _)| socket == (node, port))
+            .map(|&(_, lane)| lane)
+    };
     for pending in &notes.pending_custom {
-        notes.custom_notes[pending.custom].parameters[pending.input].lane = lanes
-            .iter()
-            .find(|&&(socket, _)| socket == (pending.node, pending.port))
-            .map(|&(_, lane)| lane);
-    }
-    let mut drop = Vec::new();
-    for pending in &notes.pending {
-        let socket = match pending.wants {
-            Wants::Gate => (pending.node, OUTPUT_SOCKET + pending.port),
-            Wants::Value => (pending.node, 0),
-        };
-        let found = lanes
-            .iter()
-            .find(|&&(key, _)| key == socket)
-            .map(|&(_, lane)| lane);
-        match (found, &mut notes.ops[pending.op]) {
-            (Some(lane), NoteOp::Filter { gate, .. }) => *gate = Some(lane),
-            (Some(lane), NoteOp::Emit { lane: slot, .. }) => *slot = lane,
-            (None, _) => drop.push(pending.op),
-            _ => {}
-        }
-    }
-    // Removed back to front so the earlier indices stay valid. A dropped op's
-    // buffer stays allocated and simply never gets written, which reads as an
-    // empty stream — the same thing an unwired socket produces.
-    drop.sort_unstable();
-    drop.dedup();
-    for op in drop.into_iter().rev() {
-        let out = notes.ops.remove(op).output();
-        notes.streams[usize::from(out)].kind = NoteStreamKind::Empty;
-        notes.stages.remove(op);
+        notes.custom_notes[pending.custom].parameters[pending.input].lane =
+            lane_for(pending.node, pending.port);
     }
 
-    // The spans are worked out here rather than while emitting, because the
-    // removal above moves everything after a dropped op. A stage nothing
-    // landed in gets an empty span where it would have started, so the spans
-    // stay one per stage however many of those there are.
-    let mut spans = Vec::with_capacity(stages);
-    let mut at = 0usize;
-    for stage in 0..stages {
-        let len = notes.stages[at..]
-            .iter()
-            .take_while(|&&which| which == stage)
-            .count();
-        spans.push(Span {
-            start: at as u32,
-            end: (at + len) as u32,
-        });
-        at += len;
+    // A generator drives a lane even with no value wired. Only custom inputs
+    // can fall back to a literal when the parameter pass books no lane.
+    for pending in &notes.pending {
+        let required = |port| {
+            lane_for(pending.node, port).ok_or_else(|| CompileError::InvalidGraph {
+                reason: format!("node {} has no lane for note socket {port}", pending.node),
+            })
+        };
+        match &mut notes.ops[pending.op] {
+            NoteOp::Filter { gate, .. } => {
+                let socket = super::cx::gate_socket(pending.port)?;
+                *gate = Some(required(socket)?);
+            }
+            NoteOp::Emit { lane, .. } => *lane = required(0)?,
+            _ => unreachable!("only gates and generators book a required lane"),
+        }
     }
-    notes.spans = spans;
+    Ok(())
 }
 
 /// One node's share of the note half.
@@ -384,7 +341,6 @@ fn route(graph: &Graph, notes: &mut Notes, node: &ResolvedNode<'_>) -> Result<()
                 op: notes.ops.len() - 1,
                 node: id,
                 port,
-                wants: Wants::Value,
             });
             notes.outputs.push(((id, port), out));
             continue;
@@ -433,7 +389,6 @@ fn route(graph: &Graph, notes: &mut Notes, node: &ResolvedNode<'_>) -> Result<()
                     op: notes.ops.len() - 1,
                     node: id,
                     port,
-                    wants: Wants::Gate,
                 });
             }
             out

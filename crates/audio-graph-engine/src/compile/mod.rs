@@ -162,7 +162,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     let mut param = cx.finish();
 
     // The gates and generators booked their lanes during the pass above.
-    notes::resolve_lanes(&mut notes, plan.len(), &param.audio_lanes);
+    notes::resolve_lanes(&mut notes, &param.audio_lanes)?;
 
     let audio = audio::compile_audio(
         graph,

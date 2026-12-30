@@ -89,7 +89,7 @@ mod tests {
     use crate::ir::{AudioOp, NoteOp};
     use crate::nodes::{
         AudioIn, AudioOut, DelayRead, DelayWrite, KeyParam, KeyParamMode, KeySwitch, KeySwitchMode,
-        Mix, NodeKind, NoteGate, NoteMute, Plugin, SlotIn,
+        Mix, NodeKind, NoteGate, NoteMute, ParamToCc, Plugin, SlotIn,
     };
     use crate::port::PortType;
     use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
@@ -830,6 +830,41 @@ mod tests {
         bufs.sort_by_key(|&(i, _)| i);
         assert!(bufs[0].1.is_some(), "the wired synth gets a buffer");
         assert_eq!(bufs[1].1, None, "the unwired one gets nothing at all");
+    }
+
+    /// Generators and gates drive distinct lanes even with both controls unwired.
+    #[test]
+    fn an_unwired_generator_and_gate_both_have_lanes() {
+        let mut graph = Graph::new();
+        let cc = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0, 0.0]);
+        let gate = graph.add(
+            NodeKind::NoteGate(NoteGate {
+                threshold: 0.5,
+                invert: false,
+            }),
+            [0.0, 0.0],
+        );
+        let instrument = synth(&mut graph);
+        let output = stereo_out(&mut graph);
+        graph.connect_at(cc, 0, gate, 0);
+        graph.connect_at(gate, 0, instrument, 0);
+        graph.connect_at(instrument, 0, output, 0);
+
+        let program = compile(&graph, SLOTS).unwrap();
+        let [
+            NoteOp::Emit { lane, .. },
+            NoteOp::Filter {
+                gate: Some(control),
+                ..
+            },
+        ] = program.note_ops[..]
+        else {
+            panic!("the generator and the gate both run");
+        };
+        assert_ne!(lane, control);
+        for required in [lane, control] {
+            assert!(program.outputs.iter().any(|&(bound, _)| bound == required));
+        }
     }
 
     /// A gate becomes a filter with a lane the audio half reads each chunk to

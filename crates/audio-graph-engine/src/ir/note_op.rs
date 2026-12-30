@@ -73,7 +73,6 @@ pub(crate) struct NoteStream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteStreamKind {
-    Empty,
     Input(u16),
     Filter {
         gated: bool,
