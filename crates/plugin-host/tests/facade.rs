@@ -78,6 +78,23 @@ fn the_facade_loads_a_clap_by_path_alone() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Reusing a factory must not substitute a different path in a saved reference.
+#[test]
+fn a_module_keeps_the_requested_path_spelling() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "alias.clap");
+    let _first = plugin_host::Module::open(&path).unwrap();
+    let alias = path
+        .parent()
+        .unwrap()
+        .join(".")
+        .join(path.file_name().unwrap());
+    let module = plugin_host::Module::open(&alias).unwrap();
+    assert_eq!(module.path().as_os_str(), alias.as_os_str());
+    let plugin = module.create(None, Arc::new(TestHost)).unwrap();
+    assert_eq!(plugin.class().path.as_os_str(), alias.as_os_str());
+}
+
 #[test]
 fn the_facade_loads_a_listed_vst3() {
     let _thread = plugin_host::init_thread().unwrap();

@@ -38,6 +38,7 @@ pub struct ClassInfo {
 /// Instances retain their own reference to the native module.
 pub struct Module {
     pub(crate) factory: Factory,
+    path: PathBuf,
     classes: Vec<ClassInfo>,
 }
 
@@ -94,18 +95,20 @@ impl Module {
                 (Factory::Clap(module), classes)
             }
         };
-        Ok(Self { factory, classes })
+        Ok(Self {
+            factory,
+            classes,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn classes(&self) -> &[ClassInfo] {
         &self.classes
     }
 
+    /// The path supplied to this handle. Two spellings may share the same native factory.
     pub fn path(&self) -> &Path {
-        match &self.factory {
-            Factory::Vst3(module) => module.path(),
-            Factory::Clap(module) => module.path(),
-        }
+        &self.path
     }
 }
 
