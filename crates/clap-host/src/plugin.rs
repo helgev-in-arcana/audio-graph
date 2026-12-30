@@ -1099,27 +1099,62 @@ fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
     })
 }
 
+/// CLAP requires a buffer for every declared port, including unwired ones.
+/// Scratch storage supplies silence on input and discards unused output.
+struct PortBuffers {
+    bindings: Vec<(u16, Binding)>,
+    buffers: Vec<clap_audio_buffer>,
+    pointers: Vec<*mut f32>,
+    scratch: Vec<f32>,
+}
+
+impl PortBuffers {
+    fn new(bindings: Vec<(u16, Binding)>, scratch_channels: usize, frames: usize) -> Self {
+        let channels = bindings.iter().map(|(width, _)| usize::from(*width)).sum();
+        Self {
+            buffers: bindings
+                .iter()
+                .map(|(width, _)| empty_buffer(*width))
+                .collect(),
+            bindings,
+            pointers: vec![std::ptr::null_mut(); channels],
+            scratch: vec![0.0; scratch_channels * frames],
+        }
+    }
+
+    fn attach(&mut self, caller: *mut f32, frames: usize, is_input: bool) {
+        let mut at = 0;
+        for (&(width, binding), buffer) in self.bindings.iter().zip(&mut self.buffers) {
+            let width = usize::from(width);
+            let (base, offset) = match binding {
+                Binding::Caller(offset) => (caller, offset),
+                Binding::Scratch(offset) => (self.scratch.as_mut_ptr(), offset),
+            };
+            let channels = &mut self.pointers[at..at + width];
+            for (channel, pointer) in channels.iter_mut().enumerate() {
+                *pointer = base.wrapping_add((offset + channel) * frames);
+            }
+            buffer.data32 = channels.as_mut_ptr();
+            // Inactive inputs must advertise constant silence. Output masks
+            // belong to the plugin and may still describe the previous block.
+            buffer.constant_mask = if is_input && matches!(binding, Binding::Scratch(_)) {
+                every_channel(width)
+            } else {
+                0
+            };
+            at += width;
+        }
+    }
+}
+
 /// The audio thread only tries to lock the edit queue. Changes in the opposite
 /// direction share one atomic flag with the main thread.
 pub struct ClapProcessor {
     plugin: *const clap_plugin,
     config: AudioConfig,
 
-    /// One entry per declared port, in declaration order — which is what
-    /// `audio_inputs_count` means and what a plugin will read to the end of.
-    in_buffers: Vec<clap_audio_buffer>,
-    out_buffers: Vec<clap_audio_buffer>,
-    in_bindings: Vec<(u16, Binding)>,
-    out_bindings: Vec<(u16, Binding)>,
-
-    /// Channel pointer arrays, one contiguous run per direction. Sized at
-    /// activate; a block only refreshes the pointers.
-    in_ptrs: Vec<*mut f32>,
-    out_ptrs: Vec<*mut f32>,
-    /// Zeroes for unwired input ports. Never written by anyone.
-    silence: Vec<f32>,
-    /// Somewhere for unused output ports to be written and forgotten.
-    scratch: Vec<f32>,
+    inputs: PortBuffers,
+    outputs: PortBuffers,
 
     in_events: InputEvents,
     out_events: OutputEvents,
@@ -1150,20 +1185,11 @@ impl ClapProcessor {
         instance: Arc<MainThread<ClapInstance>>,
     ) -> ClapProcessor {
         let frames = config.max_block_size as usize;
-        let in_channels: usize = plan.inputs.iter().map(|(c, _)| *c as usize).sum();
-        let out_channels: usize = plan.outputs.iter().map(|(c, _)| *c as usize).sum();
-
         ClapProcessor {
             plugin,
             config,
-            in_buffers: plan.inputs.iter().map(|(c, _)| empty_buffer(*c)).collect(),
-            out_buffers: plan.outputs.iter().map(|(c, _)| empty_buffer(*c)).collect(),
-            in_bindings: plan.inputs,
-            out_bindings: plan.outputs,
-            in_ptrs: vec![std::ptr::null_mut(); in_channels],
-            out_ptrs: vec![std::ptr::null_mut(); out_channels],
-            silence: vec![0.0; plan.silence_channels * frames],
-            scratch: vec![0.0; plan.scratch_channels * frames],
+            inputs: PortBuffers::new(plan.inputs, plan.silence_channels, frames),
+            outputs: PortBuffers::new(plan.outputs, plan.scratch_channels, frames),
             // The caller's stream, and room for the queued edits that go in
             // ahead of it.
             in_events: InputEvents::new(config.max_input_events as usize + MAX_EVENTS_PER_BLOCK),
@@ -1289,49 +1315,10 @@ impl SubPluginProcessor for ClapProcessor {
         drop(pending);
 
         let frame_len = frames as usize;
-        let input_base = buffers.raw_input().as_ptr();
-        let silence_base = self.silence.as_mut_ptr();
-        let mut at = 0usize;
-        for (index, (channels, binding)) in self.in_bindings.iter().enumerate() {
-            let width = *channels as usize;
-            let base = match *binding {
-                // Cast away const: CLAP declares input buffers mutable, and the
-                // contract forbids writing them.
-                Binding::Caller(offset) => unsafe { input_base.add(offset * frame_len) }.cast_mut(),
-                Binding::Scratch(offset) => unsafe { silence_base.add(offset * frame_len) },
-            };
-            for channel in 0..width {
-                self.in_ptrs[at + channel] = unsafe { base.add(channel * frame_len) };
-            }
-            let buffer = &mut self.in_buffers[index];
-            buffer.data32 = unsafe { self.in_ptrs.as_mut_ptr().add(at) };
-            // An unwired port reads the silence buffer, which never changes.
-            // Saying so lets a plugin skip it, and a port deactivated through
-            // `set_port_activation` is required to be marked constant.
-            buffer.constant_mask = match binding {
-                Binding::Caller(_) => 0,
-                Binding::Scratch(_) => every_channel(width),
-            };
-            at += width;
-        }
-
-        let output_base = buffers.raw_output_mut().as_mut_ptr();
-        let scratch_base = self.scratch.as_mut_ptr();
-        let mut at = 0usize;
-        for (index, (channels, binding)) in self.out_bindings.iter().enumerate() {
-            let width = *channels as usize;
-            let base = match *binding {
-                Binding::Caller(offset) => unsafe { output_base.add(offset * frame_len) },
-                Binding::Scratch(offset) => unsafe { scratch_base.add(offset * frame_len) },
-            };
-            for channel in 0..width {
-                self.out_ptrs[at + channel] = unsafe { base.add(channel * frame_len) };
-            }
-            let buffer = &mut self.out_buffers[index];
-            buffer.data32 = unsafe { self.out_ptrs.as_mut_ptr().add(at) };
-            buffer.constant_mask = 0;
-            at += width;
-        }
+        self.inputs
+            .attach(buffers.raw_input().as_ptr().cast_mut(), frame_len, true);
+        self.outputs
+            .attach(buffers.raw_output_mut().as_mut_ptr(), frame_len, false);
 
         let transport = to_transport(context, self.config.sample_rate);
         let in_raw = self.in_events.as_raw();
@@ -1340,10 +1327,10 @@ impl SubPluginProcessor for ClapProcessor {
             steady_time: self.steady_time,
             frames_count: frames,
             transport: &transport,
-            audio_inputs: self.in_buffers.as_ptr(),
-            audio_outputs: self.out_buffers.as_mut_ptr(),
-            audio_inputs_count: self.in_buffers.len() as u32,
-            audio_outputs_count: self.out_buffers.len() as u32,
+            audio_inputs: self.inputs.buffers.as_ptr(),
+            audio_outputs: self.outputs.buffers.as_mut_ptr(),
+            audio_inputs_count: self.inputs.buffers.len() as u32,
+            audio_outputs_count: self.outputs.buffers.len() as u32,
             in_events: in_raw,
             out_events: out_raw,
         };
@@ -1789,6 +1776,30 @@ mod tests {
         assert_eq!(plan.inputs[2].1, Binding::Scratch(2));
         assert_eq!(plan.outputs[1].1, Binding::Caller(2));
         assert_eq!(plan.outputs[2].1, Binding::Scratch(0));
+    }
+
+    /// Port pointers follow the current block stride and only silent inputs start out constant.
+    #[test]
+    fn short_blocks_rebind_both_caller_and_scratch_channels() {
+        let mut samples = [0.0; 16];
+        let caller = samples.as_mut_ptr();
+        let mut ports = PortBuffers::new(
+            vec![(2, Binding::Caller(0)), (2, Binding::Scratch(0))],
+            2,
+            8,
+        );
+        for frames in [8, 3] {
+            ports.attach(caller, frames, true);
+            assert_eq!(ports.pointers[1], caller.wrapping_add(frames));
+            assert_eq!(
+                ports.pointers[3],
+                ports.scratch.as_mut_ptr().wrapping_add(frames)
+            );
+            assert_eq!(ports.buffers[0].constant_mask, 0);
+            assert_eq!(ports.buffers[1].constant_mask, 0b11);
+            ports.attach(caller, frames, false);
+            assert_eq!(ports.buffers[1].constant_mask, 0);
+        }
     }
 
     #[test]
