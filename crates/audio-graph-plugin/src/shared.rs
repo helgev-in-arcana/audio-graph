@@ -413,46 +413,44 @@ impl Shared {
 
     /// Rebuild what the editor draws. Main thread only, from the tick.
     ///
-    /// Everything in the snapshot comes from the sub-plugin host, which is why
-    /// the editor cannot simply read it: on X11 the editor is not on the thread
-    /// the host is bound to.
-    /// Taking both `main` and `view` with `try_` lets a busy editor keep its
-    /// previous snapshot until the next tick.
+    /// Read labels from the document even for missing children. Drop the
+    /// patch guard before accessing the main-thread host for live metadata.
     pub(crate) fn publish_view(&self) {
-        let (names, slots) = {
-            let patch = self.patch();
-            let Some(document) = patch.content.editable() else {
-                return;
-            };
-            (
-                document
-                    .children()
-                    .map(|(node, child)| (node, child.reference.display_name.clone()))
-                    .collect::<Vec<_>>(),
-                document.slots().to_vec(),
-            )
-        };
-        let Some(state) = self.try_main() else { return };
-        let Some(mut view) = self.view.try_lock() else {
+        let patch = self.patch();
+        let Some(document) = patch.content.editable() else {
             return;
         };
-        view.rebuild(&state.host, self.generation());
-        view.instances_by_node = state.children.list();
-        view.plugin_names = names;
-        view.slots = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.binding.as_ref().map(|binding| {
-                    (
-                        index,
-                        binding.param_name.clone(),
-                        state.host.slots().resolved(index).is_some(),
-                    )
+        let Some(mut view) = self.try_view() else {
+            return;
+        };
+        let generation = self.generation();
+        let document_data = (!view.is_current(generation)).then(|| {
+            let names = document
+                .children()
+                .map(|(node, child)| (node, child.reference.display_name.clone()))
+                .collect();
+            let slots = document
+                .slots()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| {
+                    Some((index, slot.binding.as_ref()?.param_name.clone(), false))
                 })
-            })
-            .collect();
-        view.free_instance = state.host.free_instance();
+                .collect::<Vec<_>>();
+            (names, slots)
+        });
+        drop(patch);
+
+        let Some(state) = self.try_main() else { return };
+        view.refresh_host(&state.host, generation);
+        if let Some((names, mut slots)) = document_data {
+            for (index, _, resolved) in &mut slots {
+                *resolved = state.host.slots().resolved(*index).is_some();
+            }
+            view.instances_by_node = state.children.list();
+            view.plugin_names = names;
+            view.slots = slots;
+        }
     }
 
     /// Hand `task` to the main thread, to run on its next tick.
