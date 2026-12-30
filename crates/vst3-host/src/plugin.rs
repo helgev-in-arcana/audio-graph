@@ -28,10 +28,10 @@ use plugin_host_api::{
     reclaim_main_thread,
 };
 use vst3::Steinberg::Vst::{
-    IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler, IComponentTrait,
-    IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait, IEventList,
-    IParameterChanges, ParameterInfo, ProcessData, ProcessSetup, SpeakerArrangement, String128,
-    TChar,
+    AudioBusBuffers, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
+    IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController,
+    IEditControllerTrait, IEventList, IParameterChanges, ParameterInfo, ProcessData, ProcessSetup,
+    SpeakerArrangement, String128, TChar,
 };
 // Named only so `Vst3Plugin::interfaces` can ask for them by type; none of
 // these are called.
@@ -886,7 +886,7 @@ impl SubPluginMain for Vst3Plugin {
         Ok(Processor::new(Vst3Processor::new(
             Arc::clone(&self.instance),
             config,
-            &declared,
+            declared,
             map,
             midi,
             Arc::clone(&self.pending_edits),
@@ -971,12 +971,7 @@ pub struct Vst3Processor {
     /// buffers. Sized once, never grown.
     input_ptrs: Vec<*mut f32>,
     output_ptrs: Vec<*mut f32>,
-    /// Descriptors for each bus declared by the plugin (active or inactive).
-    ///
-    /// `numInputs` and `numOutputs` count all declared buses. Inactive buses have
-    /// zero channels and null channel buffers.
-    input_buses: Vec<vst3::Steinberg::Vst::AudioBusBuffers>,
-    output_buses: Vec<vst3::Steinberg::Vst::AudioBusBuffers>,
+    buses: DeclaredBuses,
 
     /// Plain→normalised conversion captured at activate.
     param_map: Arc<ParamMap>,
@@ -997,7 +992,7 @@ impl Vst3Processor {
     fn new(
         instance: Arc<MainThread<Vst3Instance>>,
         config: AudioConfig,
-        declared: &DeclaredBuses,
+        declared: DeclaredBuses,
         param_map: Arc<ParamMap>,
         midi_map: MidiMap,
         pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
@@ -1017,8 +1012,7 @@ impl Vst3Processor {
             output_events: EventList::new(MAX_EVENTS_PER_BLOCK),
             input_ptrs: vec![std::ptr::null_mut(); config.total_input_channels() as usize],
             output_ptrs: vec![std::ptr::null_mut(); config.total_output_channels() as usize],
-            input_buses: declared.inputs.iter().map(empty_bus).collect(),
-            output_buses: declared.outputs.iter().map(empty_bus).collect(),
+            buses: declared,
             param_map,
             midi_map,
             pending_edits,
@@ -1101,27 +1095,18 @@ impl SubPluginProcessor for Vst3Processor {
             *slot = unsafe { output_raw.add(channel * frame_len) };
         }
 
-        // Refresh channel buffer pointers for each active declared bus.
-        // Inactive buses retain zero channels and null buffers.
-        let mut at = 0usize;
-        for bus in self.input_buses.iter_mut() {
-            let width = bus.numChannels.max(0) as usize;
-            bus.silenceFlags = 0;
-            if width == 0 {
-                continue;
+        for (buses, channels) in [
+            (&mut self.buses.inputs, &mut self.input_ptrs),
+            (&mut self.buses.outputs, &mut self.output_ptrs),
+        ] {
+            let mut at = 0;
+            for bus in buses {
+                bus.silenceFlags = 0;
+                if bus.numChannels > 0 {
+                    bus.__field0.channelBuffers32 = channels[at..].as_mut_ptr();
+                    at += bus.numChannels as usize;
+                }
             }
-            bus.__field0.channelBuffers32 = unsafe { self.input_ptrs.as_mut_ptr().add(at) };
-            at += width;
-        }
-        let mut at = 0usize;
-        for bus in self.output_buses.iter_mut() {
-            let width = bus.numChannels.max(0) as usize;
-            bus.silenceFlags = 0;
-            if width == 0 {
-                continue;
-            }
-            bus.__field0.channelBuffers32 = unsafe { self.output_ptrs.as_mut_ptr().add(at) };
-            at += width;
         }
         let mut process_context = vst_events::to_process_context(context, self.config.sample_rate);
 
@@ -1133,10 +1118,10 @@ impl SubPluginProcessor for Vst3Processor {
             },
             symbolicSampleSize: vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
-            numInputs: self.input_buses.len() as i32,
-            numOutputs: self.output_buses.len() as i32,
-            inputs: self.input_buses.as_mut_ptr(),
-            outputs: self.output_buses.as_mut_ptr(),
+            numInputs: self.buses.inputs.len() as i32,
+            numOutputs: self.buses.outputs.len() as i32,
+            inputs: self.buses.inputs.as_mut_ptr(),
+            outputs: self.buses.outputs.as_mut_ptr(),
             inputParameterChanges: com_ref_ptr::<_, IParameterChanges>(&self.input_changes),
             outputParameterChanges: com_ref_ptr::<_, IParameterChanges>(&self.output_changes),
             inputEvents: com_ref_ptr::<_, IEventList>(&self.input_events),
@@ -1188,9 +1173,9 @@ impl SubPluginProcessor for Vst3Processor {
 }
 
 /// A descriptor for one declared bus, with no buffer attached yet.
-fn empty_bus(bus: &DeclaredBus) -> vst3::Steinberg::Vst::AudioBusBuffers {
-    vst3::Steinberg::Vst::AudioBusBuffers {
-        numChannels: bus.channels as i32,
+fn empty_bus(channels: usize) -> AudioBusBuffers {
+    AudioBusBuffers {
+        numChannels: channels as i32,
         silenceFlags: 0,
         __field0: vst3::Steinberg::Vst::AudioBusBuffers__type0 {
             channelBuffers32: std::ptr::null_mut(),
@@ -1198,18 +1183,10 @@ fn empty_bus(bus: &DeclaredBus) -> vst3::Steinberg::Vst::AudioBusBuffers {
     }
 }
 
-/// Channel configuration for a declared bus in `ProcessData`.
-///
-/// A channel count of zero indicates an inactive/unconnected bus.
-#[derive(Debug, Clone, Copy)]
-struct DeclaredBus {
-    channels: usize,
-}
-
 /// Every bus of a plugin, in declaration order, after negotiation.
 struct DeclaredBuses {
-    inputs: Vec<DeclaredBus>,
-    outputs: Vec<DeclaredBus>,
+    inputs: Vec<AudioBusBuffers>,
+    outputs: Vec<AudioBusBuffers>,
 }
 
 /// Negotiate bus arrangements and activate the buses we intend to use.
@@ -1289,7 +1266,7 @@ fn setup_buses(
             } else {
                 0
             };
-            buses.push(DeclaredBus { channels });
+            buses.push(empty_bus(channels));
         }
     }
     // Validate both directions before changing which buses are active.
