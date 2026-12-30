@@ -36,10 +36,11 @@ use host_window::{ContainerWindow, Size};
 /// require_send::<vst3_host_view::EditorWindow>();
 /// ```
 pub struct EditorWindow {
-    // Field order releases the view before destroying its native parent.
+    // Run-loop handlers need the module retained by the view. The view in
+    // turn needs its native parent through its final release.
+    frame: PlugFrame,
     view: Vst3View,
     window: Rc<ContainerWindow>,
-    frame: PlugFrame,
 }
 
 impl EditorWindow {
@@ -98,14 +99,16 @@ impl EditorWindow {
             // drop leaves the plugin holding a pointer to freed memory.
             frame.detach();
             unsafe { interface.setFrame(std::ptr::null_mut()) };
+            drop(frame);
+            drop(view);
             return Err(format!("IPlugView::attached failed ({res:#010x})"));
         }
 
         frame.finish_attach(interface, &window, size);
         Ok(EditorWindow {
+            frame,
             view,
             window,
-            frame,
         })
     }
 

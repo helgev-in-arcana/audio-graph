@@ -201,7 +201,7 @@ fn constrained_size(view: ComRef<'_, IPlugView>, current: Size) -> Option<Size> 
 /// here.
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     use host_window::watch::{FdWatch, Interest, TimerWheel};
@@ -217,6 +217,7 @@ mod run_loop {
     /// The handlers are the keys: VST3 unregisters by handler, not by id.
     #[derive(Default)]
     pub(super) struct RunLoop {
+        stopped: Cell<bool>,
         events: FdWatch<*mut IEventHandler>,
         timers: TimerWheel<*mut ITimerHandler>,
         /// A reference to every registered handler, released when it is
@@ -226,6 +227,22 @@ mod run_loop {
         /// pointer for the next dispatch to call.
         held_events: RefCell<Vec<ComPtr<IEventHandler>>>,
         held_timers: RefCell<Vec<ComPtr<ITimerHandler>>>,
+    }
+
+    impl Drop for super::PlugFrame {
+        fn drop(&mut self) {
+            // A handler can retain IRunLoop and unregister itself only in its
+            // destructor. Release registrations while the frame is still live
+            // and no list is borrowed, even if the COM object outlives us.
+            let run = &self.0.run_loop;
+            run.stopped.set(true);
+            run.events.forget_by(|_, _| true);
+            let timers = run.held_timers.take();
+            for timer in &timers {
+                run.timers.disarm(timer.as_ptr());
+            }
+            drop(run.held_events.take());
+        }
     }
 
     /// Take a reference to `handler`, once however often it registers.
@@ -291,7 +308,9 @@ mod run_loop {
             // about what refusal looks like and nice-plug asserts on the
             // result, so a full table hands the plugin a descriptor that is
             // never ready rather than aborting the process.
-            if self.run_loop.events.watch(handler, fd, Interest::READ) {
+            if !self.run_loop.stopped.get()
+                && self.run_loop.events.watch(handler, fd, Interest::READ)
+            {
                 unsafe { hold(&self.run_loop.held_events, handler) };
             }
             kResultOk
@@ -312,10 +331,11 @@ mod run_loop {
             if handler.is_null() {
                 return kInvalidArgument;
             }
-            if self
-                .run_loop
-                .timers
-                .arm(handler, Duration::from_millis(milliseconds))
+            if !self.run_loop.stopped.get()
+                && self
+                    .run_loop
+                    .timers
+                    .arm(handler, Duration::from_millis(milliseconds))
             {
                 unsafe { hold(&self.run_loop.held_timers, handler) };
             }
@@ -557,11 +577,10 @@ mod tests {
         }
     }
 
-    /// A registered handler stays alive until it is unregistered, whatever
-    /// the plugin does with its own references in between.
+    /// Unregistration and editor teardown both release the handler, even on a retained run loop.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn a_registered_handler_is_kept_alive_until_unregistered() {
+    fn a_registered_handler_is_kept_alive_until_unregistered_or_closed() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use vst3::Steinberg::Linux::{IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait};
@@ -600,6 +619,18 @@ mod tests {
             assert_eq!(run_loop.unregisterTimer(raw), kResultOk);
         }
         assert!(dropped.load(Ordering::Acquire), "and gives it up");
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handler = ComWrapper::new(Handler(dropped.clone()))
+            .to_com_ptr::<ITimerHandler>()
+            .unwrap();
+        unsafe {
+            assert_eq!(run_loop.registerTimer(handler.as_ptr(), 16), kResultOk);
+        }
+        drop(handler);
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(frame);
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     /// A plugin holds the run loop until its own teardown, which is after the
