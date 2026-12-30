@@ -452,7 +452,7 @@ impl Shared {
                 })
             })
             .collect();
-        view.free_instance = state.children.free_index(&state.host);
+        view.free_instance = state.host.free_instance();
     }
 
     /// Hand `task` to the main thread, to run on its next tick.
@@ -765,7 +765,7 @@ impl Shared {
         let index = node
             .and_then(|node| main.children.source(node))
             .map(|source| source.index as usize)
-            .or_else(|| main.children.free_index(&main.host))
+            .or_else(|| main.host.free_instance())
             .ok_or("no free plugin instance")?;
         let (replacement, ports) =
             main.host

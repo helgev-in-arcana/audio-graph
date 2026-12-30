@@ -23,9 +23,6 @@ impl Children {
     pub fn source(&self, node: NodeId) -> Option<InstanceId> {
         self.instances.get(&node).copied()
     }
-    pub fn free_index(&self, host: &SubHost) -> Option<usize> {
-        (0..host.config().max_instances).find(|&i| !host.is_loaded(i))
-    }
     pub fn remove(&mut self, node: NodeId, host: &mut SubHost) {
         if let Some(source) = self.instances.remove(&node) {
             host.unload(source.index as usize);
