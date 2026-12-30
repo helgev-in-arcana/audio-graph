@@ -269,6 +269,8 @@ impl Wrapper {
         // one would never be read at all.
         if self.shared.state_is_unseen() {
             self.restore_state();
+        } else if self.shared.is_initial_document() {
+            self.load_development_override();
         }
 
         let max_block = config.max_buffer_size;

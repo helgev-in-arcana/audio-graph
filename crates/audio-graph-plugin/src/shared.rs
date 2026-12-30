@@ -1741,6 +1741,18 @@ impl Shared {
         }
     }
 
+    /// A VST3 host can read state to initialize the controller before activation.
+    /// That read alone must not suppress the development child of a fresh instance.
+    pub(crate) fn is_initial_document(&self) -> bool {
+        let patch = self.patch();
+        patch.document == 0
+            && patch
+                .content
+                .editable()
+                .is_some_and(|document| document.revision() == 0)
+            && self.params.state.generation() == 0
+    }
+
     /// A host delivery requests restoration even when its bytes equal an earlier save.
     pub(crate) fn state_is_unseen(&self) -> bool {
         self.params.state.is_unseen()
@@ -1961,6 +1973,24 @@ mod tests {
         shared.publish_graph();
         assert_eq!(shared.begin_block(&mut engine).unwrap().resolution, 4);
         assert_eq!(shared.main().host.resolution(), 4);
+    }
+
+    /// Only an untouched initial document may accept a development child after a host snapshot.
+    #[test]
+    fn an_initial_snapshot_is_neither_an_edit_nor_a_host_delivery() {
+        let fresh = shared();
+        fresh.store_state();
+        assert!(fresh.is_initial_document());
+        fresh.params().state.replace(fresh.params().state.current());
+        assert!(!fresh.is_initial_document());
+
+        let edited = shared();
+        edited.rename_slot(0, Some("Level".into())).unwrap();
+        assert!(!edited.is_initial_document());
+
+        let replaced = shared();
+        replaced.restore_document(Document::new());
+        assert!(!replaced.is_initial_document());
     }
 
     /// The wrapper's own last word on the state is not mistaken for the DAW's.
