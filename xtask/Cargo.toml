@@ -8,4 +8,6 @@ publish = false
 [dependencies]
 nice-plug-xtask = "0.1.1"
 anyhow = "1"
+cargo_metadata = "0.23"
+toml = "1"
 uuid.workspace = true
