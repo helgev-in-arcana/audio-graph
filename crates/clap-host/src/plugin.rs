@@ -14,7 +14,7 @@
 //! which is why [`PortLayout`] is read once at load and treated as authority
 //! from then on.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::{CString, c_char};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,17 +146,18 @@ pub struct ClapPlugin {
     /// The plugin's embedded GUI editor instance, if open.
     editor: Option<ClapEditor>,
 
-    latency: Cell<u32>,
+    latency: u32,
     /// Last answer from `clap.voice-info`, re-read when the plugin says it
     /// changed. `None` when the plugin does not implement the extension.
-    voices: Cell<Option<VoiceInfo>>,
+    voices: Option<VoiceInfo>,
     /// Main-thread edits waiting for the processor, exactly as the VST3 backend
     /// keeps them: CLAP delivers values only through events, so an edit made
     /// while audio is running has to ride the next block.
     pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
     /// Event buffers for a main-thread `params.flush`, which is the inactive
     /// path for the same edits.
-    flush_buffers: RefCell<(InputEvents, OutputEvents)>,
+    flush_input: InputEvents,
+    flush_output: OutputEvents,
     /// Values already handed over by `flush`, kept so `activate` can hand them
     /// over a second time as ordinary events.
     ///
@@ -169,7 +170,7 @@ pub struct ClapPlugin {
     /// Dropped by `load_state`, so whichever of the two happened last wins, and
     /// emptied by the activate that replays it, so a value the audio thread has
     /// since changed is not undone by a later activate.
-    flushed: RefCell<Vec<(ParamId, f64)>>,
+    flushed: Vec<(ParamId, f64)>,
     context: Arc<dyn HostContext>,
 }
 
@@ -265,14 +266,12 @@ impl ClapPlugin {
             ext_voice_info,
             ext_ports_activation,
             editor: None,
-            latency: Cell::new(0),
-            voices: Cell::new(None),
+            latency: 0,
+            voices: None,
             pending_edits: Arc::new(Mutex::new(Vec::with_capacity(MAX_EVENTS_PER_BLOCK))),
-            flush_buffers: RefCell::new((
-                InputEvents::new(MAX_EVENTS_PER_BLOCK),
-                OutputEvents::new(MAX_EVENTS_PER_BLOCK),
-            )),
-            flushed: RefCell::new(Vec::new()),
+            flush_input: InputEvents::new(MAX_EVENTS_PER_BLOCK),
+            flush_output: OutputEvents::new(MAX_EVENTS_PER_BLOCK),
+            flushed: Vec::new(),
             context,
         })
     }
@@ -430,13 +429,13 @@ impl ClapPlugin {
         }
 
         if requests.voice_info && self.instance.get().active.get() {
-            self.voices
-                .set(unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) });
+            self.voices =
+                unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) };
         }
 
         if requests.latency {
             let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-            self.latency.set(latency);
+            self.latency = latency;
             self.context.latency_changed(latency);
         }
 
@@ -571,7 +570,7 @@ impl ClapPlugin {
     /// The inactive half of `set_param`. While audio is running the processor
     /// drains the same queue, so this must not be called then — CLAP says
     /// `flush` and `process` may never overlap.
-    fn flush_params(&self, requested: bool) {
+    fn flush_params(&mut self, requested: bool) {
         if self.ext_params.is_null() || self.instance.get().active.get() {
             return;
         }
@@ -584,24 +583,20 @@ impl ClapPlugin {
         if pending.is_empty() && !requested {
             return;
         }
-        let mut buffers = self.flush_buffers.borrow_mut();
-        let (input, output) = &mut *buffers;
-        input.clear();
-        output.clear();
-        let mut flushed = self.flushed.borrow_mut();
+        self.flush_input.clear();
+        self.flush_output.clear();
         for (id, plain) in pending.drain(..) {
-            input.push_param(id, plain, 0);
-            flushed.retain(|(existing, _)| *existing != id);
-            flushed.push((id, plain));
+            self.flush_input.push_param(id, plain, 0);
+            self.flushed.retain(|(existing, _)| *existing != id);
+            self.flushed.push((id, plain));
         }
-        drop(flushed);
         drop(pending);
-        let in_raw = input.as_raw();
-        let out_raw = output.as_raw();
+        let in_raw = self.flush_input.as_raw();
+        let out_raw = self.flush_output.as_raw();
         unsafe { flush(self.instance.get().plugin, in_raw, out_raw) };
-        let notify = |id, value: f64, recordable: bool| {
+        let snapshot = self.flush_output.overflowed().then(|| self.snapshot());
+        let mut notify = |id, value: f64, recordable: bool| {
             self.flushed
-                .borrow_mut()
                 .retain(|(old, plain)| *old != id || *plain == value);
             if recordable
                 && value.is_finite()
@@ -613,12 +608,12 @@ impl ClapPlugin {
                 self.context.param_edited(id, value);
             }
         };
-        if output.overflowed() {
-            for value in self.snapshot().values {
+        if let Some(snapshot) = snapshot {
+            for value in snapshot.values {
                 notify(value.id, value.plain, true);
             }
         } else {
-            for (event, recordable) in output.decoded() {
+            for (event, recordable) in self.flush_output.decoded() {
                 if let Event::Param(plugin_host_api::ParamEvent::SetValue {
                     id,
                     value,
@@ -630,7 +625,7 @@ impl ClapPlugin {
                 }
             }
         }
-        output.clear();
+        self.flush_output.clear();
     }
 }
 
@@ -693,7 +688,7 @@ impl SubPluginMain for ClapPlugin {
     }
 
     fn voice_info(&self) -> Option<VoiceInfo> {
-        self.voices.get()
+        self.voices
     }
 
     fn note_dialects(&self) -> NoteDialects {
@@ -846,7 +841,7 @@ impl SubPluginMain for ClapPlugin {
         }
         // The blob is newer than any edit made before it, so nothing may be
         // replayed over the top of it.
-        self.flushed.borrow_mut().clear();
+        self.flushed.clear();
         if let Ok(mut pending) = self.pending_edits.lock() {
             pending.clear();
         }
@@ -855,7 +850,7 @@ impl SubPluginMain for ClapPlugin {
     }
 
     fn latency_samples(&self) -> u32 {
-        self.latency.get()
+        self.latency
     }
 
     fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
@@ -880,7 +875,7 @@ impl SubPluginMain for ClapPlugin {
             // run, a value that arrived as an ordinary event during `process`
             // is newer than anything flushed before it, and replaying the old
             // one on the next activate would undo the user's last edit.
-            let mut flushed = self.flushed.borrow_mut();
+            let flushed = &mut self.flushed;
             if !flushed.is_empty()
                 && let Ok(mut pending) = self.pending_edits.lock()
             {
@@ -939,13 +934,12 @@ impl SubPluginMain for ClapPlugin {
         // Voice counts often are not knowable until the plugin has a patch and
         // a sample rate — Surge XT answers `false` before that — so this is
         // re-read here as well as when the plugin says it changed.
-        self.voices
-            .set(unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) });
+        self.voices = unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) };
 
         // Latency is only meaningful once activated, which is why it is read
         // here rather than at construction.
         let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-        self.latency.set(latency);
+        self.latency = latency;
 
         let started = match unsafe { (*self.instance.get().plugin).start_processing } {
             Some(start) => {
