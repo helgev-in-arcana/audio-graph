@@ -197,14 +197,16 @@ impl ClapPlugin {
         }
         host.set_plugin(plugin);
 
-        // From here on the instance has to be destroyed on every failure path.
-        let init_ok = unsafe { (*plugin).init }.is_none_or(|f| unsafe { f(plugin) });
-        if !init_ok {
-            unsafe {
-                if let Some(destroy) = (*plugin).destroy {
-                    destroy(plugin);
-                }
-            }
+        // A failed init still requires destroy while the host and module are alive.
+        let instance = ClapInstance {
+            plugin,
+            active: Cell::new(false),
+            host,
+            _module: module.handle(),
+        };
+        if let Some(init) = unsafe { (*plugin).init }
+            && !unsafe { init(plugin) }
+        {
             return Err(HostError::ModuleLoad(format!(
                 "clap_plugin::init returned false for {id}"
             )));
@@ -238,12 +240,7 @@ impl ClapPlugin {
             };
         }
 
-        let instance = Arc::new(MainThread::new(ClapInstance {
-            plugin,
-            active: Cell::new(false),
-            host,
-            _module: module.handle(),
-        }));
+        let instance = Arc::new(MainThread::new(instance));
         let params = unsafe { read_params(plugin, ext_params) }?;
         let ports = unsafe { read_ports(plugin, ext_audio_ports) }?;
         let (note_inputs, note_outputs, note_end_ports, note_dialects) =
