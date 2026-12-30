@@ -2438,53 +2438,45 @@ fn inject_instrument(
     Ok(value.to_string())
 }
 
-/// Verifies sidechain ducking by keying a compressor off another node in the graph.
-///
-/// Renders audio twice (with and without the key input wired) to measure gain reduction
-/// produced when the sidechain is active.
-fn cmd_sidechain(args: &[String]) -> Result<(), String> {
-    let wrapper = args.first().ok_or("expected the wrapper's path")?;
-    let comp = args.get(1).ok_or("expected a compressor plugin")?;
-    let synth = args.get(2).ok_or("expected an instrument to key off")?;
-    let switch: u32 = args
-        .get(3)
-        .ok_or("expected the compressor's sidechain-enable parameter id")?
-        .parse()
-        .map_err(|_| "the parameter id must be a number")?;
-
+/// Both probes compare the RMS before and during the same key note.
+/// The unkeyed measurement can rule out a drifting carrier before a second render.
+fn sidechain_probe(
+    wrapper: &str,
+    plugin: &str,
+    synth: &str,
+    preset: Option<(u32, f64)>,
+    level: f32,
+) -> Result<impl Fn(bool) -> Result<(f32, f32), String>, String> {
     const BLOCK: u32 = 512;
     let sample_rate = 48_000.0f32;
     let frames = (sample_rate * 3.0) as usize;
-    let note_at = (sample_rate * 1.0) as usize;
+    let note_at = sample_rate as usize;
 
     // A steady tone: flat by construction, so any movement in the output is
-    // the compressor's doing and not the material's.
+    // the plugin's doing and not the material's.
     let mut tone = wav::Audio::silence(f64::from(sample_rate), 2, frames);
     for ch in 0..2usize {
         for i in 0..frames {
             let phase = i as f32 / sample_rate * 220.0 * std::f32::consts::TAU;
-            tone.samples[ch * frames + i] = 0.3 * phase.sin();
+            tone.samples[ch * frames + i] = level * phase.sin();
         }
     }
-    let events = render::note(48, note_at, (sample_rate * 1.0) as usize);
+    let events = render::note(48, note_at, sample_rate as usize);
 
     let baseline = wrapper_baseline(wrapper)?;
 
-    let run = |keyed: bool| -> Result<render::RenderOutcome, String> {
-        let patched = inject_sidechain(&baseline.json, comp, synth, Some((switch, 1.0)), keyed)?;
+    Ok(move |keyed| {
+        let patched = inject_sidechain(&baseline.json, plugin, synth, preset, keyed)?;
         let state = edit_wrapper_state(&baseline.blob, &patched)?;
-        render::render_with_state(
+        let rendered = render::render_with_state(
             Path::new(wrapper),
             None,
             Some(&state),
             &tone,
             BLOCK,
             &events,
-        )
-    };
-
-    // How much the level moves between the quiet second and the keyed one.
-    let ducking = |out: &wav::Audio| -> (f32, f32) {
+        )?;
+        let out = &rendered.audio;
         let window = |from: usize, to: usize| -> f32 {
             let mut sum = 0.0f64;
             let mut n = 0usize;
@@ -2504,12 +2496,30 @@ fn cmd_sidechain(args: &[String]) -> Result<(), String> {
         // Start half a second in: the compressor's release is a few hundred
         // milliseconds, and its settling from the first sample is not ducking.
         let quiet = window((sample_rate * 0.5) as usize, note_at);
-        let keyed = window(note_at + 4800, note_at + (sample_rate * 0.9) as usize);
-        (quiet, keyed)
-    };
+        let keyed = window(
+            note_at + (sample_rate * 0.1) as usize,
+            note_at + (sample_rate * 0.9) as usize,
+        );
+        Ok((quiet, keyed))
+    })
+}
 
-    let unkeyed = run(false)?;
-    let (a, b) = ducking(&unkeyed.audio);
+/// Verifies sidechain ducking by keying a compressor off another node in the graph.
+///
+/// Renders audio twice (with and without the key input wired) to measure gain reduction
+/// produced when the sidechain is active.
+fn cmd_sidechain(args: &[String]) -> Result<(), String> {
+    let wrapper = args.first().ok_or("expected the wrapper's path")?;
+    let comp = args.get(1).ok_or("expected a compressor plugin")?;
+    let synth = args.get(2).ok_or("expected an instrument to key off")?;
+    let switch: u32 = args
+        .get(3)
+        .ok_or("expected the compressor's sidechain-enable parameter id")?
+        .parse()
+        .map_err(|_| "the parameter id must be a number")?;
+
+    let run = sidechain_probe(wrapper, comp, synth, Some((switch, 1.0)), 0.3)?;
+    let (a, b) = run(false)?;
     println!("sidechain not wired: {a:.6} before the note, {b:.6} during");
     if a < 1e-4 {
         return Err("the compressor produced nothing; the tone is not reaching it".into());
@@ -2524,8 +2534,7 @@ fn cmd_sidechain(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let keyed = run(true)?;
-    let (c, d) = ducking(&keyed.audio);
+    let (c, d) = run(true)?;
     println!("sidechain wired:     {c:.6} before the note, {d:.6} during");
     let reduction = 1.0 - d / c;
     println!("  ducked by {:.1}%", reduction * 100.0);
@@ -2577,63 +2586,10 @@ fn cmd_aux(args: &[String]) -> Result<(), String> {
         }
     };
 
-    const BLOCK: u32 = 512;
-    let sample_rate = 48_000.0f32;
-    let frames = (sample_rate * 3.0) as usize;
-    let note_at = (sample_rate * 1.0) as usize;
-
-    let mut tone = wav::Audio::silence(f64::from(sample_rate), 2, frames);
-    for ch in 0..2usize {
-        for i in 0..frames {
-            let phase = i as f32 / sample_rate * 220.0 * std::f32::consts::TAU;
-            // Quieter than `sidechain`'s tone on purpose: what the aux bus
-            // contributes is measured against this, and a loud carrier buries
-            // it.
-            tone.samples[ch * frames + i] = 0.05 * phase.sin();
-        }
-    }
-    let events = render::note(48, note_at, (sample_rate * 1.0) as usize);
-
-    let baseline = wrapper_baseline(wrapper)?;
-
-    let run = |keyed: bool| -> Result<render::RenderOutcome, String> {
-        let patched = inject_sidechain(&baseline.json, plugin, synth, preset, keyed)?;
-        let state = edit_wrapper_state(&baseline.blob, &patched)?;
-        render::render_with_state(
-            Path::new(wrapper),
-            None,
-            Some(&state),
-            &tone,
-            BLOCK,
-            &events,
-        )
-    };
-
-    // Only the keyed second is compared: before the note the aux bus is silent
-    // either way, so any difference there would be the plugin drifting rather
-    // than the wiring doing anything.
-    let rms = |out: &wav::Audio| -> f32 {
-        let from = note_at + 4800;
-        let to = (note_at + (sample_rate * 0.9) as usize).min(out.frames);
-        let mut sum = 0.0f64;
-        let mut n = 0usize;
-        for ch in 0..out.channels as usize {
-            for i in from..to {
-                let s = out.samples[ch * out.frames + i] as f64;
-                sum += s * s;
-                n += 1;
-            }
-        }
-        if n == 0 {
-            0.0
-        } else {
-            (sum / n as f64).sqrt() as f32
-        }
-    };
-
-    let unkeyed = run(false)?;
-    let keyed = run(true)?;
-    let (a, b) = (rms(&unkeyed.audio), rms(&keyed.audio));
+    // A loud carrier can bury the aux contribution.
+    let run = sidechain_probe(wrapper, plugin, synth, preset, 0.05)?;
+    let (_, a) = run(false)?;
+    let (_, b) = run(true)?;
     println!("aux not wired: {a:.6}");
     println!("aux wired:     {b:.6}");
     if a < 1e-4 && b < 1e-4 {
