@@ -215,9 +215,18 @@ impl<'a> ParamCx<'a> {
         {
             return Ok(out);
         }
-        let out = self.alloc()?;
-        self.emit(Op::Const { out, value: 0.0 });
-        Ok(out)
+        self.materialize(Operand::Value(0.0))
+    }
+
+    pub fn materialize(&mut self, operand: Operand) -> Result<Reg, CompileError> {
+        match operand {
+            Operand::Reg(reg) => Ok(reg),
+            Operand::Value(value) => {
+                let out = self.alloc()?;
+                self.emit(Op::Const { out, value });
+                Ok(out)
+            }
+        }
     }
 
     // --- emitting ---------------------------------------------------------

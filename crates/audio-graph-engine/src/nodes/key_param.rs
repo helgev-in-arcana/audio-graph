@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compile::{CompileError, ParamCx};
 use crate::engine::ParamEvalContext;
-use crate::ir::{Op, Operand, ParamBindings, ParamKernel};
+use crate::ir::{Operand, ParamBindings, ParamKernel};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo, decimals, fallback, key_control};
@@ -251,14 +251,7 @@ impl Node for KeyParam {
         }
 
         // An unwired note input rests on the first value, including its alias.
-        let chosen = match value(cx, 0) {
-            Operand::Reg(reg) => reg,
-            Operand::Value(value) => {
-                let out = cx.alloc()?;
-                cx.emit(Op::Const { out, value });
-                out
-            }
-        };
+        let chosen = cx.materialize(value(cx, 0))?;
         cx.bind_output(0, chosen);
         Ok(())
     }

@@ -157,14 +157,7 @@ impl Node for Switch {
         };
         // The first value, in a register so the ladder has something to build
         // on. It is what the output is when the control has reached nothing.
-        let mut chosen = match operand(cx, 0) {
-            Operand::Reg(reg) => reg,
-            Operand::Value(value) => {
-                let out = cx.alloc()?;
-                cx.emit(Op::Const { out, value });
-                out
-            }
-        };
+        let mut chosen = cx.materialize(operand(cx, 0))?;
         // One `Select` per rung, each overriding the last where the control has
         // reached it. Written this way round — later rungs on the outside —
         // the last threshold the control has passed is the one that wins, which
