@@ -175,7 +175,7 @@ pub fn cached(path: &Path) -> Vec<Module> {
 /// that has had [`crate::init_thread`] called on it.
 pub fn refresh(directories: &[PathBuf], cache_path: Option<&Path>) -> Vec<Module> {
     let known = cache_path.map_or_else(Vec::new, cached);
-    let mut out = Vec::new();
+    let mut cache = Cache::default();
 
     for (format, path) in crate::installed_modules(directories) {
         let stamp = stamp_of(&path);
@@ -185,26 +185,26 @@ pub fn refresh(directories: &[PathBuf], cache_path: Option<&Path>) -> Vec<Module
             .iter()
             .find(|m| m.path == path && m.stamp == stamp && m.format == format)
         {
-            out.push(hit.clone());
+            cache.modules.push(hit.clone());
             continue;
         }
         if let Some(module) = scan_one(format, &path, stamp) {
-            out.push(module);
+            cache.modules.push(module);
         } else if let Some(previous) = known.iter().find(|m| m.path == path && m.format == format) {
             // Keep the old stamp so a deferred scan is retried after the owner releases it.
-            out.push(previous.clone());
+            cache.modules.push(previous.clone());
         }
     }
 
     // Sorted so the file is stable between runs and a diff of it means
     // something; a module that vanished is simply not here.
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    cache.modules.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(cache_path) = cache_path
-        && let Err(e) = store(cache_path, &out)
+        && let Err(e) = store(cache_path, &cache)
     {
         log::warn!("plugin-host: the plugin cache could not be saved: {e}");
     }
-    out
+    cache.modules
 }
 
 /// Opens one module and writes down what it holds.
@@ -245,15 +245,12 @@ fn scan_one(format: Format, path: &Path, stamp: Stamp) -> Option<Module> {
 /// Writes the module cache to disk the same way the settings are written:
 /// beside the target and renamed over it, so a crash halfway through leaves
 /// the previous cache rather than half of the new one.
-fn store(path: &Path, modules: &[Module]) -> Result<(), String> {
+fn store(path: &Path, cache: &Cache) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
-    let cache = Cache {
-        modules: modules.to_vec(),
-    };
-    let json = serde_json::to_vec_pretty(&cache).map_err(|e| format!("encoding cache: {e}"))?;
+    let json = serde_json::to_vec_pretty(cache).map_err(|e| format!("encoding cache: {e}"))?;
 
     let temp = path.with_extension("json.new");
     std::fs::write(&temp, &json).map_err(|e| format!("writing {}: {e}", temp.display()))?;
