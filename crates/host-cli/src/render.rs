@@ -4,46 +4,43 @@ use std::path::Path;
 use std::sync::Arc;
 
 use plugin_host::{
-    AudioBuffers, AudioConfig, BufferLayout, ClassInfo, Event, EventSink, NoteEvent, Plugin,
+    AudioBuffers, AudioConfig, BufferLayout, Event, EventSink, Module, NoteEvent, Plugin,
     ProcessStatus, SubPluginMain, SubPluginProcessor, TimeContext,
 };
 
 use crate::host::CliHost;
 use crate::wav::Audio;
 
-/// Pick the class to instantiate: an explicit id, otherwise the module's first.
-///
-/// The id is whatever the format calls one — a VST3 class id in hex, a CLAP
-/// reverse-DNS name — so the same argument works for both and this never has to
-/// ask which format it is looking at.
-pub fn choose_class(path: &Path, wanted: Option<&str>) -> Result<ClassInfo, String> {
-    let classes = plugin_host::scan_module(path).map_err(|e| e.to_string())?;
-    match wanted.filter(|t| !t.is_empty()) {
-        Some(text) => classes
-            .into_iter()
-            .find(|c| c.identity.plugin_id == text)
-            .ok_or_else(|| format!("no plugin with id {text} in {}", path.display())),
-        None => classes
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("{} exports no plugin", path.display())),
-    }
+pub fn create(module: &Module, wanted: Option<&str>, host: Arc<CliHost>) -> Result<Plugin, String> {
+    let wanted = wanted.filter(|id| !id.is_empty());
+    module.create(wanted, host).map_err(|error| {
+        // A listed plugin can itself fail to instantiate. Only replace the
+        // native error when the requested class is actually absent.
+        match wanted {
+            Some(id) if !module.classes().iter().any(|c| c.identity.plugin_id == id) => {
+                format!("no plugin with id {id} in {}", module.path().display())
+            }
+            None if module.classes().is_empty() => {
+                format!("{} exports no plugin", module.path().display())
+            }
+            _ => error.to_string(),
+        }
+    })
 }
 
-/// Load `path`, choosing `wanted` or its first plugin, and say which it was.
-///
-/// The pair is what nearly every command here needs, and putting it in one
-/// place is what keeps the CLI from knowing which format it just loaded.
-pub fn load(
+pub fn instantiate(
     path: &Path,
     wanted: Option<&str>,
-    host: Arc<dyn plugin_host::HostContext>,
-) -> Result<(ClassInfo, Plugin), String> {
-    let class = choose_class(path, wanted)?;
-    let mut plugin =
-        Plugin::load(path, Some(&class.identity.plugin_id), host).map_err(|e| e.to_string())?;
+    host: Arc<CliHost>,
+) -> Result<Plugin, String> {
+    let module = Module::open(path).map_err(|e| e.to_string())?;
+    create(&module, wanted, host)
+}
+
+pub fn load(path: &Path, wanted: Option<&str>) -> Result<Plugin, String> {
+    let mut plugin = instantiate(path, wanted, Arc::new(CliHost::new()))?;
     prefer_stereo(&mut plugin)?;
-    Ok((class, plugin))
+    Ok(plugin)
 }
 
 pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
@@ -112,11 +109,8 @@ pub fn render_with_state(
     block_size: u32,
     events: &[(usize, Event)],
 ) -> Result<RenderOutcome, String> {
-    let class = choose_class(path, class_cid)?;
-
     let host = Arc::new(CliHost::new());
-    let mut plugin = Plugin::load(path, Some(&class.identity.plugin_id), host.clone())
-        .map_err(|e| e.to_string())?;
+    let mut plugin = instantiate(path, class_cid, host.clone())?;
     if let Some(state) = state {
         // Before activate, as a DAW does: the wrapper loads its sub-plugin at
         // activate, and it has to know which one by then.

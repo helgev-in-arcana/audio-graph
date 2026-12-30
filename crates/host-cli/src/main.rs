@@ -310,18 +310,10 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
 /// anything to be connected to it, so the default is the right thing to build
 /// sockets from — and the negotiation is re-checked at activate.
 fn cmd_buses(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let path = args.first().ok_or("expected a plugin path")?;
-    let (class, plugin) = render::load(
-        Path::new(path),
-        args.get(1).map(String::as_str),
-        Arc::new(host::CliHost::new()),
-    )
-    .map_err(|e| e.to_string())?;
-
+    let plugin = render::load(Path::new(path), args.get(1).map(String::as_str))?;
     let layout = plugin.io_layout();
-    println!("{}", class.name);
+    println!("{}", plugin.name());
     let show = |label: &str, buses: &[plugin_host::BusInfo]| {
         if buses.is_empty() {
             println!("  {label}: none");
@@ -357,13 +349,14 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     let path = Path::new(args.first().ok_or("expected a path")?);
     let wanted = args.get(1).map(String::as_str);
     let format = Format::from_path(path).ok_or("not a .vst3 or .clap path")?;
-    let classes = plugin_host::scan_module(path).map_err(|e| e.to_string())?;
+    let module = plugin_host::Module::open_as(format, path).map_err(|e| e.to_string())?;
+    let classes = module.classes();
 
     println!("path:    {}", path.display());
     println!("format:  {format}");
 
     println!("\nplugins:");
-    for c in &classes {
+    for c in classes {
         println!("  {} — {}", c.name, c.vendor);
         println!("    id   {}", c.identity.plugin_id);
         if !c.category.is_empty() {
@@ -380,7 +373,9 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     // the one named, or the first — rather than all of them: a module like
     // Airwindows Consolidated has hundreds of classes, and instantiating every
     // one to print the same list is not worth the wait.
-    let (class, plugin) = render::load(path, wanted, std::sync::Arc::new(host::CliHost::new()))?;
+    let mut plugin = render::create(&module, wanted, std::sync::Arc::new(host::CliHost::new()))?;
+    render::prefer_stereo(&mut plugin)?;
+    let class = plugin.class();
     println!(
         "
 implemented by {} ({}):",
@@ -429,11 +424,8 @@ fn cmd_params(args: &[String]) -> Result<(), String> {
     use std::sync::Arc;
 
     let path = args.first().ok_or("expected a path")?;
-    let class = render::choose_class(Path::new(path), args.get(1).map(String::as_str))?;
-
     let host = Arc::new(host::CliHost::new());
-    let mut plugin = Plugin::load(Path::new(path), Some(&class.identity.plugin_id), host)
-        .map_err(|e| e.to_string())?;
+    let mut plugin = render::instantiate(Path::new(path), args.get(1).map(String::as_str), host)?;
     // A plugin may only be able to answer some of the questions below once it
     // has had a main-thread turn — voice counts are the usual one. The real
     // host ticks every frame; this is the harness catching up with it.
@@ -441,7 +433,7 @@ fn cmd_params(args: &[String]) -> Result<(), String> {
 
     render::prefer_stereo(&mut plugin)?;
     let (ins, outs) = render::bus_widths(&plugin);
-    println!("{} [{}]", class.name, class.category);
+    println!("{} [{}]", plugin.name(), plugin.class().category);
     println!("buses: {ins} in / {outs} out");
     println!("capabilities: {:?}", plugin.capabilities());
     // Empty for VST3, which has one way to deliver a note and no name for it.
@@ -646,15 +638,13 @@ fn cmd_state(args: &[String]) -> Result<(), String> {
     const CANDIDATES: usize = 8;
 
     let path = args.first().ok_or("expected a path")?;
-    let class = render::choose_class(Path::new(path), args.get(1).map(String::as_str))?;
     let host = Arc::new(host::CliHost::new());
-
-    let probe = Plugin::load(
+    let probe = render::instantiate(
         Path::new(path),
-        Some(&class.identity.plugin_id),
+        args.get(1).map(String::as_str),
         host.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
+    let class_id = probe.class().identity.plugin_id.clone();
     let candidates = writable_params(&probe);
     drop(probe);
     if candidates.is_empty() {
@@ -663,7 +653,7 @@ fn cmd_state(args: &[String]) -> Result<(), String> {
 
     let mut rejected = Vec::new();
     for target in candidates.iter().take(CANDIDATES) {
-        match state_round_trip(Path::new(path), &class, host.clone(), target) {
+        match state_round_trip(Path::new(path), &class_id, host.clone(), target) {
             Ok(report) => {
                 println!("parameter: {} ({})", target.name, target.id.0);
                 println!("{report}");
@@ -688,12 +678,11 @@ fn cmd_state(args: &[String]) -> Result<(), String> {
 /// into a fresh instance.
 fn state_round_trip(
     path: &Path,
-    class: &plugin_host::ClassInfo,
+    class_id: &str,
     host: std::sync::Arc<host::CliHost>,
     target: &plugin_host::ParamInfo,
 ) -> Result<String, String> {
-    let mut first = Plugin::load(path, Some(&class.identity.plugin_id), host.clone())
-        .map_err(|e| e.to_string())?;
+    let mut first = Plugin::load(path, Some(class_id), host.clone()).map_err(|e| e.to_string())?;
     let before = first.snapshot().get(target.id).unwrap_or(target.default);
 
     // Move to whichever end is further away, so the check cannot pass because
@@ -731,8 +720,7 @@ fn state_round_trip(
     let blob = first.save_state().map_err(|e| e.to_string())?;
     drop(first);
 
-    let mut second =
-        Plugin::load(path, Some(&class.identity.plugin_id), host).map_err(|e| e.to_string())?;
+    let mut second = Plugin::load(path, Some(class_id), host).map_err(|e| e.to_string())?;
     let fresh = second.snapshot().get(target.id).unwrap_or(f64::NAN);
     second.load_state(&blob).map_err(|e| e.to_string())?;
     // A plugin may finish loading on a main-thread callback rather than inside
@@ -834,7 +822,6 @@ fn pick_writable_param(plugin: &Plugin) -> Option<plugin_host::ParamInfo> {
 /// *where* the two renders diverge.
 fn cmd_automate(args: &[String]) -> Result<(), String> {
     use plugin_host::{Event, ParamEvent, Target};
-    use std::sync::Arc;
 
     let path = args.first().ok_or("expected a plugin path")?;
     let input_path = args.get(1).ok_or("expected an input wav")?;
@@ -844,8 +831,7 @@ fn cmd_automate(args: &[String]) -> Result<(), String> {
     let wanted_id: Option<u32> = args.get(3).and_then(|s| s.parse().ok());
 
     let input = wav::read(Path::new(input_path))?;
-    let (_class, probe) = render::load(Path::new(path), cid, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
+    let probe = render::load(Path::new(path), cid)?;
     let target = match wanted_id {
         Some(id) => SubPluginMain::params(&probe)
             .iter()
@@ -944,17 +930,20 @@ fn cmd_twice(args: &[String]) -> Result<(), String> {
         .get(1)
         .map_or(Ok(3), |s| s.parse())
         .map_err(|_| "bad count")?;
-    let class = render::choose_class(Path::new(path), None)?;
+    // Keep the chosen ID across reloads without pinning the module between rounds.
+    let class_id = plugin_host::scan_module(Path::new(path))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{path} exports no plugin"))?
+        .identity
+        .plugin_id;
     let host = Arc::new(host::CliHost::new());
 
     for i in 0..count {
         eprintln!("[instance {i}] creating");
-        let plugin = Plugin::load(
-            Path::new(path),
-            Some(&class.identity.plugin_id),
-            host.clone(),
-        )
-        .map_err(|e| format!("instance {i}: {e}"))?;
+        let plugin = Plugin::load(Path::new(path), Some(&class_id), host.clone())
+            .map_err(|e| format!("instance {i}: {e}"))?;
         eprintln!(
             "[instance {i}] {} params",
             SubPluginMain::params(&plugin).len()
@@ -1181,17 +1170,16 @@ fn cmd_nest(args: &[String]) -> Result<(), String> {
     use std::sync::Arc;
 
     let path = args.first().ok_or("expected the wrapper's path")?;
-    let class = render::choose_class(Path::new(path), args.get(1).map(String::as_str))?;
     let host = Arc::new(host::CliHost::new());
 
     // The first instance picks up its sub-plugin however it can — in
     // development that is AUDIO_GRAPH_SUB, since there is no editor yet.
-    let mut first = Plugin::load(
+    let mut first = render::instantiate(
         Path::new(path),
-        Some(&class.identity.plugin_id),
+        args.get(1).map(String::as_str),
         host.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
+    let class_id = first.class().identity.plugin_id.clone();
     run_one_block(&mut first)?;
     let blob = first.save_state().map_err(|e| e.to_string())?;
     drop(first);
@@ -1207,8 +1195,8 @@ fn cmd_nest(args: &[String]) -> Result<(), String> {
     }
     println!("state references: {}", names[0].escape_debug());
 
-    let mut second = Plugin::load(Path::new(path), Some(&class.identity.plugin_id), host)
-        .map_err(|e| e.to_string())?;
+    let mut second =
+        Plugin::load(Path::new(path), Some(&class_id), host).map_err(|e| e.to_string())?;
     second.load_state(&blob).map_err(|e| e.to_string())?;
     run_one_block(&mut second)?;
     let restored = second.save_state().map_err(|e| e.to_string())?;
@@ -1245,17 +1233,11 @@ fn cmd_graph(args: &[String]) -> Result<(), String> {
     let rate: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4.0);
 
     let input = wav::read(Path::new(input_path))?;
-    let class = render::choose_class(Path::new(path), None)?;
 
     // One instance, purely to get a state blob with a sub-plugin and a binding
     // in it. In a DAW the user does this with the editor; here it is
     // AUDIO_GRAPH_SUB and AUDIO_GRAPH_SUB_BIND.
-    let mut probe = Plugin::load(
-        Path::new(path),
-        Some(&class.identity.plugin_id),
-        Arc::new(host::CliHost::new()),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut probe = render::instantiate(Path::new(path), None, Arc::new(host::CliHost::new()))?;
     run_one_block(&mut probe)?;
     let baseline_state = probe.save_state().map_err(|e| e.to_string())?;
     drop(probe);
@@ -1326,17 +1308,14 @@ struct WrapperBaseline {
 }
 
 fn wrapper_baseline(wrapper: &str) -> Result<WrapperBaseline, String> {
-    let (class, mut probe) = render::load(
-        Path::new(wrapper),
-        None,
-        std::sync::Arc::new(host::CliHost::new()),
-    )?;
+    let mut probe = render::load(Path::new(wrapper), None)?;
+    let class_id = probe.class().identity.plugin_id.clone();
     run_one_block(&mut probe)?;
     let blob = probe.save_state().map_err(|e| e.to_string())?;
     drop(probe);
     let json = read_wrapper_state(&blob)?;
     Ok(WrapperBaseline {
-        class_id: class.identity.plugin_id,
+        class_id,
         blob,
         json,
     })
@@ -1726,11 +1705,9 @@ fn cmd_instrument(args: &[String]) -> Result<(), String> {
 /// too, and must be silent whatever the synth's release, since they are cut
 /// after it.
 fn cmd_tremolo(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     use audio_graph_engine::{
         AudioTremolo, Beats, Graph, KeySwitchMode, MidiTremolo, NoteMute, Plugin as PluginNode,
-        PluginPorts, Ratio, TremoloKeys, TremoloRow,
+        Ratio, TremoloKeys, TremoloRow,
     };
 
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
@@ -1750,10 +1727,7 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
     events.extend(render::note(60, start, held));
     events.sort_by_key(|(at, _)| *at);
 
-    let (class, loaded) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    let mut ports = PluginPorts::from_layout(&loaded.io_layout(), 0)?;
-    drop(loaded);
+    let (reference, mut ports) = patch_state::describe(synth)?;
     // Notes in, sound out. A synth with an audio input of its own would put
     // that socket first, ahead of the notes.
     ports.audio_in.clear();
@@ -1775,11 +1749,7 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
     let run = |graph: Graph| -> Result<wav::Audio, String> {
         let mut value: serde_json::Value = serde_json::from_str(&baseline.json)
             .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-        patch_state::replace_single_plugin(
-            &mut value,
-            &graph,
-            patch_state::reference(&class, synth),
-        )?;
+        patch_state::replace_single_plugin(&mut value, &graph, reference.clone())?;
         let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
         Ok(render::render_with_state(
             Path::new(wrapper),
@@ -1899,20 +1869,16 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
 /// does not repeat itself, so socket 0 is rendered twice to establish a
 /// divergence baseline for what "the same" means.
 fn cmd_outbus(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
-    use audio_graph_engine::{Graph, PluginPorts};
+    use audio_graph_engine::Graph;
 
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let plugin = args
         .get(1)
         .ok_or("expected a plugin with several outputs")?;
-    let class_id = args.get(2).map(String::as_str).filter(|t| !t.is_empty());
-
-    let (class, loaded) = render::load(Path::new(plugin), class_id, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
+    let loaded = render::load(Path::new(plugin), args.get(2).map(String::as_str))?;
+    let reference = patch_state::reference(loaded.class());
     let layout = loaded.io_layout();
-    let ports = PluginPorts::from_layout(&layout, 0)?;
+    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
     drop(loaded);
 
     let outputs = ports.audio_out.len();
@@ -2008,11 +1974,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
         if !connected || !patch_state::connect_at(&mut graph, node, 0, out, 0) {
             return Err("the selected plugin buses cannot be connected".into());
         }
-        patch_state::replace_graph(
-            &mut value,
-            &graph,
-            &[(node, patch_state::reference(&class, plugin))],
-        )?;
+        patch_state::replace_graph(&mut value, &graph, &[(node, reference.clone())])?;
 
         let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
         render::render_with_state(
@@ -3283,13 +3245,11 @@ fn live_patch() -> audio_graph_engine::Graph {
 
 /// Audio in -> one plugin node -> audio out, with the plugin's real sockets.
 fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
-    use std::sync::Arc;
-
     let mut value: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
 
-    let (class, loaded) = render::load(Path::new(plugin), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
+    let loaded = render::load(Path::new(plugin), None)?;
+    let reference = patch_state::reference(loaded.class());
     let layout = loaded.io_layout();
     let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
     // One parameter socket, as if the user had pressed "+ param" once.
@@ -3358,11 +3318,7 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
     // A slot driving the delay time, so a param link is on screen too.
     patch_state::connect_at(&mut graph, slot, 0, read, 0);
 
-    patch_state::replace_graph(
-        &mut value,
-        &graph,
-        &[(node, patch_state::reference(&class, plugin))],
-    )?;
+    patch_state::replace_graph(&mut value, &graph, &[(node, reference)])?;
     Ok(value.to_string())
 }
 

@@ -3,23 +3,18 @@ use serde_json::{Value, json};
 
 pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), String> {
     use plugin_host::SubPluginMain;
-    let (class, plugin) = crate::render::load(
-        std::path::Path::new(path),
-        None,
-        std::sync::Arc::new(crate::host::CliHost::new()),
-    )
-    .map_err(|error| error.to_string())?;
+    let plugin = crate::render::load(std::path::Path::new(path), None)?;
     Ok((
-        reference(&class, path),
+        reference(plugin.class()),
         audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0)?,
     ))
 }
 
-pub fn reference(class: &plugin_host::ClassInfo, path: &str) -> Value {
+pub fn reference(class: &plugin_host::ClassInfo) -> Value {
     json!({
         "format": class.identity.format.tag(),
         "plugin_id": class.identity.plugin_id,
-        "path_hint": path,
+        "path_hint": class.path,
         "display_name": class.name,
     })
 }
@@ -259,17 +254,20 @@ mod tests {
                     format.extension()
                 ),
             );
-            let class = plugin_host::scan_module(&path)
-                .unwrap()
-                .into_iter()
+            let module = plugin_host::Module::open(&path).unwrap();
+            let class = module
+                .classes()
+                .iter()
                 .find(|class| !class.is_instrument)
                 .unwrap();
-            let (_, mut wrapper) = crate::render::load(
-                &path,
+            let mut wrapper = crate::render::create(
+                &module,
                 Some(&class.identity.plugin_id),
                 Arc::new(crate::host::CliHost::new()),
             )
             .unwrap();
+            drop(module);
+            crate::render::prefer_stereo(&mut wrapper).unwrap();
             block(&mut wrapper, 0.0);
             let baseline = wrapper.save_state().unwrap();
             let mut document: Value =
