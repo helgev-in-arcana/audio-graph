@@ -288,7 +288,7 @@ impl<'a> ParamCx<'a> {
             assert_eq!(self.latch_nodes[latch as usize], self.id);
         }
         if let Some(buf) = bindings.notes {
-            assert!(buf < self.notes.bufs);
+            assert!(usize::from(buf) < self.notes.streams.len());
         }
         let index = self.custom_params.len();
         self.custom_params.push(CustomParam {
@@ -683,7 +683,7 @@ impl<'a> AudioCx<'a> {
     pub fn emit_custom(&mut self, index: usize, a: Buf, out: Buf, notes: Option<NoteBuf>) {
         assert_eq!(self.custom_audio[index].node, self.id);
         assert_eq!(self.pool.widths[a as usize], self.pool.widths[out as usize]);
-        assert!(notes.is_none_or(|buf| buf < self.notes.bufs));
+        assert!(notes.is_none_or(|buf| usize::from(buf) < self.notes.streams.len()));
         self.emit(AudioOp::Custom {
             out,
             a,

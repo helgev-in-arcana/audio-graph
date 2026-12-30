@@ -61,7 +61,6 @@ struct PendingCustom {
 pub(super) struct Notes {
     pub ops: Vec<NoteOp>,
     pub custom_notes: Vec<CustomNote>,
-    pub bufs: u16,
     pub streams: Vec<NoteStream>,
     /// Which stage each op belongs to, and the spans that fall out of it once
     /// `resolve_lanes` has dropped the ops whose lane never materialised.
@@ -166,7 +165,6 @@ pub(super) fn compile_notes(graph: &Graph, plan: &[PlannedStage]) -> Result<Note
     let mut notes = Notes {
         ops: Vec::new(),
         custom_notes: Vec::new(),
-        bufs: 0,
         streams: Vec::new(),
         stages: Vec::new(),
         spans: Vec::new(),
@@ -446,14 +444,13 @@ fn route(graph: &Graph, notes: &mut Notes, node: &ResolvedNode<'_>) -> Result<()
 }
 
 fn alloc_buf(notes: &mut Notes, stream: NoteStream) -> Result<NoteBuf, CompileError> {
-    if usize::from(notes.bufs) >= MAX_NOTE_BUFS {
+    if notes.streams.len() >= MAX_NOTE_BUFS {
         return Err(CompileError::TooLarge {
             what: "note buffers",
             limit: MAX_NOTE_BUFS,
         });
     }
-    let buf = notes.bufs;
-    notes.bufs += 1;
+    let buf = notes.streams.len() as NoteBuf;
     notes.streams.push(stream);
     Ok(buf)
 }

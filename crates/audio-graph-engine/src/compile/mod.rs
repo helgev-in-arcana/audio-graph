@@ -207,7 +207,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
         custom_audio: audio.custom_audio,
         note_ops: notes.ops,
         custom_notes: notes.custom_notes,
-        note_bufs: notes.bufs,
+        note_bufs: notes.streams.len() as u16,
         note_streams: notes.streams,
         param_targets: param.param_targets,
         audio_lane_base: (slot_count + crate::ir::MAX_GRAPH_PARAMS) as u16,
