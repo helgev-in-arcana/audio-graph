@@ -482,6 +482,7 @@ struct Produced {
 /// A linear-scan register allocator, with the one wrinkle that buffers have a
 /// width: a stereo buffer cannot stand in for a mono one, so the free list is
 /// searched by width rather than popped.
+#[derive(Default)]
 struct Pool {
     widths: Vec<u16>,
     /// How many reads of each buffer are still to come. Zero means free.
@@ -489,14 +490,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn new() -> Pool {
-        Pool {
-            widths: Vec::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
+    fn alloc(&mut self, channels: u16, readers: usize, avoid: &[Buf]) -> Result<Buf, CompileError> {
         // Buffers are strided by MAX_BUFFER_CHANNELS — a plugin's whole input
         // region, and the widest legitimate one. A wider buffer writes over the
         // buffers after it rather than failing, and socket widths arrive from
@@ -507,9 +501,11 @@ impl Pool {
                 limit: MAX_BUFFER_CHANNELS,
             });
         }
-        if let Some(i) =
-            (0..self.widths.len()).find(|&i| self.pending[i] == 0 && self.widths[i] == channels)
-        {
+        // A consumed input may still have to stay distinct from this
+        // operation's output. Several sockets can name that same input.
+        if let Some(i) = (0..self.widths.len()).find(|&i| {
+            self.pending[i] == 0 && self.widths[i] == channels && !avoid.contains(&(i as Buf))
+        }) {
             self.pending[i] = readers;
             return Ok(i as Buf);
         }
@@ -522,34 +518,6 @@ impl Pool {
         self.widths.push(channels);
         self.pending.push(readers);
         Ok((self.widths.len() - 1) as Buf)
-    }
-
-    /// Like `alloc`, but never returns one of `avoid`.
-    ///
-    /// Two callers need this, for different reasons. A plugin reads its input
-    /// and writes its output, and whether those may be the same memory is a
-    /// question about the plugin's internals that a host has no way to ask, so
-    /// it is never asked. A `Mix` may accumulate into its first input, but the
-    /// moment it does, that buffer stops holding what the *other* inputs expect
-    /// to be summed with — so all but the first are off limits.
-    ///
-    /// Implemented by parking the buffers rather than by filtering, so there is
-    /// exactly one place that knows how a free buffer is chosen.
-    fn alloc_avoiding(
-        &mut self,
-        channels: u16,
-        readers: usize,
-        avoid: &[Buf],
-    ) -> Result<Buf, CompileError> {
-        let saved: Vec<usize> = avoid
-            .iter()
-            .map(|&b| std::mem::replace(&mut self.pending[b as usize], usize::MAX))
-            .collect();
-        let got = self.alloc(channels, readers);
-        for (&b, was) in avoid.iter().zip(saved) {
-            self.pending[b as usize] = was;
-        }
-        got
     }
 
     fn width_of(&self, buf: Buf) -> u16 {
@@ -638,7 +606,7 @@ impl<'a> AudioCx<'a> {
             source_widths: Vec::new(),
             readers: 0,
             out_width: 0,
-            pool: Pool::new(),
+            pool: Pool::default(),
             produced: Vec::new(),
             ops: Vec::new(),
             deferred: Vec::new(),
@@ -873,7 +841,7 @@ impl<'a> AudioCx<'a> {
     // --- buffers ----------------------------------------------------------
 
     pub fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
-        self.pool.alloc(channels, readers)
+        self.pool.alloc(channels, readers, &[])
     }
 
     /// Allocates an audio buffer, avoiding any buffer in `avoid`.
@@ -883,7 +851,7 @@ impl<'a> AudioCx<'a> {
         readers: usize,
         avoid: &[Buf],
     ) -> Result<Buf, CompileError> {
-        self.pool.alloc_avoiding(channels, readers, avoid)
+        self.pool.alloc(channels, readers, avoid)
     }
 
     pub fn width_of(&self, buf: Buf) -> u16 {

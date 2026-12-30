@@ -396,6 +396,29 @@ mod tests {
         assert_eq!(graph.links.len(), 2);
     }
 
+    /// Reading one buffer on several mix rows excludes it only for that mix.
+    #[test]
+    fn repeated_mix_sources_do_not_strand_free_buffers() {
+        let mut graph = Graph::new();
+        let mut source = stereo_in(&mut graph);
+        for _ in 0..4 {
+            let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0; 3])), [0.0; 2]);
+            for port in [0, 2, 4] {
+                assert!(graph.connect_at(source, 0, mix, port));
+            }
+            source = mix;
+        }
+        let output = stereo_out(&mut graph);
+        assert!(graph.connect_at(source, 0, output, 0));
+        let program = compile(&graph, SLOTS).unwrap();
+        assert_eq!(program.buffers.len(), 2);
+        for op in &program.audio_ops {
+            if let AudioOp::Mix { out, inputs } = op {
+                assert!(inputs.iter().all(|input| input.buf != *out));
+            }
+        }
+    }
+
     /// One branch goes through a plugin with latency, the other does not; the
     /// short branch has to wait or the two phase-cancel at the mix.
     #[test]

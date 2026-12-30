@@ -102,8 +102,7 @@ impl Node for AudioMath {
         }
         // `a` may become the output, since each sample is read before it is
         // written; `b` may not, or the product would read its own result.
-        let avoid: Vec<Buf> = b.into_iter().collect();
-        let out = cx.alloc_avoiding(self.channels, readers, &avoid)?;
+        let out = cx.alloc_avoiding(self.channels, readers, b.as_slice())?;
         cx.emit(AudioOp::Math {
             out,
             a,
