@@ -300,8 +300,7 @@ impl SubHost {
         // A plugin may finish taking the blob on a main-thread callback, and
         // until it runs it still reports its old values. Same rule as in
         // `save_instance_state`.
-        plugin.tick();
-        plugin.refresh_metadata().map_err(|e| e.to_string())?;
+        plugin.tick_and_refresh().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -392,7 +391,7 @@ impl SubHost {
             parent: Arc::clone(&self.context),
         });
         let mut plugin = Plugin::load(path, class_id, context).map_err(|e| e.to_string())?;
-        plugin.refresh_metadata().map_err(|e| e.to_string())?;
+        plugin.tick_and_refresh().map_err(|e| e.to_string())?;
         if let Some(bytes) = state {
             Self::apply_state(&mut plugin, bytes)?;
         }
@@ -501,9 +500,10 @@ impl SubHost {
         }
     }
 
-    /// Refresh each instance's descriptors and parameter bindings before rebuilding processors.
-    pub fn refresh_metadata(&mut self) -> Result<plugin_host::MetadataUpdate, String> {
+    /// Deliver every child's callbacks before a failing descriptor read can interrupt the pass.
+    pub fn tick_and_refresh(&mut self) -> Result<plugin_host::MetadataUpdate, String> {
         use plugin_host::MetadataUpdate;
+        self.tick_editors();
         let mut result = MetadataUpdate::Unchanged;
         for instance in 0..self.instances.len() {
             let Some(loaded) = self.at_mut(instance) else {

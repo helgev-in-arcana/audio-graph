@@ -44,6 +44,7 @@ pub fn load(path: &Path, wanted: Option<&str>) -> Result<Plugin, String> {
 }
 
 pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
+    plugin.tick_and_refresh().map_err(|e| e.to_string())?;
     let layout = plugin.io_layout();
     let input = layout.main_input_channels();
     let output = layout.main_output_channels();
@@ -52,8 +53,8 @@ pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
             if input == 1 { 2 } else { input },
             if output == 1 { 2 } else { output },
         );
+        plugin.refresh_metadata().map_err(|e| e.to_string())?;
     }
-    plugin.refresh_metadata().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -152,7 +153,7 @@ pub fn render_with_state(
     let mut blocks = 0usize;
 
     while position < input.frames {
-        if plugin.refresh_metadata().map_err(|e| e.to_string())?
+        if plugin.tick_and_refresh().map_err(|e| e.to_string())?
             == plugin_host::MetadataUpdate::NeedsDeactivation
         {
             processor.deactivate();

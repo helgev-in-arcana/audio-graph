@@ -58,7 +58,7 @@ impl SubHostContext for WrapperHostContext {
 
     fn request_restart(&self, source: InstanceId, reason: RestartReason) {
         // Nothing to record: the backend marks the child's metadata as stale,
-        // and the tick's `refresh_metadata` is what acts on it.
+        // and `Shared::tick_children` is what acts on it.
         log::debug!("sub-plugin {source:?} requested restart: {reason:?}");
     }
 

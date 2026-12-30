@@ -101,7 +101,14 @@ pub trait SubPluginMain {
     /// Requests arriving during delivery remain pending for a subsequent tick.
     fn tick(&mut self) {}
 
-    /// Complete pending descriptor updates, preserving requests that cannot yet be applied.
+    /// Service one main-thread turn, then inspect the metadata requested by it.
+    fn tick_and_refresh(&mut self) -> Result<MetadataUpdate> {
+        self.tick();
+        self.refresh_metadata()
+    }
+
+    /// Complete pending descriptor updates without advancing timers or GUI callbacks.
+    /// A retry after deactivation must not deliver a second main-thread turn.
     /// A failure leaves the update pending and must not be followed by activation
     /// until a later refresh succeeds.
     fn refresh_metadata(&mut self) -> Result<MetadataUpdate> {

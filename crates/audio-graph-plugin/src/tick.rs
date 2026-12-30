@@ -114,13 +114,12 @@ pub fn run(shared: &Arc<Shared>, context: &Arc<WrapperHostContext>, state: &Tick
     shared.run_posted();
 
     let busy = {
-        let Some(mut main) = shared.try_main() else {
+        let Some(main) = shared.try_main() else {
             return;
         };
-        main.host.tick_editors();
         main.host.any_loaded()
     };
-    if let Err(error) = shared.refresh_metadata() {
+    if let Err(error) = shared.tick_children() {
         shared.report_error(
             shared.document_generation(),
             crate::ErrorSource::Graph,

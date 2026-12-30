@@ -93,13 +93,13 @@ pub fn process_one_block(
 
 メイン側のループでは次の処理を行います。
 
-1. `plugin.tick()` をエディターの開閉によらず呼び、コールバック、タイマー、再構成要求を進めます。
+1. エディターの開閉によらず `plugin.tick_and_refresh()` を呼び、コールバックとタイマーを1回進めてから記述を更新します。
 2. `poll()` でライブラリ所有のウィンドウイベントを進めます。
    自分のメッセージキューを持つ単体ホストは `pump_events()` を使えますが、
    DAW内のプラグインはDAWのキューを代わりにdispatchしません。
 3. `reclaim_main_thread()` で別スレッドから返却された資源を回収します。
 
-`refresh_metadata()` が `NeedsDeactivation` を返した場合はprocessorを停止・回収してから再試行し、
+`NeedsDeactivation` が返った場合はprocessorを停止・回収してから `refresh_metadata()` だけを再試行し、
 更新された記述に合わせてバッファと構成を準備し直します。
 `HostContext` のコールバックでは同じプラグインへ再入せず、処理すべき要求を記録します。
 

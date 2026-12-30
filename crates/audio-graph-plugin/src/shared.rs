@@ -1360,11 +1360,13 @@ impl Shared {
         }
     }
 
-    /// Complete descriptor changes before publishing a graph that depends on them.
-    pub fn refresh_metadata(&self) -> Result<(), String> {
+    /// A suspended child still needs GUI callbacks while the graph waits for a retry.
+    pub fn tick_children(&self) -> Result<(), String> {
         use plugin_host::MetadataUpdate;
-        if !self.main().rebind_required {
-            let update = self.main().host.refresh_metadata();
+        if self.main().rebind_required {
+            self.main().host.tick_editors();
+        } else {
+            let update = self.main().host.tick_and_refresh();
             match update {
                 Ok(MetadataUpdate::Unchanged) => return Ok(()),
                 Ok(MetadataUpdate::Refreshed) if !self.native_layout_changed() => {

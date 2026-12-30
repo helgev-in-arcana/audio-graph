@@ -128,9 +128,10 @@ failure is sticky in `overflowed()` until the caller clears the collection inter
 Backends append call-relative events and propagate native output capacity loss.
 The caller owns timestamp rebasing and recovery from incomplete output.
 
-Call `SubPluginMain::tick` on main even without an editor. Native restart requests
-are recorded and delivered there; callbacks schedule work instead of reentering
-the plugin. `refresh_metadata` reports `Unchanged`, `Refreshed`, or
+Call `SubPluginMain::tick_and_refresh` on main even without an editor. It runs
+one callback turn (`tick`) and applies pending descriptors (`refresh_metadata`).
+A descriptor retry alone leaves new callbacks for the next turn.
+The result is `Unchanged`, `Refreshed`, or
 `NeedsDeactivation`. Return the processor and retry when required, then rebuild
 from the updated descriptors before activating. Failed updates remain pending.
 `io_layout` only reads; request desired main widths explicitly with

@@ -237,6 +237,44 @@ fn activation_validates_lanes_and_instance_io() {
     assert_eq!(output, [0.0; 64]);
 }
 
+/// A failed descriptor read on one child cannot starve another child's GUI callbacks.
+#[test]
+fn refresh_errors_do_not_interrupt_callback_delivery() {
+    use clap_test_plugin::{PARAM_ASK, ask};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use subhost_adapter::{InstanceId, SubHostContext};
+    #[derive(Default)]
+    struct Edits(AtomicUsize);
+    impl SubHostContext for Edits {
+        fn host_name(&self) -> &str {
+            "callback test"
+        }
+        fn request_restart(&self, _: InstanceId, _: RestartReason) {}
+        fn param_edited(&self, source: InstanceId, _: ParamId, _: f64) {
+            if source.index == 1 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("callback-delivery");
+    let edits = Arc::new(Edits::default());
+    let mut host = SubHost::new(edits.clone(), host().config());
+    host.load(0, &path, None).unwrap();
+    host.load(1, &path, None).unwrap();
+    host.set_sub_param(0, ParamId(PARAM_ASK), ask::REQUEUE_METADATA)
+        .unwrap();
+    host.set_sub_param(1, ParamId(PARAM_ASK), ask::REQUEST_FLUSH)
+        .unwrap();
+    assert!(host.tick_and_refresh().is_err());
+    assert_eq!(edits.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host.tick_and_refresh().unwrap(),
+        plugin_host::MetadataUpdate::Refreshed
+    );
+    assert_eq!(edits.0.load(Ordering::Relaxed), 1);
+}
+
 /// Instance-local IDs remain distinguishable after merging and after a slot is replaced.
 #[test]
 fn notifications_and_outputs_keep_the_native_occupant_identity() {

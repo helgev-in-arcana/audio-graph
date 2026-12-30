@@ -426,11 +426,6 @@ fn cmd_params(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("expected a path")?;
     let host = Arc::new(host::CliHost::new());
     let mut plugin = render::instantiate(Path::new(path), args.get(1).map(String::as_str), host)?;
-    // A plugin may only be able to answer some of the questions below once it
-    // has had a main-thread turn — voice counts are the usual one. The real
-    // host ticks every frame; this is the harness catching up with it.
-    plugin.tick();
-
     render::prefer_stereo(&mut plugin)?;
     let (ins, outs) = render::bus_widths(&plugin);
     println!("{} [{}]", plugin.name(), plugin.class().category);
@@ -3025,8 +3020,7 @@ fn cmd_resolution(args: &[String]) -> Result<(), String> {
         // asked for a restart while it ran has to be heard and read again
         // first.
         plugin_host::pump_events();
-        sub.tick_editors();
-        sub.refresh_metadata()?;
+        sub.tick_and_refresh()?;
         let mut processors = sub.activate(
             AudioConfig {
                 max_block_size: MAX_BLOCK,
