@@ -327,6 +327,7 @@ impl ClapPlugin {
     /// Whether the open editor can be resized by the user.
     pub fn editor_can_resize(&self) -> bool {
         !self.ext_gui.is_null()
+            && !self.instance.get().host.gui_destroyed()
             && unsafe { crate::gui::can_resize(self.instance.get().plugin, self.ext_gui) }
     }
 
@@ -341,22 +342,30 @@ impl ClapPlugin {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn open_editor(&mut self, owner: *mut std::ffi::c_void) -> std::result::Result<(), String> {
         if self.editor.is_some() {
-            return Ok(());
+            if !self.instance.get().host.gui_closed() {
+                return Ok(());
+            }
+            self.close_editor();
         }
         if self.ext_gui.is_null() {
             return Err("this plugin has no editor".into());
         }
-        let title = self.class.name.clone();
+        let instance = self.instance.get();
+        instance.host.begin_gui();
         // SAFETY: both pointers belong to this instance, and `self.editor` is
         // dropped in `Drop` before `destroy` runs.
         let editor =
-            unsafe { ClapEditor::open(self.instance.get().plugin, self.ext_gui, &title, owner) }?;
+            unsafe { ClapEditor::open(instance.plugin, self.ext_gui, &self.class.name, owner) }?;
         self.editor = Some(editor);
         Ok(())
     }
 
     pub fn close_editor(&mut self) {
-        self.editor = None;
+        if let Some(editor) = self.editor.take()
+            && !self.instance.get().host.gui_destroyed()
+        {
+            editor.hide();
+        }
     }
 
     pub fn editor_is_open(&self) -> bool {
@@ -385,9 +394,13 @@ impl ClapPlugin {
         self.instance.get().host.tick_fds();
 
         if let Some(editor) = self.editor.as_mut() {
-            editor.sync_size();
-            if editor.close_requested() {
-                self.editor = None;
+            let host = &self.instance.get().host;
+            if host.gui_closed() || editor.close_requested() {
+                self.close_editor();
+            } else if let Some((width, height)) = host.take_gui_resize() {
+                editor.apply_requested_resize(width, height);
+            } else {
+                editor.sync_size();
             }
         }
     }
@@ -437,16 +450,6 @@ impl ClapPlugin {
                 self.latency = latency;
                 self.context.latency_changed(latency);
             }
-        }
-
-        if let Some((width, height)) = requests.gui_resize
-            && let Some(editor) = self.editor.as_mut()
-        {
-            editor.apply_requested_resize(width, height);
-        }
-
-        if requests.gui_closed {
-            self.editor = None;
         }
 
         if requests.restart || requests.audio_ports != 0 || requests.note_ports != 0 {
@@ -956,7 +959,7 @@ impl SubPluginMain for ClapPlugin {
 
 impl Drop for ClapPlugin {
     fn drop(&mut self) {
-        self.editor = None;
+        self.close_editor();
     }
 }
 
@@ -1661,6 +1664,76 @@ unsafe fn read_note_ports(
 mod tests {
     use super::*;
     use plugin_host_api::AuxBuses;
+
+    /// A lost GUI is acknowledged once without hiding it or closing its replacement.
+    #[cfg(windows)]
+    #[test]
+    fn close_notifications_belong_to_one_editor() {
+        use clap_sys::ext::gui::clap_host_gui;
+        use plugin_test_support::{CLAP, library};
+        use std::sync::atomic::AtomicUsize;
+
+        struct Host;
+        impl HostContext for Host {
+            fn host_name(&self) -> &str {
+                "gui test"
+            }
+            fn request_restart(&self, _: RestartReason) {}
+        }
+
+        static HIDES: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn hide(_: *const clap_plugin) -> bool {
+            HIDES.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
+            DESTROYS.fetch_add(1, Ordering::Relaxed);
+            let gui = unsafe { extension::<clap_plugin_gui>(plugin, CLAP_EXT_GUI) };
+            unsafe { (*gui).destroy.unwrap()(plugin) };
+        }
+
+        let module = Module::open(library(CLAP)).unwrap();
+        let instance =
+            ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", Arc::new(Host))
+                .unwrap();
+        let gui = clap_plugin_gui {
+            hide: Some(hide),
+            destroy: Some(destroy),
+            ..unsafe { *instance.ext_gui }
+        };
+        // The instrumented vtable must outlive the plugin even on a failed assertion.
+        let mut plugin = instance;
+        plugin.ext_gui = &raw const gui;
+        let host = plugin.instance.get().host.raw();
+        let callbacks = unsafe { (*host).get_extension.unwrap()(host, CLAP_EXT_GUI.as_ptr()) };
+        let callbacks = unsafe { &*callbacks.cast::<clap_host_gui>() };
+        let closed = |destroyed| unsafe { callbacks.closed.unwrap()(host, destroyed) };
+        let owner = std::ptr::null_mut();
+
+        plugin.open_editor(owner).unwrap();
+        let size = plugin.editor_window().unwrap().client_size();
+        unsafe { callbacks.request_resize.unwrap()(host, 640, 480) };
+        closed(true);
+        closed(false);
+        plugin.open_editor(owner).unwrap();
+        plugin.tick();
+        assert_eq!(plugin.editor_window().unwrap().client_size(), size);
+        assert_eq!(HIDES.load(Ordering::Relaxed), 0);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+
+        closed(false);
+        plugin.tick();
+        assert!(!plugin.editor_is_open());
+        assert_eq!(HIDES.load(Ordering::Relaxed), 1);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 2);
+
+        plugin.open_editor(owner).unwrap();
+        closed(true);
+        drop(plugin);
+        assert_eq!(HIDES.load(Ordering::Relaxed), 1);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 3);
+    }
 
     fn port(name: &str, channels: u16, is_main: bool) -> Port {
         Port {

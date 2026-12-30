@@ -1,19 +1,7 @@
 //! Container and lifecycle management for CLAP plugin GUI editors.
 //!
-//! Handles creating, attaching, resizing, and cleanly destroying embedded plugin
-//! editor views within a top-level container window. Enforces the strict
-//! lifecycle order required by CLAP:
-//!
-//! 1. `gui.create(api, floating = false)`
-//! 2. `gui.set_scale`
-//! 3. `gui.set_parent(window)`
-//! 4. `gui.set_size` / `gui.get_size`
-//! 5. `gui.show`
-//!
-//! Teardown order:
-//! 1. `gui.hide`
-//! 2. `gui.destroy`
-//! 3. Destroy container window
+//! The container must outlive the embedded GUI, including a final destroy
+//! call acknowledging a plugin that has already destroyed its own window.
 
 use clap_sys::ext::gui::{clap_plugin_gui, clap_window, clap_window_handle};
 use clap_sys::plugin::clap_plugin;
@@ -168,6 +156,12 @@ impl ClapEditor {
         self.window.close_requested()
     }
 
+    pub(crate) fn hide(&self) {
+        if let Some(hide) = unsafe { (*self.gui).hide } {
+            unsafe { hide(self.plugin) };
+        }
+    }
+
     /// Resize the window because the plugin asked, and tell it what it got.
     pub(crate) fn apply_requested_resize(&mut self, width: u32, height: u32) {
         let size = Size::new(width as i32, height as i32);
@@ -218,15 +212,8 @@ impl ClapEditor {
 
 impl Drop for ClapEditor {
     fn drop(&mut self) {
-        let ext = unsafe { &*self.gui };
-        // The container window must outlive the plugin's GUI.
-        unsafe {
-            if let Some(hide) = ext.hide {
-                hide(self.plugin);
-            }
-            if let Some(destroy) = ext.destroy {
-                destroy(self.plugin);
-            }
+        if let Some(destroy) = unsafe { (*self.gui).destroy } {
+            unsafe { destroy(self.plugin) };
         }
     }
 }
