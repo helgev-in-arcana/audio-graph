@@ -114,12 +114,8 @@ struct NotePorts {
 enum Binding {
     /// Channels start at this offset in the caller's flat region.
     Caller(usize),
-    /// The graph wired nothing here. Inputs read silence; outputs are written
-    /// and thrown away.
-    ///
-    /// CLAP has no inactive port — `audio_inputs_count` is the declared count
-    /// and a plugin will read every entry — so an unwired port is given real
-    /// memory rather than a null pointer.
+    /// Even a deactivated port needs a buffer. The plugin may ignore the
+    /// constant mask, so every input sample must contain silence.
     Scratch(usize),
 }
 
@@ -461,23 +457,9 @@ impl ClapPlugin {
         }
     }
 
-    /// Tell the plugin which of its ports the graph actually wired.
-    ///
-    /// `bind_ports` already gives every unwired port real memory, because CLAP
-    /// has no null buffer — but memory is not the cost that matters. A plugin
-    /// with an unused sidechain still filters it, and one with unused aux
-    /// outputs still renders them; Surge XT computes both of its scene outputs
-    /// whether or not anything reads them. This extension is the only way to
-    /// say "do not bother", and it is the only thing in this backend that saves
-    /// the plugin work rather than teaching us about it.
-    ///
-    /// Every port is set explicitly rather than only the unwired ones: ports
-    /// start active, but an instance outlives a deactivate/activate pair, so a
-    /// port turned off for one configuration would stay off for the next.
-    ///
-    /// Called with the plugin deactivated, which is when CLAP allows this
-    /// unconditionally — so `can_activate_while_processing` never has to be
-    /// asked.
+    /// Deactivation lets the plugin skip work on unwired ports. Apply both
+    /// states while the plugin is inactive so a port disabled for one layout
+    /// can be used by the next, even without live reconfiguration support.
     fn set_port_activation(&self, plan: &BindingPlan) {
         if self.ext_ports_activation.is_null() {
             return;
@@ -489,8 +471,7 @@ impl ClapPlugin {
         let apply = |is_input: bool, bindings: &[(u16, Binding)]| {
             for (index, (_, binding)) in bindings.iter().enumerate() {
                 let active = matches!(binding, Binding::Caller(_));
-                // The sample size is the buffer's, in bits, and zero when the
-                // port is being turned off. This backend is `f32` throughout.
+                // CLAP uses zero for an unspecified sample size.
                 let sample_size = if active { 32 } else { 0 };
                 let ok = unsafe {
                     set_active(
@@ -1729,10 +1710,9 @@ mod tests {
         assert_eq!(ranges.plain(ParamId(2), f64::NAN), None);
     }
 
+    /// An unwired sidechain still occupies its full width in the process input array.
     #[test]
     fn an_unwired_sidechain_still_gets_memory() {
-        // CLAP has no inactive port: the plugin reads every entry of
-        // `audio_inputs`, so the one nothing is wired to needs real silence.
         let plan = bind_ports(&stereo_effect(), &AudioConfig::default()).expect("bind");
         assert_eq!(plan.inputs[0].1, Binding::Caller(0));
         assert_eq!(plan.inputs[1].1, Binding::Scratch(0));
