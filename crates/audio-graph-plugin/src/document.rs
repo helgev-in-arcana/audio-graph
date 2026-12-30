@@ -244,11 +244,13 @@ impl Document {
         }
         self.changed();
     }
-    pub(crate) fn set_settings(&mut self, settings: Settings) {
-        if self.settings != settings {
-            self.settings = settings;
-            self.changed();
+    pub(crate) fn set_settings(&mut self, settings: Settings) -> bool {
+        if self.settings == settings {
+            return false;
         }
+        self.settings = settings;
+        self.changed();
+        true
     }
     pub fn bind_slot(&mut self, slot: usize, binding: Option<SavedBinding>) -> Result<(), String> {
         if binding

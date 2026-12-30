@@ -44,7 +44,7 @@ use crate::config::SLOT_COUNT;
 use crate::document::{Document, DocumentState};
 use crate::notification::{ErrorSource, Notifications, note_loss_message};
 use crate::sockets::{LiveSockets, Socket};
-use crate::state::{PluginRecord, PluginReference, SavedBinding, base64_encode};
+use crate::state::{PluginRecord, PluginReference, SavedBinding, Settings, base64_encode};
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPublisher, compile};
@@ -561,21 +561,9 @@ impl Shared {
     }
 
     pub fn set_quantum(&self, quantum: u32) {
-        if !audio_graph_engine::QUANTUM_CHOICES.contains(&quantum) {
-            return;
+        if audio_graph_engine::QUANTUM_CHOICES.contains(&quantum) {
+            self.edit_settings(|settings| settings.sub_block = quantum);
         }
-        let mut patch = self.patch();
-        let Some(document) = patch.content.editable_mut() else {
-            return;
-        };
-        let mut settings = document.settings();
-        if settings.sub_block == quantum {
-            return;
-        }
-        settings.sub_block = quantum;
-        document.set_settings(settings);
-        self.quantum.store(quantum, Ordering::Relaxed);
-        self.params.state.edited();
     }
 
     pub fn resolution(&self) -> u32 {
@@ -583,21 +571,22 @@ impl Shared {
     }
 
     pub fn set_resolution(&self, resolution: u32) {
-        if !subhost_adapter::RESOLUTION_CHOICES.contains(&resolution) {
-            return;
+        if subhost_adapter::RESOLUTION_CHOICES.contains(&resolution) {
+            self.edit_settings(|settings| settings.param_resolution = resolution);
         }
+    }
+
+    fn edit_settings(&self, edit: impl FnOnce(&mut Settings)) {
         let mut patch = self.patch();
         let Some(document) = patch.content.editable_mut() else {
             return;
         };
         let mut settings = document.settings();
-        if settings.param_resolution == resolution {
-            return;
+        edit(&mut settings);
+        if document.set_settings(settings) {
+            self.sync_settings(document);
+            self.params.state.edited();
         }
-        settings.param_resolution = resolution;
-        document.set_settings(settings);
-        self.resolution.store(resolution, Ordering::Relaxed);
-        self.params.state.edited();
     }
 
     /// Both ways the block is cut, as the engine takes them, given the
@@ -1639,10 +1628,10 @@ impl Shared {
             children.clear(host);
         }
         let content = prepare();
+        let mut patch = self.patch();
         if let Some(document) = content.editable() {
             self.sync_settings(document);
         }
-        let mut patch = self.patch();
         let epoch = patch
             .document
             .checked_add(1)
