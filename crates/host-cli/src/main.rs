@@ -1319,6 +1319,29 @@ fn cmd_graph(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct WrapperBaseline {
+    class_id: String,
+    blob: Vec<u8>,
+    json: String,
+}
+
+fn wrapper_baseline(wrapper: &str) -> Result<WrapperBaseline, String> {
+    let (class, mut probe) = render::load(
+        Path::new(wrapper),
+        None,
+        std::sync::Arc::new(host::CliHost::new()),
+    )?;
+    run_one_block(&mut probe)?;
+    let blob = probe.save_state().map_err(|e| e.to_string())?;
+    drop(probe);
+    let json = read_wrapper_state(&blob)?;
+    Ok(WrapperBaseline {
+        class_id: class.id,
+        blob,
+        json,
+    })
+}
+
 /// Read the wrapper's own JSON out of a saved state blob.
 ///
 /// Three layers have to be peeled, and none of them belong to us: `vst3-host`
@@ -1538,8 +1561,6 @@ fn inject_graph(state: &str, rate: f64) -> Result<String, String> {
 /// Compares output from the node graph routing (AudioIn -> Plugin 1 -> Plugin 2 -> AudioOut)
 /// against directly rendering Plugin 1 followed by Plugin 2 to verify sample-accurate equivalence.
 fn cmd_chain(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let input_path = args.get(1).ok_or("expected an input wav")?;
     let first = args.get(2).ok_or("expected the first sub-plugin")?;
@@ -1565,15 +1586,10 @@ fn cmd_chain(args: &[String]) -> Result<(), String> {
     );
 
     // The wrapper's own saved state, to graft a patch onto.
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
+    let baseline = wrapper_baseline(wrapper)?;
 
-    let patched = inject_chain(&read_wrapper_state(&baseline)?, first, second)?;
-    let with_chain = edit_wrapper_state(&baseline, &patched)?;
+    let patched = inject_chain(&baseline.json, first, second)?;
+    let with_chain = edit_wrapper_state(&baseline.blob, &patched)?;
     println!("graph: audio in -> plugin 1 -> plugin 2 -> audio out");
 
     let through = render::render_with_state(
@@ -1670,8 +1686,6 @@ fn inject_chain(state: &str, first: &str, second: &str) -> Result<String, String
 /// - Unwired instrument nodes remain silent.
 /// - Notes can be routed to any arbitrary instrument instance in the graph.
 fn cmd_instrument(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let synth = args.get(1).ok_or("expected an instrument plugin")?;
     let first = args.get(2).ok_or("expected the first effect")?;
@@ -1695,17 +1709,11 @@ fn cmd_instrument(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let run = |wired: Option<u32>| -> Result<render::RenderOutcome, String> {
-        let patched = inject_instrument(&baseline_json, synth, first, second, wired)?;
-        let state = edit_wrapper_state(&baseline, &patched)?;
+        let patched = inject_instrument(&baseline.json, synth, first, second, wired)?;
+        let state = edit_wrapper_state(&baseline.blob, &patched)?;
         render::render_with_state(
             Path::new(wrapper),
             None,
@@ -1807,13 +1815,7 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
         return Err(format!("{} takes no notes", short(synth)));
     }
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let keys = TremoloKeys {
         mode: KeySwitchMode::Hold,
@@ -1825,14 +1827,14 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
         share: Ratio::EVEN,
     };
     let run = |graph: Graph| -> Result<wav::Audio, String> {
-        let mut value: serde_json::Value = serde_json::from_str(&baseline_json)
+        let mut value: serde_json::Value = serde_json::from_str(&baseline.json)
             .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
         patch_state::replace_single_plugin(
             &mut value,
             &graph,
             patch_state::reference(&class, synth),
         )?;
-        let state = edit_wrapper_state(&baseline, &value.to_string())?;
+        let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
         Ok(render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2010,16 +2012,10 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
         Vec::new()
     };
 
-    let (_wrapper_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let run = |socket: usize| -> Result<render::RenderOutcome, String> {
-        let mut value: serde_json::Value = serde_json::from_str(&baseline_json)
+        let mut value: serde_json::Value = serde_json::from_str(&baseline.json)
             .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
         let mut selected_ports = ports.clone();
         selected_ports.outputs.clear();
@@ -2072,7 +2068,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
             &[(node, patch_state::reference(&class, plugin))],
         )?;
 
-        let state = edit_wrapper_state(&baseline, &value.to_string())?;
+        let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
         render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2153,8 +2149,6 @@ fn short(path: &str) -> String {
 /// controller at all, and a `Param → CC` node makes one. It is the end-to-end
 /// check that the graph can generate MIDI, not only pass it along.
 fn cmd_pedal(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let synth = args.get(1).ok_or("expected an instrument plugin")?;
 
@@ -2164,18 +2158,12 @@ fn cmd_pedal(args: &[String]) -> Result<(), String> {
     let silence = wav::Audio::silence(sample_rate, 2, at(3.0));
     let events = render::note(60, at(0.2), at(0.3));
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let tail_from = at(1.0);
     let run = |held: f64| -> Result<f32, String> {
-        let patched = inject_pedal(&baseline_json, synth, held)?;
-        let state = edit_wrapper_state(&baseline, &patched)?;
+        let patched = inject_pedal(&baseline.json, synth, held)?;
+        let state = edit_wrapper_state(&baseline.blob, &patched)?;
         let outcome = render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2246,8 +2234,6 @@ fn inject_pedal(state: &str, synth: &str, held: f64) -> Result<String, String> {
 /// A parameter id is required because there is no way to guess which of a
 /// synth's parameters is audible; `host-cli params` lists them.
 fn cmd_wheel(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let synth = args.get(1).ok_or("expected an instrument plugin")?;
     let param: u32 = args
@@ -2261,15 +2247,9 @@ fn cmd_wheel(args: &[String]) -> Result<(), String> {
     let at = |seconds: f64| (sample_rate * seconds) as usize;
     let silence = wav::Audio::silence(sample_rate, 2, at(3.0));
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
-    let patched = inject_wheel(&baseline_json, synth, param)?;
-    let state = edit_wrapper_state(&baseline, &patched)?;
+    let baseline = wrapper_baseline(wrapper)?;
+    let patched = inject_wheel(&baseline.json, synth, param)?;
+    let state = edit_wrapper_state(&baseline.blob, &patched)?;
 
     let run = |wheel: u8| -> Result<wav::Audio, String> {
         let mut events = render::note(60, at(0.2), at(2.0));
@@ -2359,8 +2339,6 @@ fn inject_wheel(state: &str, synth: &str, param: u32) -> Result<String, String> 
 /// Run against the CLAP build of the wrapper: VST3 has no `NOTE_END` to carry,
 /// so the report is correctly invisible from that side.
 fn cmd_ends(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path (.clap)")?;
     let synth = args.get(1).ok_or("expected an instrument plugin")?;
 
@@ -2370,17 +2348,11 @@ fn cmd_ends(args: &[String]) -> Result<(), String> {
     let silence = wav::Audio::silence(sample_rate, 2, at(2.0));
     let events = render::note(60, at(0.2), at(0.5));
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let run = |wired: bool| -> Result<Vec<plugin_host::Event>, String> {
-        let patched = inject_ends(&baseline_json, synth, wired)?;
-        let state = edit_wrapper_state(&baseline, &patched)?;
+        let patched = inject_ends(&baseline.json, synth, wired)?;
+        let state = edit_wrapper_state(&baseline.blob, &patched)?;
         Ok(render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2525,8 +2497,6 @@ fn inject_instrument(
 /// Renders audio twice (with and without the key input wired) to measure gain reduction
 /// produced when the sidechain is active.
 fn cmd_sidechain(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let comp = args.get(1).ok_or("expected a compressor plugin")?;
     let synth = args.get(2).ok_or("expected an instrument to key off")?;
@@ -2552,17 +2522,11 @@ fn cmd_sidechain(args: &[String]) -> Result<(), String> {
     }
     let events = render::note(48, note_at, (sample_rate * 1.0) as usize);
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let run = |keyed: bool| -> Result<render::RenderOutcome, String> {
-        let patched = inject_sidechain(&baseline_json, comp, synth, Some((switch, 1.0)), keyed)?;
-        let state = edit_wrapper_state(&baseline, &patched)?;
+        let patched = inject_sidechain(&baseline.json, comp, synth, Some((switch, 1.0)), keyed)?;
+        let state = edit_wrapper_state(&baseline.blob, &patched)?;
         render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2644,8 +2608,6 @@ fn cmd_sidechain(args: &[String]) -> Result<(), String> {
 /// something else entirely; what is under test is the graph's aux plumbing, not
 /// the plugin's taste.
 fn cmd_aux(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let plugin = args.get(1).ok_or("expected a plugin with an aux input")?;
     let synth = args
@@ -2686,17 +2648,11 @@ fn cmd_aux(args: &[String]) -> Result<(), String> {
     }
     let events = render::note(48, note_at, (sample_rate * 1.0) as usize);
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let baseline_json = read_wrapper_state(&baseline)?;
+    let baseline = wrapper_baseline(wrapper)?;
 
     let run = |keyed: bool| -> Result<render::RenderOutcome, String> {
-        let patched = inject_sidechain(&baseline_json, plugin, synth, preset, keyed)?;
-        let state = edit_wrapper_state(&baseline, &patched)?;
+        let patched = inject_sidechain(&baseline.json, plugin, synth, preset, keyed)?;
+        let state = edit_wrapper_state(&baseline.blob, &patched)?;
         render::render_with_state(
             Path::new(wrapper),
             None,
@@ -2757,8 +2713,6 @@ const FEEDBACK: f64 = 0.7;
 /// Tests that delay echo peaks occur at expected sample offsets, decay exponentially
 /// by the mix feedback gain, and produce identical output at 512 vs. 64 sample block sizes.
 fn cmd_delay(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let sample_rate = 48_000.0f32;
     let frames = (sample_rate * 2.0) as usize;
@@ -2772,14 +2726,9 @@ fn cmd_delay(args: &[String]) -> Result<(), String> {
         input.samples[ch * frames] = 1.0;
     }
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let patched = inject_delay(&read_wrapper_state(&baseline)?, delay)?;
-    let state = edit_wrapper_state(&baseline, &patched)?;
+    let baseline = wrapper_baseline(wrapper)?;
+    let patched = inject_delay(&baseline.json, delay)?;
+    let state = edit_wrapper_state(&baseline.blob, &patched)?;
 
     let render = |block: u32| -> Result<wav::Audio, String> {
         render::render_with_state(Path::new(wrapper), None, Some(&state), &input, block, &[])
@@ -2866,8 +2815,6 @@ fn cmd_delay(args: &[String]) -> Result<(), String> {
 /// A quiet half and a loud half go in. Both come out at about the same level,
 /// which is the whole claim: the gain moved because the signal did.
 fn cmd_follow(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     const BLOCK: u32 = 512;
     let sample_rate = 48_000.0f64;
@@ -2886,14 +2833,9 @@ fn cmd_follow(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let (_class, mut probe) =
-        render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
-    let patched = inject_follow(&read_wrapper_state(&baseline)?)?;
-    let state = edit_wrapper_state(&baseline, &patched)?;
+    let baseline = wrapper_baseline(wrapper)?;
+    let patched = inject_follow(&baseline.json)?;
+    let state = edit_wrapper_state(&baseline.blob, &patched)?;
 
     let out =
         render::render_with_state(Path::new(wrapper), None, Some(&state), &input, BLOCK, &[])?
@@ -3122,17 +3064,13 @@ fn cmd_editor(args: &[String]) -> Result<(), String> {
     let plugin = args.get(1).ok_or("expected a plugin to put in a node")?;
     let hold = hold_for(args.get(2))?;
 
-    let (class, mut probe) = render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
+    let baseline = wrapper_baseline(wrapper)?;
 
-    let patched = inject_one_plugin(&read_wrapper_state(&baseline)?, plugin)?;
-    let state = edit_wrapper_state(&baseline, &patched)?;
+    let patched = inject_one_plugin(&baseline.json, plugin)?;
+    let state = edit_wrapper_state(&baseline.blob, &patched)?;
 
     let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
-    sub.load(0, Path::new(wrapper), Some(&class.id))?;
+    sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
     sub.load_sub_state(0, &state)?;
     // The wrapper reads its own state at activate, not when the blob arrives:
     // nice-plug restores persisted fields first, and the sub-plugins have to be
@@ -3331,19 +3269,15 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let hold = hold_for(args.get(1))?;
 
-    let (class, mut probe) = render::load(Path::new(wrapper), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    run_one_block(&mut probe)?;
-    let baseline = probe.save_state().map_err(|e| e.to_string())?;
-    drop(probe);
+    let baseline = wrapper_baseline(wrapper)?;
 
-    let mut value: serde_json::Value = serde_json::from_str(&read_wrapper_state(&baseline)?)
+    let mut value: serde_json::Value = serde_json::from_str(&baseline.json)
         .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
     patch_state::replace_graph(&mut value, &live_patch(), &[])?;
-    let state = edit_wrapper_state(&baseline, &value.to_string())?;
+    let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
 
     let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
-    sub.load(0, Path::new(wrapper), Some(&class.id))?;
+    sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
     sub.load_sub_state(0, &state)?;
     let frames = 512u32;
     let mut processors = sub.activate(
