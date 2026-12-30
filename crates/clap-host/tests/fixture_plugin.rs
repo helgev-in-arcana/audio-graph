@@ -47,6 +47,8 @@ fn plugin_flush_requests_deliver_values_while_inactive_and_active() {
         ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", context.clone()).unwrap();
     plugin.set_param(PARAM_GAIN, 1.5).unwrap();
     plugin.set_param(PARAM_ASK, 12.0).unwrap();
+    plugin.refresh_metadata().unwrap();
+    assert!(context.0.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*context.0.lock().unwrap(), [0.375]);
     plugin.tick();
@@ -574,6 +576,29 @@ fn audio_requests_are_delivered_only_by_the_main_thread() {
     assert_eq!(host.reasons.lock().unwrap().len(), 1);
 }
 
+/// A metadata refresh must leave the native callback for the next main-thread tick.
+#[test]
+fn refreshing_descriptors_does_not_pump_callbacks() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    plugin.set_param(PARAM_ASK, 8.0).unwrap();
+    plugin.set_param(PARAM_ASK, 6.0).unwrap();
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        plugin_host_api::MetadataUpdate::Refreshed
+    );
+    assert_eq!(plugin.params()[0].name, "Level");
+    assert_eq!(plugin.snapshot().get(PARAM_ASK), Some(ASK_RESTART));
+    plugin.tick();
+    assert_eq!(plugin.snapshot().get(PARAM_ASK), Some(0.0));
+}
+
 /// A request raised during a native main callback remains pending for the next tick.
 #[test]
 fn callback_requests_are_not_lost_while_servicing() {
@@ -631,6 +656,8 @@ fn metadata_refresh_obeys_activation_and_preserves_failed_requests() {
         MetadataUpdate::Refreshed
     );
     assert_eq!(plugin.params()[0].name, "Level");
+    assert_eq!(plugin.io_layout().inputs[0].name, "Signal");
+    assert!(plugin.io_layout().accepts_notes);
     send(7.0);
     assert_eq!(
         plugin.refresh_metadata().unwrap(),

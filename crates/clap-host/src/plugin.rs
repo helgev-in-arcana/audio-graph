@@ -62,7 +62,7 @@ use plugin_host_api::{
 
 use crate::events::{InputEvents, OutputEvents, to_transport};
 use crate::gui::ClapEditor;
-use crate::host::{AudioThreadGuard, HostShim, PendingRequests};
+use crate::host::{AudioThreadGuard, HostShim, MetadataRequests, PendingRequests};
 use crate::module::{ClassInfo, Module, ModuleInner};
 use crate::stream::{InStream, OutStream};
 use crate::util::from_char_array;
@@ -81,9 +81,7 @@ const PARAM_TEXT_CAPACITY: usize = 256;
 
 /// Every audio port of one plugin, in declaration order.
 ///
-/// Read once at load and never re-read while an instance is active: CLAP allows
-/// a plugin to rescan its ports, but only while inactive, and the host is told
-/// through `clap.audio-ports` when it happens.
+/// Only names of known ports can be refreshed while active.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PortLayout {
     inputs: Vec<BusInfo>,
@@ -96,6 +94,16 @@ struct NotePorts {
     emits: bool,
     end_ports: Vec<i16>,
     dialects: NoteDialects,
+}
+
+/// Each wider scan includes the narrower ones, so requests can coalesce
+/// without losing a structural change to a subsequent rename.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rescan {
+    None,
+    Parameters,
+    AudioNames,
+    All,
 }
 
 /// Where one declared port's audio comes from, or goes.
@@ -115,8 +123,7 @@ pub struct ClapPlugin {
     class: ClassInfo,
     params: Vec<ParamInfo>,
     ports: PortLayout,
-    metadata_dirty: bool,
-    metadata_structural: bool,
+    rescan: Rescan,
     notes: NotePorts,
 
     ext_params: *const clap_plugin_params,
@@ -246,7 +253,7 @@ impl ClapPlugin {
 
         let instance = Arc::new(MainThread::new(instance));
         let params = unsafe { read_params(plugin, ext_params) }?;
-        let ports = unsafe { read_ports(plugin, ext_audio_ports) }?;
+        let ports = unsafe { read_ports(plugin, ext_audio_ports, None) }?;
         let notes = unsafe { read_note_ports(plugin, ext_note_ports) }?;
 
         Ok(ClapPlugin {
@@ -254,8 +261,7 @@ impl ClapPlugin {
             class,
             params,
             ports,
-            metadata_dirty: false,
-            metadata_structural: false,
+            rescan: Rescan::None,
             notes,
             ext_params,
             ext_state,
@@ -416,22 +422,7 @@ impl ClapPlugin {
             unsafe { on_main_thread(self.instance.get().plugin) };
         }
 
-        if requests.param_rescan != 0 {
-            self.metadata_dirty |= requests.param_rescan & !CLAP_PARAM_RESCAN_VALUES != 0;
-            self.metadata_structural |= requests.param_rescan & CLAP_PARAM_RESCAN_ALL != 0;
-            for (flags, reason) in [
-                (CLAP_PARAM_RESCAN_ALL, RestartReason::ParamList),
-                (
-                    CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO,
-                    RestartReason::ParamTitles,
-                ),
-                (CLAP_PARAM_RESCAN_VALUES, RestartReason::ParamValues),
-            ] {
-                if requests.param_rescan & flags != 0 {
-                    self.context.request_restart(reason);
-                }
-            }
-        }
+        self.apply_metadata(requests.metadata);
 
         if requests.voice_info && self.instance.get().active.get() {
             self.voices =
@@ -447,15 +438,41 @@ impl ClapPlugin {
                 self.context.latency_changed(latency);
             }
         }
+    }
 
+    fn apply_metadata(&mut self, requests: MetadataRequests) {
+        if requests == MetadataRequests::default() {
+            return;
+        }
+        let scan = if requests.restart
+            || requests.param_rescan & CLAP_PARAM_RESCAN_ALL != 0
+            || requests.audio_ports & !clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
+                != 0
+            || requests.note_ports & !clap_sys::ext::note_ports::CLAP_NOTE_PORTS_RESCAN_NAMES != 0
+        {
+            Rescan::All
+        } else if requests.audio_ports != 0 {
+            Rescan::AudioNames
+        } else if requests.param_rescan & !CLAP_PARAM_RESCAN_VALUES != 0 {
+            Rescan::Parameters
+        } else {
+            // Note port names are not cached.
+            Rescan::None
+        };
+        self.rescan = self.rescan.max(scan);
+        for (flags, reason) in [
+            (CLAP_PARAM_RESCAN_ALL, RestartReason::ParamList),
+            (
+                CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO,
+                RestartReason::ParamTitles,
+            ),
+            (CLAP_PARAM_RESCAN_VALUES, RestartReason::ParamValues),
+        ] {
+            if requests.param_rescan & flags != 0 {
+                self.context.request_restart(reason);
+            }
+        }
         if requests.restart || requests.audio_ports != 0 || requests.note_ports != 0 {
-            self.metadata_dirty = true;
-            self.metadata_structural |= requests.restart
-                || requests.audio_ports
-                    & !clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
-                    != 0
-                || requests.note_ports & !clap_sys::ext::note_ports::CLAP_NOTE_PORTS_RESCAN_NAMES
-                    != 0;
             self.context.request_restart(RestartReason::IoConfig);
         }
     }
@@ -621,40 +638,52 @@ impl SubPluginMain for ClapPlugin {
     fn refresh_metadata(&mut self) -> Result<plugin_host_api::MetadataUpdate> {
         use plugin_host_api::MetadataUpdate;
         reclaim_main_thread();
-        self.tick();
-        if !self.metadata_dirty {
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
+        let scan = self.rescan;
+        if scan == Rescan::None {
             return Ok(MetadataUpdate::Unchanged);
         }
-        if self.metadata_structural && self.instance.get().active.get() {
+        if scan == Rescan::All && self.instance.get().active.get() {
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
         let plugin = self.instance.get().plugin;
         let params = unsafe { read_params(plugin, self.ext_params) }?;
-        let ext_audio =
-            unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
-        let ext_notes = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
-        let ports = unsafe { read_ports(plugin, ext_audio) }?;
-        let notes = unsafe { read_note_ports(plugin, ext_notes) }?;
         let mapping_changed = params.len() != self.params.len()
             || params.iter().zip(&self.params).any(|(a, b)| {
                 (a.id, a.min, a.max, a.default, a.flags) != (b.id, b.min, b.max, b.default, b.flags)
             });
         if mapping_changed && self.instance.get().active.get() {
-            self.metadata_structural = true;
+            self.rescan = Rescan::All;
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
-        self.metadata_dirty = false;
-        self.metadata_structural = false;
-        let requests = self.instance.get().host.take_requests();
-        self.apply(requests);
-        if self.metadata_dirty {
+        let ports = if scan >= Rescan::AudioNames {
+            let ext = unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
+            let known = (scan == Rescan::AudioNames).then_some(&self.ports);
+            Some(unsafe { read_ports(plugin, ext, known) }?)
+        } else {
+            None
+        };
+        let notes = if scan == Rescan::All {
+            let ext = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
+            Some(unsafe { read_note_ports(plugin, ext) }?)
+        } else {
+            None
+        };
+        self.rescan = Rescan::None;
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
+        if self.rescan != Rescan::None {
+            self.rescan = self.rescan.max(scan);
             return Err(HostError::InvalidState(
                 "metadata changed during refresh; retry".into(),
             ));
         }
         self.params = params;
-        self.ports = ports;
-        self.notes = notes;
+        if let Some(ports) = ports {
+            self.ports = ports;
+        }
+        if let Some(notes) = notes {
+            self.notes = notes;
+        }
         Ok(MetadataUpdate::Refreshed)
     }
 
@@ -813,8 +842,7 @@ impl SubPluginMain for ClapPlugin {
             .ok_or_else(|| HostError::State("the plugin's state extension has no load".into()))?;
         let mut stream = InStream::new(data);
         let raw = stream.as_raw();
-        self.metadata_dirty = true;
-        self.metadata_structural = true;
+        self.rescan = Rescan::All;
         if !unsafe { load(self.instance.get().plugin, raw) } {
             return Err(HostError::State("clap_plugin_state::load failed".into()));
         }
@@ -836,7 +864,7 @@ impl SubPluginMain for ClapPlugin {
         config.validate()?;
         reclaim_main_thread();
         self.tick();
-        if self.metadata_dirty {
+        if self.rescan != Rescan::None {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),
             ));
@@ -878,7 +906,7 @@ impl SubPluginMain for ClapPlugin {
 
         let requests = self.instance.get().host.take_requests();
         self.apply(requests);
-        if self.metadata_dirty {
+        if self.rescan != Rescan::None {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),
             ));
@@ -1563,10 +1591,12 @@ unsafe fn read_params(
 }
 
 /// # Safety
-/// `plugin` must be live; `ext` may be null.
+/// `plugin` must be live and `ext` must be its audio port extension or null.
+/// An active plugin permits only name updates on previously scanned ports.
 unsafe fn read_ports(
     plugin: *const clap_plugin,
     ext: *const clap_plugin_audio_ports,
+    known: Option<&PortLayout>,
 ) -> Result<PortLayout> {
     if ext.is_null() {
         return Ok(PortLayout::default());
@@ -1577,8 +1607,11 @@ unsafe fn read_ports(
         ));
     };
 
-    let side = |is_input: bool| -> Result<Vec<BusInfo>> {
-        let total = unsafe { count(plugin, is_input) };
+    let side = |is_input: bool, existing: Option<&[BusInfo]>| -> Result<Vec<BusInfo>> {
+        let total = existing.map_or_else(
+            || unsafe { count(plugin, is_input) },
+            |ports| ports.len() as u32,
+        );
         (0..total)
             .map(|index| {
                 let mut raw: clap_audio_port_info = unsafe { std::mem::zeroed() };
@@ -1587,8 +1620,15 @@ unsafe fn read_ports(
                         "audio port enumeration failed".into(),
                     ));
                 }
+                let name = from_char_array(&raw.name[..CLAP_NAME_SIZE]);
+                if let Some(ports) = existing {
+                    return Ok(BusInfo {
+                        name,
+                        ..ports[index as usize]
+                    });
+                }
                 Ok(BusInfo {
-                    name: from_char_array(&raw.name[..CLAP_NAME_SIZE]),
+                    name,
                     channels: raw.channel_count.min(u32::from(u16::MAX)) as u16,
                     is_aux: raw.flags & CLAP_AUDIO_PORT_IS_MAIN == 0,
                 })
@@ -1597,8 +1637,8 @@ unsafe fn read_ports(
     };
 
     Ok(PortLayout {
-        inputs: side(true)?,
-        outputs: side(false)?,
+        inputs: side(true, known.map(|ports| ports.inputs.as_slice()))?,
+        outputs: side(false, known.map(|ports| ports.outputs.as_slice()))?,
     })
 }
 

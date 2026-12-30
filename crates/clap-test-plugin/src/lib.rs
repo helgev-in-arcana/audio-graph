@@ -1140,19 +1140,17 @@ impl Instance {
             };
             unsafe { rescan(self.host, flags) };
         }
-        if structural {
-            let ports = unsafe { get(self.host, CLAP_EXT_AUDIO_PORTS.as_ptr()) }
-                .cast::<clap_host_audio_ports>();
-            if !ports.is_null()
-                && let Some(rescan) = unsafe { (*ports).rescan }
-            {
-                unsafe {
-                    rescan(
-                        self.host,
-                        clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT,
-                    )
-                };
-            }
+        let ports = unsafe { get(self.host, CLAP_EXT_AUDIO_PORTS.as_ptr()) }
+            .cast::<clap_host_audio_ports>();
+        if !ports.is_null()
+            && let Some(rescan) = unsafe { (*ports).rescan }
+        {
+            let flags = if structural {
+                clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT
+            } else {
+                clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
+            };
+            unsafe { rescan(self.host, flags) };
         }
     }
 
@@ -1267,18 +1265,22 @@ static EXT_AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports {
 };
 
 unsafe extern "C" fn audio_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+    let Some(instance) = (unsafe { Instance::from_host(plugin) }) else {
+        return 0;
+    };
+    // While active, only the names of already known ports can be queried.
+    if instance.active {
+        return 0;
+    }
     if is_input
-        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| {
-            !i.active
-                && (i.params.mode == OVERSIZED_MODE
-                    || (i.wide_metadata && OVERSIZED_ON_RESCAN.load(Ordering::Acquire)))
-        })
+        && (instance.params.mode == OVERSIZED_MODE
+            || (instance.wide_metadata && OVERSIZED_ON_RESCAN.load(Ordering::Acquire)))
     {
         // The final ordinal is one greater than a stored u16 bus identifier can represent.
         u32::from(u16::MAX) + 2
     } else if is_input
         && SINGLE_INPUT_UNTIL_RESCAN.load(Ordering::Acquire)
-        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.wide_metadata)
+        && !instance.wide_metadata
     {
         1
     } else {
@@ -1296,6 +1298,7 @@ unsafe extern "C" fn audio_ports_get(
         return false;
     }
     let name = match (is_input, index) {
+        (true, 0) if unsafe { Instance::from_host(plugin) }.is_some_and(|i| i.renamed) => "Signal",
         (true, 0) | (false, 0) => "Main",
         (true, 1) => "Sidechain",
         (false, 1) => "Aux Out",
@@ -1332,8 +1335,8 @@ static EXT_NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
     get: Some(note_ports_get),
 };
 
-unsafe extern "C" fn note_ports_count(_plugin: *const clap_plugin, is_input: bool) -> u32 {
-    u32::from(is_input)
+unsafe extern "C" fn note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+    u32::from(is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active))
 }
 
 unsafe extern "C" fn note_ports_get(

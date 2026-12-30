@@ -80,23 +80,26 @@ fn on_audio_thread() -> bool {
 /// this at a point of its own choosing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingRequests {
-    /// The plugin wants deactivate/activate.
-    pub restart: bool,
+    pub metadata: MetadataRequests,
     /// The plugin wants `on_main_thread` called.
     pub callback: bool,
     pub flush: bool,
     pub dirty: bool,
     /// The plugin wants processing started again after a `Sleep`.
     pub process: bool,
-    /// Its parameter list or values changed; the raw CLAP rescan flags.
-    pub param_rescan: u32,
     /// Its reported latency changed.
     pub latency: bool,
-    /// Its bus layout changed.
-    pub audio_ports: u32,
-    pub note_ports: u32,
     /// Its voice count or capacity changed.
     pub voice_info: bool,
+}
+
+/// Refreshing descriptors must not run a second round of callbacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MetadataRequests {
+    pub restart: bool,
+    pub param_rescan: u32,
+    pub audio_ports: u32,
+    pub note_ports: u32,
 }
 
 /// The host object one plugin instance is given.
@@ -259,16 +262,22 @@ impl HostShim {
 
     pub(crate) fn take_requests(&self) -> PendingRequests {
         PendingRequests {
-            restart: self.restart.swap(false, Ordering::AcqRel),
+            metadata: self.take_metadata_requests(),
             callback: self.callback.swap(false, Ordering::AcqRel),
             flush: self.flush.swap(false, Ordering::AcqRel),
             dirty: self.dirty.swap(false, Ordering::AcqRel),
             process: self.process.swap(false, Ordering::AcqRel),
-            param_rescan: self.param_rescan.swap(0, Ordering::AcqRel),
             latency: self.latency.swap(false, Ordering::AcqRel),
+            voice_info: self.voice_info.swap(false, Ordering::AcqRel),
+        }
+    }
+
+    pub(crate) fn take_metadata_requests(&self) -> MetadataRequests {
+        MetadataRequests {
+            restart: self.restart.swap(false, Ordering::AcqRel),
+            param_rescan: self.param_rescan.swap(0, Ordering::AcqRel),
             audio_ports: self.audio_ports.swap(0, Ordering::AcqRel),
             note_ports: self.note_ports.swap(0, Ordering::AcqRel),
-            voice_info: self.voice_info.swap(false, Ordering::AcqRel),
         }
     }
 
@@ -685,8 +694,7 @@ static HOST_AUDIO_PORTS: clap_host_audio_ports = clap_host_audio_ports {
 };
 
 unsafe extern "C" fn audio_ports_flag_supported(_host: *const clap_host, _flag: u32) -> bool {
-    // Everything a rescan can change is re-read wholesale at the next
-    // deactivate/activate, so there is no flag this host cannot handle.
+    // Names can be refreshed in place. A layout change waits for deactivation.
     true
 }
 
