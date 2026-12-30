@@ -134,6 +134,22 @@ fn replacement_rollback_is_bound_to_the_installed_lifetime() {
     assert_eq!(owner.source(0), Some(latest));
 }
 
+/// Rolling back to a vacancy keeps the binding for a future load but removes its live target.
+#[test]
+fn rollback_to_an_empty_instance_leaves_the_slot_unresolved() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("vacant-rollback");
+    let mut host = host();
+    let (replacement, ()) = host
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    host.bind_slot(0, 0, ParamId(0)).unwrap();
+    assert!(replacement.rollback(&mut host).is_ok());
+    assert!(host.slots().resolved(0).is_none());
+    host.load(0, &path, None).unwrap();
+    assert_eq!(host.slots().resolved(0).unwrap().id, ParamId(0));
+}
+
 /// Invalid preparation is rejected before native activation and remains retryable.
 #[test]
 fn activation_validates_lanes_and_instance_io() {

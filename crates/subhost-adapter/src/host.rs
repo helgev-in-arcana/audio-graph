@@ -98,8 +98,11 @@ impl Replacement {
         }
         host.instances[index] = self.previous;
         host.latencies[index] = self.latency;
-        host.slots.unresolve(self.installed.index);
-        host.resolve_instance_slots(index);
+        if host.instances[index].is_some() {
+            host.resolve_instance_slots(index);
+        } else {
+            host.slots.unresolve(self.installed.index);
+        }
         Ok(())
     }
 }
@@ -240,10 +243,7 @@ impl SubHost {
     /// For a harness that wants a plugin to open with a particular patch
     /// already in it; a DAW does this through the normal state path instead.
     pub fn load_sub_state(&mut self, instance: usize, blob: &[u8]) -> Result<(), String> {
-        let loaded = self.at_mut(instance).ok_or("no sub-plugin loaded")?;
-        Self::apply_state(&mut loaded.plugin, blob)?;
-        self.resolve_instance_slots(instance);
-        Ok(())
+        self.prepare_instance(instance, |plugin| Self::apply_state(plugin, blob))
     }
 
     fn apply_state(plugin: &mut dyn SubPluginMain, blob: &[u8]) -> Result<(), String> {
@@ -358,7 +358,6 @@ impl SubHost {
             reference,
         }));
         let latency = std::mem::take(&mut self.latencies[instance]);
-        self.slots.unresolve(source.index);
         self.resolve_instance_slots(instance);
         Ok((
             Replacement {
@@ -462,21 +461,16 @@ impl SubHost {
     pub fn refresh_metadata(&mut self) -> Result<plugin_host::MetadataUpdate, String> {
         use plugin_host::MetadataUpdate;
         let mut result = MetadataUpdate::Unchanged;
-        for (instance, loaded) in self.instances.iter_mut().enumerate() {
-            let Some(loaded) = loaded.as_mut() else {
+        for instance in 0..self.instances.len() {
+            let Some(loaded) = self.at_mut(instance) else {
                 continue;
             };
-            let loaded = loaded.get_mut();
             let update = loaded
                 .plugin
                 .refresh_metadata()
                 .map_err(|e| e.to_string())?;
             if update == MetadataUpdate::Refreshed {
-                self.slots.resolve_against(
-                    instance as u32,
-                    &loaded.reference.id,
-                    loaded.plugin.params(),
-                );
+                self.resolve_instance_slots(instance);
             }
             result = result.max(update);
         }
@@ -500,12 +494,12 @@ impl SubHost {
     }
 
     fn resolve_instance_slots(&mut self, instance: usize) {
-        let Some(loaded) = self.instances.get(instance).and_then(Option::as_ref) else {
+        let Some(loaded) = &self.instances[instance] else {
             return;
         };
         let loaded = loaded.get();
         self.slots.resolve_against(
-            instance as u32,
+            loaded.source.index,
             &loaded.reference.id,
             loaded.plugin.params(),
         );
@@ -518,14 +512,20 @@ impl SubHost {
         slot: usize,
         param_id: ParamId,
     ) -> Result<(), String> {
-        let loaded = self.at(instance).ok_or("no sub-plugin loaded")?;
-        let param = SubPluginMain::params(&loaded.plugin)
+        let loaded = self
+            .instances
+            .get(instance)
+            .and_then(Option::as_ref)
+            .ok_or("no sub-plugin loaded")?
+            .get();
+        let param = loaded
+            .plugin
+            .params()
             .iter()
             .find(|p| p.id == param_id)
             .ok_or_else(|| format!("no parameter {}", param_id.0))?;
-        let plugin_id = loaded.reference.id.clone();
-        let param = param.clone();
-        self.slots.bind(slot, instance as u32, &plugin_id, &param);
+        self.slots
+            .bind(slot, loaded.source.index, &loaded.reference.id, param);
         Ok(())
     }
 

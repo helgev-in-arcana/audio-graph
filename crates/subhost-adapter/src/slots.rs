@@ -49,14 +49,6 @@ pub struct Slot {
 /// Table of published parameter slots and their resolved sub-plugin parameter targets.
 #[derive(Debug, Clone)]
 pub struct SlotTable {
-    /// Number of slots published by the wrapper.
-    ///
-    /// Fixed for a given wrapper because VST3 cannot add parameters at
-    /// runtime, but the number itself is that wrapper's business. Held
-    /// separately from `slots.len()` because
-    /// [`configure`][Self::configure] takes a table of whatever length the
-    /// caller supplied and has to resize it back to this.
-    count: usize,
     slots: Vec<Slot>,
     /// Cached resolved targets for currently loaded sub-plugins, recomputed
     /// whenever a sub-plugin changes.
@@ -79,7 +71,6 @@ pub struct ResolvedTarget {
 impl SlotTable {
     pub fn new(count: usize) -> SlotTable {
         SlotTable {
-            count,
             slots: vec![Slot::default(); count],
             resolved: vec![None; count],
         }
@@ -87,7 +78,7 @@ impl SlotTable {
 
     /// Returns the number of published slots.
     pub fn count(&self) -> usize {
-        self.count
+        self.slots.len()
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -98,7 +89,7 @@ impl SlotTable {
         self.slots.get(index)
     }
 
-    /// Binds a slot to a sub-plugin parameter and resolves its target range.
+    /// Binds a slot to a sub-plugin parameter and resolves its target.
     pub fn bind(&mut self, index: usize, instance: u32, plugin_id: &str, param: &ParamInfo) {
         let Some(slot) = self.slots.get_mut(index) else {
             return;
@@ -182,7 +173,7 @@ impl SlotTable {
 
     /// Clears all resolved targets while keeping configured bindings.
     pub fn unresolve_all(&mut self) {
-        self.resolved.iter_mut().for_each(|r| *r = None);
+        self.resolved.fill(None);
     }
 
     /// Returns a list of `(slot_index, &Binding)` pairs that are currently unresolved.
@@ -190,16 +181,16 @@ impl SlotTable {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(i, s)| s.binding.is_some() && self.resolved[*i].is_none())
+            .filter(|(i, _)| self.resolved[*i].is_none())
             .filter_map(|(i, s)| s.binding.as_ref().map(|b| (i, b)))
             .collect()
     }
 
     /// Projects supplied slot definitions into the configured runtime lane count.
-    pub fn configure(&mut self, slots: Vec<Slot>) {
+    pub fn configure(&mut self, mut slots: Vec<Slot>) {
+        slots.resize(self.count(), Slot::default());
         self.slots = slots;
-        self.slots.resize(self.count, Slot::default());
-        self.resolved = vec![None; self.count];
+        self.unresolve_all();
     }
 }
 
