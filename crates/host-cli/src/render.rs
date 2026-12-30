@@ -46,7 +46,7 @@ pub fn load(path: &Path, wanted: Option<&str>) -> Result<Plugin, String> {
 pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
     let layout = plugin.io_layout();
     let input = layout.main_input_channels();
-    let output = layout.outputs.first().map_or(0, |bus| bus.channels);
+    let output = layout.main_output_channels();
     if input == 1 || output == 1 {
         let _ = plugin.request_main_bus_channels(
             if input == 1 { 2 } else { input },
@@ -57,15 +57,11 @@ pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
     Ok(())
 }
 
-/// Main-bus widths, as a harness has to activate with them: `(in, out)`.
-///
-/// The plugin's declared shape before negotiation, which is the only thing a
-/// caller can ask for — and, for CLAP, the only thing there is (there is no
-/// negotiation at all).
+/// The harness wires bus zero even when the plugin declares only auxiliaries.
 pub fn bus_widths(plugin: &Plugin) -> (u32, u32) {
-    let layout = SubPluginMain::io_layout(plugin);
+    let layout = plugin.io_layout();
     (
-        u32::from(layout.main_input_channels()),
+        layout.inputs.first().map_or(0, |b| u32::from(b.channels)),
         layout.outputs.first().map_or(0, |b| u32::from(b.channels)),
     )
 }
@@ -118,10 +114,9 @@ pub fn render_with_state(
     }
     prefer_stereo(&mut plugin)?;
 
-    let layout = SubPluginMain::io_layout(&plugin);
+    let (plugin_in, plugin_out) = bus_widths(&plugin);
     // An instrument reports no input bus; feeding it one would fail bus setup.
-    let input_channels = u32::from(layout.main_input_channels()).min(input.channels);
-    let plugin_out = layout.outputs.first().map_or(0, |b| u32::from(b.channels));
+    let input_channels = plugin_in.min(input.channels);
     let output_channels = if plugin_out == 0 {
         2
     } else {
