@@ -54,8 +54,28 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 
 const PLUGIN_NAME: &str = "Gain (vst3-rs example plugin)";
 
+/// A stereo main followed by mono and stereo auxiliaries in both directions.
+struct AuxLayout {
+    fixed: bool,
+    proposal_ok: Cell<bool>,
+    /// All three inputs and all three outputs require an explicit decision after setup.
+    activation_calls: Cell<u8>,
+}
+
+static NEXT_AUX_LAYOUT: std::sync::Mutex<Option<AuxLayout>> = std::sync::Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn audit_vst_next_aux_layout(fixed: bool) {
+    *NEXT_AUX_LAYOUT.lock().unwrap() = Some(AuxLayout {
+        fixed,
+        proposal_ok: Cell::new(fixed),
+        activation_calls: Cell::new(0),
+    });
+}
+
 struct GainProcessor {
     gain: AtomicU64,
+    aux: Option<AuxLayout>,
 }
 
 impl Class for GainProcessor {
@@ -65,9 +85,25 @@ impl Class for GainProcessor {
 impl GainProcessor {
     const CID: TUID = uid(0x6E332252, 0x54224A00, 0xAA69301A, 0xF318797D);
 
+    fn buses(&self) -> &[SpeakerArrangement] {
+        if self.aux.is_some() {
+            &[SpeakerArr::kStereo, SpeakerArr::kMono, SpeakerArr::kStereo]
+        } else {
+            &[SpeakerArr::kStereo]
+        }
+    }
+
+    fn audio_bus_count(&self, dir: BusDirection) -> i32 {
+        match dir as BusDirections {
+            BusDirections_::kInput | BusDirections_::kOutput => self.buses().len() as i32,
+            _ => 0,
+        }
+    }
+
     fn new() -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            aux: NEXT_AUX_LAYOUT.lock().unwrap().take(),
         }
     }
 }
@@ -97,14 +133,10 @@ impl IComponentTrait for GainProcessor {
     }
 
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
-        match mediaType as BusDirections {
-            MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => 1,
-                BusDirections_::kOutput => 1,
-                _ => 0,
-            },
-            MediaTypes_::kEvent => 0,
-            _ => 0,
+        if mediaType == MediaTypes_::kAudio as i32 {
+            self.audio_bus_count(dir)
+        } else {
+            0
         }
     }
 
@@ -115,43 +147,28 @@ impl IComponentTrait for GainProcessor {
         index: i32,
         bus: *mut BusInfo,
     ) -> tresult {
-        match mediaType as MediaTypes {
-            MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => match index {
-                    0 => {
-                        let bus = &mut *bus;
-
-                        bus.mediaType = MediaTypes_::kAudio as MediaType;
-                        bus.direction = BusDirections_::kInput as BusDirection;
-                        bus.channelCount = 2;
-                        copy_wstring("Input", &mut bus.name);
-                        bus.busType = BusTypes_::kMain as BusType;
-                        bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
-
-                        kResultOk
-                    }
-                    _ => kInvalidArgument,
-                },
-                BusDirections_::kOutput => match index {
-                    0 => {
-                        let bus = &mut *bus;
-
-                        bus.mediaType = MediaTypes_::kAudio as MediaType;
-                        bus.direction = BusDirections_::kOutput as BusDirection;
-                        bus.channelCount = 2;
-                        copy_wstring("Output", &mut bus.name);
-                        bus.busType = BusTypes_::kMain as BusType;
-                        bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32 as uint32;
-
-                        kResultOk
-                    }
-                    _ => kInvalidArgument,
-                },
-                _ => kInvalidArgument,
-            },
-            MediaTypes_::kEvent => kInvalidArgument,
-            _ => kInvalidArgument,
+        if !(0..self.getBusCount(mediaType, dir)).contains(&index) {
+            return kInvalidArgument;
         }
+        let bus = &mut *bus;
+        bus.mediaType = mediaType;
+        bus.direction = dir;
+        bus.channelCount = self.buses()[index as usize].count_ones() as i32;
+        if index == 0 {
+            let name = if dir == BusDirections_::kInput as i32 {
+                "Input"
+            } else {
+                "Output"
+            };
+            copy_wstring(name, &mut bus.name);
+            bus.busType = BusTypes_::kMain as i32;
+            bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+        } else {
+            copy_wstring("Aux", &mut bus.name);
+            bus.busType = BusTypes_::kAux as i32;
+            bus.flags = 0;
+        }
+        kResultOk
     }
 
     unsafe fn getRoutingInfo(
@@ -165,14 +182,28 @@ impl IComponentTrait for GainProcessor {
     unsafe fn activateBus(
         &self,
         _media_type: MediaType,
-        _dir: BusDirection,
-        _index: i32,
-        _state: TBool,
+        dir: BusDirection,
+        index: i32,
+        state: TBool,
     ) -> tresult {
+        if let Some(aux) = &self.aux {
+            let expected = index == 0 || (dir == BusDirections_::kInput as i32 && index == 1);
+            if state != u8::from(expected) || !(0..self.audio_bus_count(dir)).contains(&index) {
+                return kResultFalse;
+            }
+            aux.activation_calls
+                .set(aux.activation_calls.get() | (1 << (3 * dir + index)));
+        }
         kResultOk
     }
 
     unsafe fn setActive(&self, state: TBool) -> tresult {
+        if state != 0
+            && let Some(aux) = &self.aux
+            && aux.activation_calls.get() != 0b111_111
+        {
+            return kResultFalse;
+        }
         if state != 0 && AUDIT_ANNOUNCE_ON_ACTIVATE.load(Ordering::SeqCst) {
             audit_vst_announce_latency();
         }
@@ -206,15 +237,15 @@ impl IAudioProcessorTrait for GainProcessor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins != 1 || num_outs != 1 {
-            return kResultFalse;
+        let layout = self.buses();
+        let valid = num_ins == layout.len() as i32
+            && num_outs == layout.len() as i32
+            && slice::from_raw_parts(inputs, layout.len()) == layout
+            && slice::from_raw_parts(outputs, layout.len()) == layout;
+        if let Some(aux) = &self.aux {
+            aux.proposal_ok.set(valid && !aux.fixed);
         }
-
-        if *inputs != SpeakerArr::kStereo || *outputs != SpeakerArr::kStereo {
-            return kResultFalse;
-        }
-
-        kResultTrue
+        if valid { kResultTrue } else { kResultFalse }
     }
 
     unsafe fn getBusArrangement(
@@ -223,25 +254,14 @@ impl IAudioProcessorTrait for GainProcessor {
         index: i32,
         arr: *mut SpeakerArrangement,
     ) -> tresult {
-        match dir as BusDirections {
-            BusDirections_::kInput => {
-                if index == 0 {
-                    *arr = SpeakerArr::kStereo;
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            BusDirections_::kOutput => {
-                if index == 0 {
-                    *arr = SpeakerArr::kStereo;
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            _ => kInvalidArgument,
+        if self.aux.as_ref().is_some_and(|aux| aux.fixed) {
+            return kNotImplemented;
         }
+        if !(0..self.audio_bus_count(dir)).contains(&index) {
+            return kInvalidArgument;
+        }
+        *arr = self.buses()[index as usize];
+        kResultOk
     }
 
     unsafe fn canProcessSampleSize(&self, symbolic_sample_size: i32) -> tresult {
@@ -257,6 +277,12 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        if let Some(aux) = &self.aux {
+            if !aux.proposal_ok.replace(aux.fixed) {
+                return kResultFalse;
+            }
+            aux.activation_calls.set(0);
+        }
         kResultOk
     }
 

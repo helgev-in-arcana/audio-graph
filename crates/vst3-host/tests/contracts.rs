@@ -233,6 +233,30 @@ fn inactive_inputs_supply_silence_across_block_sizes() {
     }
 }
 
+/// Arrangements include unwired auxiliaries, but activation stops at the last wired bus.
+#[test]
+fn negotiation_keeps_the_inactive_suffix() {
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next = unsafe { observer.get::<unsafe extern "C" fn(bool)>(b"audit_vst_next_aux_layout") }
+        .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    for fixed in [false, true] {
+        unsafe { next(fixed) };
+        let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+        let config = AudioConfig {
+            aux_inputs: AuxBuses::new(&[1]),
+            ..AudioConfig::default()
+        };
+        plugin.activate(config).unwrap().deactivate();
+        plugin.request_main_bus_channels(2, 2).unwrap();
+        plugin.activate(config).unwrap().deactivate();
+    }
+}
+
 /// Refused widths and missing buses cannot yield a processor for a different configuration.
 #[test]
 fn activation_requires_the_actual_requested_bus_layout() {

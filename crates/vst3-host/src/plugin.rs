@@ -318,8 +318,59 @@ impl Vst3Plugin {
         Some((cp_component, cp_controller))
     }
 
+    fn bus_arrangement(&self, dir: i32, index: i32) -> Option<SpeakerArrangement> {
+        let mut mask = 0;
+        (unsafe {
+            self.instance
+                .get()
+                .processor
+                .getBusArrangement(dir, index, &mut mask)
+        } == kResultOk)
+            .then_some(mask)
+    }
+
+    /// A proposal must describe every native bus. If a fixed-layout plugin
+    /// cannot report a mask for an untouched bus, skip the proposal and let
+    /// the caller validate the actual layout rather than inventing a mask.
+    fn request_arrangements(&self, inputs: &[SpeakerArrangement], outputs: &[SpeakerArrangement]) {
+        use vst3::Steinberg::Vst::{BusDirections_, MediaTypes_};
+
+        let complete = |dir, requested: &[SpeakerArrangement]| {
+            let count = unsafe {
+                self.instance
+                    .get()
+                    .component
+                    .getBusCount(MediaTypes_::kAudio as i32, dir)
+            };
+            if count < requested.len() as i32 {
+                return None;
+            }
+            let mut masks = Vec::with_capacity(count as usize);
+            masks.extend_from_slice(requested);
+            for index in requested.len() as i32..count {
+                masks.push(self.bus_arrangement(dir, index)?);
+            }
+            Some(masks)
+        };
+        let Some(mut inputs) = complete(BusDirections_::kInput as i32, inputs) else {
+            return;
+        };
+        let Some(mut outputs) = complete(BusDirections_::kOutput as i32, outputs) else {
+            return;
+        };
+        // Negotiation is advisory. A plugin can adapt some buses even on refusal.
+        unsafe {
+            self.instance.get().processor.setBusArrangements(
+                inputs.as_mut_ptr(),
+                inputs.len() as i32,
+                outputs.as_mut_ptr(),
+                outputs.len() as i32,
+            )
+        };
+    }
+
     fn request_main_channels(&mut self, input: u16, output: u16) -> Result<()> {
-        use vst3::Steinberg::Vst::{BusDirections_, MediaTypes_, SpeakerArr};
+        use vst3::Steinberg::Vst::SpeakerArr;
 
         // Arrangements may only be set while deactivated.
         if self.instance.get().active.get() {
@@ -332,47 +383,20 @@ impl Vst3Plugin {
                 "only mono and stereo main arrangements are supported".into(),
             ));
         }
-        let audio = MediaTypes_::kAudio as i32;
-        let current = |dir: i32| -> Vec<SpeakerArrangement> {
-            let count = unsafe { self.instance.get().component.getBusCount(audio, dir) };
-            (0..count.max(0))
-                .map(|index| {
-                    let mut arrangement: SpeakerArrangement = 0;
-                    unsafe {
-                        self.instance.get().processor.getBusArrangement(
-                            dir,
-                            index,
-                            &mut arrangement,
-                        )
-                    };
-                    arrangement
-                })
-                .collect()
-        };
-        let mut inputs = current(BusDirections_::kInput as i32);
-        let mut outputs = current(BusDirections_::kOutput as i32);
-        for (buses, declared, channels) in [
-            (&mut inputs, &self.io.inputs, input),
-            (&mut outputs, &self.io.outputs, output),
-        ] {
-            if declared.first().is_some_and(|bus| !bus.is_aux)
-                && let Some(main) = buses.first_mut()
-            {
-                *main = match channels {
-                    0 => 0,
+        let main = |declared: &[plugin_host_api::BusInfo], channels| {
+            declared
+                .first()
+                .filter(|bus| !bus.is_aux)
+                .map(|_| match channels {
+                    0 => SpeakerArr::kEmpty,
                     1 => SpeakerArr::kMono,
                     _ => SpeakerArr::kStereo,
-                };
-            }
-        }
-        unsafe {
-            self.instance.get().processor.setBusArrangements(
-                inputs.as_mut_ptr(),
-                inputs.len() as i32,
-                outputs.as_mut_ptr(),
-                outputs.len() as i32,
-            )
+                })
         };
+        self.request_arrangements(
+            main(&self.io.inputs, input).as_slice(),
+            main(&self.io.outputs, output).as_slice(),
+        );
         self.metadata_dirty = true;
         self.metadata_structural = true;
         self.refresh_metadata()?;
@@ -1268,17 +1292,9 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
         };
     let component = &plugin.instance.get().component;
     let processor = &plugin.instance.get().processor;
-    let mut inputs = arrangements(config.input_channels, config.aux_inputs)?;
-    let mut outputs = arrangements(config.output_channels, config.aux_outputs)?;
-    // Native negotiation is advisory; the resulting buses are the authority even on success.
-    unsafe {
-        processor.setBusArrangements(
-            inputs.as_mut_ptr(),
-            inputs.len() as i32,
-            outputs.as_mut_ptr(),
-            outputs.len() as i32,
-        );
-    }
+    let inputs = arrangements(config.input_channels, config.aux_inputs)?;
+    let outputs = arrangements(config.output_channels, config.aux_outputs)?;
+    plugin.request_arrangements(&inputs, &outputs);
 
     let io = plugin.read_io_layout()?;
     let prepare =
@@ -1288,24 +1304,16 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
                     "requested audio buses are missing".into(),
                 ));
             }
-            let mut wired_channels = 0;
             for (index, (&expected, bus)) in wanted.iter().zip(buses).enumerate() {
-                let mut actual = 0;
-                if unsafe { processor.getBusArrangement(dir, index as i32, &mut actual) }
-                    != kResultOk
-                    || actual != expected
-                    || actual.count_ones() != u32::from(bus.channels)
+                if expected.count_ones() != u32::from(bus.channels)
+                    || plugin
+                        .bus_arrangement(dir, index as i32)
+                        .is_some_and(|actual| actual != expected)
                 {
                     return Err(HostError::UnsupportedBusConfig(format!(
                         "audio bus {dir}:{index} differs from its requested arrangement"
                     )));
                 }
-                wired_channels += u32::from(bus.channels);
-            }
-            if wired_channels != channels {
-                return Err(HostError::UnsupportedBusConfig(
-                    "connected bus width mismatch".into(),
-                ));
             }
             BusBuffers::new(
                 buses.iter().map(|bus| bus.channels),
@@ -1327,6 +1335,17 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
             config.total_output_channels(),
         )?,
     };
+    let audio = MediaTypes_::kAudio;
+    let event = MediaTypes_::kEvent;
+    let input = BusDirections_::kInput;
+    let output = BusDirections_::kOutput;
+    let event_count = |dir| unsafe { component.getBusCount(event as i32, dir as i32) };
+    let activation = [
+        (audio, input, io.inputs.len() as i32, inputs.len()),
+        (audio, output, io.outputs.len() as i32, outputs.len()),
+        (event, input, event_count(input), 1),
+        (event, output, event_count(output), 0),
+    ];
     let mut setup = ProcessSetup {
         processMode: if config.offline {
             vst3::Steinberg::Vst::ProcessModes_::kOffline as i32
@@ -1342,13 +1361,7 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
         "IAudioProcessor::setupProcessing",
     )?;
 
-    for (media, dir, active) in [
-        (MediaTypes_::kAudio, BusDirections_::kInput, inputs.len()),
-        (MediaTypes_::kAudio, BusDirections_::kOutput, outputs.len()),
-        (MediaTypes_::kEvent, BusDirections_::kInput, 1),
-        (MediaTypes_::kEvent, BusDirections_::kOutput, 0),
-    ] {
-        let count = unsafe { component.getBusCount(media as i32, dir as i32) };
+    for (media, dir, count, active) in activation {
         for index in 0..count {
             check(
                 unsafe {
