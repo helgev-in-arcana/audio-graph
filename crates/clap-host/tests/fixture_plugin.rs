@@ -441,6 +441,48 @@ fn note_delivery_follows_each_ports_dialects() {
     assert!(sink.is_empty());
 }
 
+/// An unrepresentable release rejects the whole batch before any edit reaches a MIDI-only child.
+#[test]
+fn a_wildcard_midi_release_cannot_silently_leave_a_note_playing() {
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "wildcard.midi-only.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut sink = EventSink::with_capacity(2);
+    let mut out = [1.0; 8];
+    let mut buffers = AudioBuffers::new(&[0.; 8], &mut out, 2, 2, 4, BufferLayout::Planar);
+    let edit = Event::Param(ParamEvent::SetValue {
+        id: PARAM_GAIN,
+        target: Target::Global,
+        value: 0.5,
+        sample_offset: 0,
+    });
+    let release = Event::Note(NoteEvent::NoteOff {
+        note_id: Some(42),
+        port: 0,
+        channel: -1,
+        key: -1,
+        velocity: 0.0,
+        sample_offset: 1,
+    });
+    assert_eq!(
+        processor.process(
+            &mut buffers,
+            &[edit, release],
+            &TimeContext::default(),
+            &mut sink
+        ),
+        ProcessStatus::Error
+    );
+    assert_eq!(out, [0.; 8]);
+    assert_eq!(plugin.snapshot().get(PARAM_GAIN), Some(1.0));
+}
+
 /// Native completion identifies the input note, independently of output note ports.
 #[test]
 fn clap_note_ports_report_native_completion() {

@@ -148,3 +148,6 @@ Note identities remain optional. A missing `note_id` is not replaced by a key
 number, and negative port, channel, or key selectors retain their wildcard
 meaning where the event supports it. MIDI 1 encoding is a separate conversion;
 it cannot represent all native note identities and expression targets.
+A release with a wildcard channel or key on a MIDI-only input (or a wildcard
+port including one) fails the block. Reset the processor and note tracking
+on `ProcessStatus::Error` to prevent stuck notes.

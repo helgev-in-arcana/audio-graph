@@ -1269,11 +1269,14 @@ impl SubPluginProcessor for ClapProcessor {
                             }));
                     }
                 }
-                Event::Note(note) => {
-                    if let Some(note) = note_for_input(note, &self.note_inputs) {
-                        self.in_events.push(&Event::Note(note));
+                Event::Note(note) => match note_for_input(note, &self.note_inputs) {
+                    Ok(Some(note)) => self.in_events.push(&Event::Note(note)),
+                    Ok(None) => {}
+                    Err(()) => {
+                        buffers.clear_output();
+                        return ProcessStatus::Error;
                     }
-                }
+                },
                 _ => self.in_events.push(event),
             }
         }
@@ -1629,52 +1632,67 @@ unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
             supported,
             preferred,
             routable: i16::try_from(index).is_ok()
-                && (supported.contains(NoteDialects::CLAP) || accepts_midi_bytes(supported)),
+                && (supported.contains(NoteDialects::CLAP)
+                    || supported.contains(NoteDialects::MIDI)),
         });
     }
     Ok(layout)
 }
 
-fn accepts_midi_bytes(dialects: NoteDialects) -> bool {
-    dialects.contains(NoteDialects::MIDI) || dialects.contains(NoteDialects::MIDI_MPE)
-}
-
-fn note_for_input(note: NoteEvent, inputs: &[NoteDialects]) -> Option<NoteEvent> {
+// A wildcard release can address several voices. Dropping it strands keys,
+// and masking it into a MIDI address releases a different voice. The caller
+// resets held notes on an error, before accepting another block.
+fn note_for_input(
+    note: NoteEvent,
+    inputs: &[NoteDialects],
+) -> std::result::Result<Option<NoteEvent>, ()> {
     let port = note.port();
-    if port == -1
-        && matches!(
+    if port == -1 {
+        if matches!(note, NoteEvent::NoteOff { .. })
+            && inputs
+                .iter()
+                .any(|&d| !d.contains(NoteDialects::CLAP) && d.contains(NoteDialects::MIDI))
+        {
+            return Err(());
+        }
+        return Ok((matches!(
             note,
             NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+        ) && inputs.iter().any(|d| d.contains(NoteDialects::CLAP)))
+        .then_some(note));
+    }
+    let Some(&supported) = inputs.get(port as usize) else {
+        return Ok(None);
+    };
+    if matches!(note, NoteEvent::NoteEnd { .. }) {
+        return Ok(None);
+    }
+    // Native delivery keeps the ID used for expression and voice completion.
+    if supported.contains(NoteDialects::CLAP)
+        && matches!(
+            note,
+            NoteEvent::NoteOn { .. } | NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
         )
     {
-        return inputs
-            .iter()
-            .any(|input| input.contains(NoteDialects::CLAP))
-            .then_some(note);
+        return Ok(Some(note));
     }
-    let supported = *inputs.get(usize::try_from(port).ok()?)?;
-    match note {
-        NoteEvent::NoteEnd { .. } => None,
-        // Native delivery keeps the ID used for expression and voice completion.
-        NoteEvent::NoteOn { .. } | NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
-            if supported.contains(NoteDialects::CLAP) =>
-        {
-            Some(note)
-        }
-        // MIDI has no wildcard selectors. Masking them into a channel or key would
-        // send a release to a different voice.
-        _ if accepts_midi_bytes(supported)
-            && note.channel().is_none_or(|ch| (0..16).contains(&ch))
-            && note.key().is_none_or(|key| (0..128).contains(&key)) =>
-        {
-            Some(NoteEvent::Midi {
-                port,
-                data: note.to_midi()?,
-                sample_offset: note.sample_offset(),
-            })
-        }
-        _ => None,
+    if !supported.contains(NoteDialects::MIDI) {
+        return Ok(None);
     }
+    if note.channel().is_some_and(|ch| !(0..16).contains(&ch))
+        || note.key().is_some_and(|key| !(0..128).contains(&key))
+    {
+        return if matches!(note, NoteEvent::NoteOff { .. }) {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    Ok(note.to_midi().map(|data| NoteEvent::Midi {
+        port,
+        data,
+        sample_offset: note.sample_offset(),
+    }))
 }
 
 fn dialects(bits: u32) -> NoteDialects {
@@ -1777,18 +1795,23 @@ mod tests {
             velocity: 0.,
             sample_offset: 9,
         };
-        assert_eq!(note_for_input(off(0, 60), &inputs), Some(off(0, 60)));
+        assert_eq!(note_for_input(off(0, 60), &inputs), Ok(Some(off(0, 60))));
         assert_eq!(
             note_for_input(off(1, 60), &inputs),
-            Some(NoteEvent::Midi {
+            Ok(Some(NoteEvent::Midi {
                 port: 1,
                 data: [0x84, 60, 0],
                 sample_offset: 9
-            })
+            }))
         );
-        assert_eq!(note_for_input(off(-1, -1), &inputs), Some(off(-1, -1)));
-        for note in [off(1, -1), off(2, 60), off(3, 60)] {
-            assert_eq!(note_for_input(note, &inputs), None);
+        assert_eq!(
+            note_for_input(off(-1, -1), &inputs[..1]),
+            Ok(Some(off(-1, -1)))
+        );
+        assert!(note_for_input(off(-1, -1), &inputs).is_err());
+        assert!(note_for_input(off(1, -1), &inputs).is_err());
+        for note in [off(2, 60), off(3, 60)] {
+            assert_eq!(note_for_input(note, &inputs), Ok(None));
         }
     }
 
