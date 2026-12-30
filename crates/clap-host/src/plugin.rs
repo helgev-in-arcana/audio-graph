@@ -1031,72 +1031,52 @@ struct BindingPlan {
 /// papered over. Silently adapting a width is how a compressor ends up ducking
 /// against half a sidechain.
 fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
-    let mut inputs = Vec::with_capacity(ports.inputs.len());
-    let mut silence_channels = 0usize;
+    let bind = |ports: &[Port], main: u32, aux: plugin_host_api::AuxBuses, direction: &str| {
+        let mut bindings = Vec::with_capacity(ports.len());
+        let mut caller = 0;
+        let mut scratch = 0;
+        let mut widths = std::iter::once(main).chain(aux.iter().map(u32::from));
+        for (index, port) in ports.iter().enumerate() {
+            let wanted = widths.next().unwrap_or(0);
+            // CLAP keeps the full port array even when the graph skips a bus.
+            let binding = if wanted == 0 {
+                let offset = scratch;
+                scratch += usize::from(port.channels);
+                Binding::Scratch(offset)
+            } else if wanted == u32::from(port.channels) {
+                let offset = caller;
+                caller += usize::from(port.channels);
+                Binding::Caller(offset)
+            } else {
+                return Err(HostError::UnsupportedBusConfig(format!(
+                    "{direction} port {index} ({}) is {} channels, not {wanted}",
+                    port.name, port.channels
+                )));
+            };
+            bindings.push((port.channels, binding));
+        }
+        Ok((bindings, scratch))
+    };
 
-    // The caller's input region is the main bus followed by each aux bus, packed,
-    // so the offsets are cumulative in that order.
-    let mut caller_offset = 0usize;
-    let mut aux = config.aux_inputs.iter();
-    for (index, port) in ports.inputs.iter().enumerate() {
-        let wanted = if index == 0 {
-            config.input_channels
-        } else {
-            aux.next().map_or(0, u32::from)
-        };
-        if wanted == 0 {
-            // Nothing wired here. The port still exists and still gets memory.
-            inputs.push((port.channels, Binding::Scratch(silence_channels)));
-            silence_channels += port.channels as usize;
-            continue;
-        }
-        if wanted != u32::from(port.channels) {
-            return Err(HostError::UnsupportedBusConfig(format!(
-                "input port {index} ({}) is {} channels, not {wanted}",
-                port.name, port.channels
-            )));
-        }
-        inputs.push((port.channels, Binding::Caller(caller_offset)));
-        caller_offset += port.channels as usize;
-    }
-    // An aux bus the graph wired but the plugin does not have is a graph the
-    // compiler should never have produced.
-    if aux.next().is_some() {
+    let (inputs, silence_channels) = bind(
+        &ports.inputs,
+        config.input_channels,
+        config.aux_inputs,
+        "input",
+    )?;
+    if config.aux_inputs.len() > ports.inputs.len().saturating_sub(1) {
         return Err(HostError::UnsupportedBusConfig(format!(
             "the graph wired more aux inputs than the plugin's {} input port(s)",
             ports.inputs.len()
         )));
     }
-
-    // The caller's output region is shaped exactly like the input one: main
-    // bus first, then each aux bus the graph asked for, packed. A bus the
-    // graph does not read is written somewhere harmless rather than into the
-    // caller — the plugin still has it, nobody is listening.
-    let mut outputs = Vec::with_capacity(ports.outputs.len());
-    let mut scratch_channels = 0usize;
-    let mut caller_offset = 0usize;
-    let mut aux_out = config.aux_outputs.iter();
-    for (index, port) in ports.outputs.iter().enumerate() {
-        let wanted = if index == 0 {
-            config.output_channels
-        } else {
-            aux_out.next().map_or(0, u32::from)
-        };
-        if wanted == 0 {
-            outputs.push((port.channels, Binding::Scratch(scratch_channels)));
-            scratch_channels += port.channels as usize;
-            continue;
-        }
-        if wanted != u32::from(port.channels) {
-            return Err(HostError::UnsupportedBusConfig(format!(
-                "output port {index} ({}) is {} channels, not {wanted}",
-                port.name, port.channels
-            )));
-        }
-        outputs.push((port.channels, Binding::Caller(caller_offset)));
-        caller_offset += port.channels as usize;
-    }
-    if aux_out.next().is_some() {
+    let (outputs, scratch_channels) = bind(
+        &ports.outputs,
+        config.output_channels,
+        config.aux_outputs,
+        "output",
+    )?;
+    if config.aux_outputs.len() > ports.outputs.len().saturating_sub(1) {
         return Err(HostError::UnsupportedBusConfig(format!(
             "the graph read more output buses than the plugin's {} output port(s)",
             ports.outputs.len()
@@ -1784,6 +1764,31 @@ mod tests {
         assert_eq!(plan.inputs[0].1, Binding::Caller(0));
         assert_eq!(plan.inputs[1].1, Binding::Caller(2));
         assert_eq!(plan.silence_channels, 0);
+    }
+
+    /// Unwired ports keep their native indices without consuming caller channels in either direction.
+    #[test]
+    fn scratch_and_caller_offsets_advance_independently() {
+        let ports = vec![
+            port("Main", 2, true),
+            port("Aux", 1, false),
+            port("Unused", 2, false),
+        ];
+        let layout = PortLayout {
+            inputs: ports.clone(),
+            outputs: ports,
+        };
+        let config = AudioConfig {
+            input_channels: 0,
+            aux_inputs: AuxBuses::new(&[1]),
+            aux_outputs: AuxBuses::new(&[1]),
+            ..AudioConfig::default()
+        };
+        let plan = bind_ports(&layout, &config).unwrap();
+        assert_eq!(plan.inputs[1].1, Binding::Caller(0));
+        assert_eq!(plan.inputs[2].1, Binding::Scratch(2));
+        assert_eq!(plan.outputs[1].1, Binding::Caller(2));
+        assert_eq!(plan.outputs[2].1, Binding::Scratch(0));
     }
 
     #[test]
