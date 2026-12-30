@@ -460,6 +460,9 @@ unsafe extern "C" fn plugin_activate(
     }
     instance.active = true;
     instance.steady_floor = 0;
+    if instance.params.latency != 0.0 {
+        unsafe { instance.notify_latency() };
+    }
     true
 }
 
@@ -546,7 +549,7 @@ unsafe extern "C" fn plugin_process(
         if let Some(request) = unsafe { (*instance.host).request_restart } {
             unsafe { request(instance.host) };
         }
-    } else if instance.params.ask >= ask::RENAME
+    } else if (instance.params.ask == ask::LATENCY_CHANGED || instance.params.ask >= ask::RENAME)
         && let Some(request) = unsafe { (*instance.host).request_callback }
     {
         unsafe { request(instance.host) };
@@ -1095,8 +1098,7 @@ unsafe extern "C" fn params_flush(
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
         unsafe { instance.emit_gui(_out) };
         unsafe { apply_events(instance, in_, std::ptr::null()) };
-        // Main thread, and — when this is the inactive flush — a moment when
-        // every one of these calls is legal.
+        // Tests can also simulate a plugin that signals latency outside activation.
         unsafe { instance.answer_ask() };
     }
 }
@@ -1241,16 +1243,18 @@ impl Instance {
                     };
                 }
             }
-            ask::LATENCY_CHANGED => {
-                let ext = unsafe { get(self.host, CLAP_EXT_LATENCY.as_ptr()) }
-                    .cast::<clap_host_latency>();
-                if !ext.is_null()
-                    && let Some(changed) = unsafe { (*ext).changed }
-                {
-                    unsafe { changed(self.host) };
-                }
-            }
+            ask::LATENCY_CHANGED => unsafe { self.notify_latency() },
             _ => {}
+        }
+    }
+
+    unsafe fn notify_latency(&self) {
+        if let Some(get) = unsafe { self.host.as_ref() }.and_then(|host| host.get_extension) {
+            let ext =
+                unsafe { get(self.host, CLAP_EXT_LATENCY.as_ptr()) }.cast::<clap_host_latency>();
+            if let Some(changed) = unsafe { ext.as_ref() }.and_then(|ext| ext.changed) {
+                unsafe { changed(self.host) };
+            }
         }
     }
 }

@@ -429,10 +429,14 @@ impl ClapPlugin {
                 unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) };
         }
 
-        if requests.latency {
+        // CLAP permits latency.get only during activation or while active.
+        // Some plugins also signal changes mid-run instead of requesting a restart.
+        if requests.latency && self.instance.get().active.get() {
             let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-            self.latency = latency;
-            self.context.latency_changed(latency);
+            if self.latency != latency {
+                self.latency = latency;
+                self.context.latency_changed(latency);
+            }
         }
 
         if let Some((width, height)) = requests.gui_resize
@@ -915,7 +919,6 @@ impl SubPluginMain for ClapPlugin {
         // Latency is only meaningful once activated, which is why it is read
         // here rather than at construction.
         let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-        self.latency = latency;
 
         let started = match unsafe { (*self.instance.get().plugin).start_processing } {
             Some(start) => {
@@ -937,6 +940,7 @@ impl SubPluginMain for ClapPlugin {
             });
         }
 
+        self.latency = latency;
         self.context.latency_changed(latency);
 
         Ok(Processor::new(ClapProcessor::new(
