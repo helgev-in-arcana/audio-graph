@@ -79,8 +79,7 @@ pub(crate) struct ModuleInner {
     /// factory dereferences freed memory the moment the first instance goes
     /// away — which segfaults on the *second* instantiation, not the first.
     host_app: RefCell<Option<ComWrapper<HostApplication>>>,
-    #[allow(dead_code)]
-    library: Library,
+    _library: Library,
     path: PathBuf,
     _lease: ModuleLease,
 }
@@ -104,14 +103,14 @@ impl Module {
     pub fn open(path: impl AsRef<Path>) -> Result<Module> {
         let path = path.as_ref();
         let binary = crate::library::resolve_binary(path)?;
-        let key = plugin_module::identity(binary);
+        let key = plugin_module::identity(binary.clone());
 
         if let Some(existing) = LOADED.with(|loaded| loaded.get(&key)) {
             return Ok(Module { inner: existing });
         }
 
         let lease = ModuleLease::acquire(key.clone())?;
-        let library = Library::open(path)?;
+        let library = Library::open_binary(&binary)?;
 
         let Some(sym) = library.lookup("GetPluginFactory") else {
             return Err(HostError::NoFactory(format!(
@@ -137,7 +136,7 @@ impl Module {
         let inner = Rc::new(ModuleInner {
             factory,
             host_app: RefCell::new(None),
-            library,
+            _library: library,
             path: path.to_path_buf(),
             _lease: lease,
         });
