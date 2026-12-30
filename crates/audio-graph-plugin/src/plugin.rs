@@ -61,7 +61,6 @@ pub struct Wrapper {
     daw_inputs: Vec<u16>,
     output_scratch: Vec<f32>,
 
-    kind: WrapperKind,
     channels: u32,
 
     /// The latency last reported to the DAW, so a block that has nothing new
@@ -104,7 +103,6 @@ impl Default for Wrapper {
             input_scratch: Vec::new(),
             daw_inputs: Vec::new(),
             output_scratch: Vec::new(),
-            kind: WrapperKind::Effect,
             channels: 2,
             reported_latency: 0,
             reset_processors: false,
@@ -254,7 +252,6 @@ impl Wrapper {
         layout: &AudioIOLayout,
         config: &BufferConfig,
     ) -> Option<u32> {
-        self.kind = kind;
         self.channels = layout.main_output_channels.map_or(2, |c| c.get());
 
         // A processor built for an earlier configuration must not be reused,
@@ -292,7 +289,7 @@ impl Wrapper {
             .collect();
         let total_in: u32 = self.daw_inputs.iter().map(|&c| u32::from(c)).sum();
 
-        self.input_scratch = vec![0.0; (total_in.max(1) * max_block) as usize];
+        self.input_scratch = vec![0.0; (total_in * max_block) as usize];
         self.output_scratch = vec![0.0; (self.channels * max_block) as usize];
         self.daw_slots = vec![0.0; SLOT_COUNT];
         self.events = Vec::with_capacity(1024);
@@ -305,7 +302,7 @@ impl Wrapper {
         self.schedule = SlotSchedule::new(LANES, max_block, self.shared.resolution()).ok()?;
         // The graph's audio buffers, sized for the ceilings rather than for the
         // current patch, so a recompile never asks for memory.
-        self.engine.prepare(max_block, &self.daw_inputs.clone());
+        self.engine.prepare(max_block, &self.daw_inputs);
         // The editor needs it to show a delay's floor in seconds. It never
         // reaches the audio path this way — that gets the rate from the
         // transport, block by block.
@@ -441,35 +438,21 @@ impl Wrapper {
         // planar block, so the copy is the price of a boundary that could later
         // become shared memory.
         let frame_len = frames as usize;
-        let input_channels = match self.kind {
-            WrapperKind::Effect => channels.min(2),
-            WrapperKind::Instrument => 0,
-        };
-        // The main bus first, then each aux bus, packed — the same layout a
-        // plugin's input region uses.
-        let mut at = 0usize;
-        {
-            let slices = buffer.as_slice_immutable();
-            for src in slices.iter().take(input_channels as usize) {
-                let dst = &mut self.input_scratch[at..at + frame_len];
-                dst.copy_from_slice(&src[..frame_len]);
-                at += frame_len;
-            }
-        }
-        for (bus, &width) in aux.inputs.iter().zip(self.daw_inputs.iter().skip(1)) {
+        // Only the negotiated widths define the packed bus offsets. The
+        // in-place main buffer can contain output channels with no input.
+        let buses = std::iter::once(&*buffer).chain(aux.inputs.iter());
+        let mut at = 0;
+        for (bus, &width) in buses.zip(&self.daw_inputs) {
             let slices = bus.as_slice_immutable();
             for ch in 0..usize::from(width) {
                 let dst = &mut self.input_scratch[at..at + frame_len];
-                match slices.get(ch) {
-                    Some(src) => dst.copy_from_slice(&src[..frame_len]),
-                    // A DAW is allowed to hand us fewer channels than it
-                    // promised on a bus nobody connected.
+                match slices.get(ch).and_then(|src| src.get(..frame_len)) {
+                    Some(src) => dst.copy_from_slice(src),
                     None => dst.fill(0.0),
                 }
                 at += frame_len;
             }
         }
-        let total_in = at / frame_len.max(1);
 
         let out_channels = self.channels.min(channels);
         let transport = context.transport();
@@ -507,7 +490,7 @@ impl Wrapper {
             granularity,
             transport.sample_rate as f64,
             transport.tempo.unwrap_or(120.0),
-            &self.input_scratch[..(total_in as u32 * frames).max(1) as usize],
+            &self.input_scratch[..at],
             &mut self.output_scratch[..(out_channels * frames) as usize],
             nodes,
         );

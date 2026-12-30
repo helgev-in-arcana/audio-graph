@@ -42,7 +42,7 @@ fn playing(name: &str) -> Wrapper {
     wrapper
 }
 
-/// A saved main input is silent on an instrument and its sidechain stays on bus one.
+/// Output-only main channels never displace the sidechain at bus one in either wrapper.
 #[test]
 fn saved_input_buses_keep_their_roles_across_wrappers() {
     let _thread = plugin_host::init_thread().unwrap();
@@ -58,12 +58,13 @@ fn saved_input_buses_keep_their_roles_across_wrappers() {
             })
             .unwrap();
         let saved = document.encode().unwrap();
-        for (kind, expected) in [
-            (WrapperKind::Effect, fx_peak),
-            (WrapperKind::Instrument, instrument_peak),
+        for (kind, main_input, expected) in [
+            (WrapperKind::Effect, true, fx_peak),
+            (WrapperKind::Effect, false, instrument_peak),
+            (WrapperKind::Instrument, false, instrument_peak),
         ] {
             let mut layout = fx_layout();
-            if kind == WrapperKind::Instrument {
+            if !main_input {
                 layout.main_input_channels = None;
             }
             let mut wrapper = Wrapper::default();
@@ -72,7 +73,11 @@ fn saved_input_buses_keep_their_roles_across_wrappers() {
             let mut block = Block::silent(64);
             block.fill(0.25).fill_sidechain(0.75);
             block.process(&mut wrapper, &mut Daw::playing());
-            assert_eq!(block.peak(), expected, "{kind:?} bus {bus}");
+            assert_eq!(
+                block.peak(),
+                expected,
+                "{kind:?} main input {main_input} bus {bus}"
+            );
         }
     }
 }
