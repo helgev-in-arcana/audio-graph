@@ -133,22 +133,8 @@ impl PluginPorts {
         self.input_count() + usize::from(self.accepts_notes) + self.params.len()
     }
 
-    fn selected_output_count(&self, widths: &[u16]) -> usize {
-        self.outputs
-            .iter()
-            .filter(|row| {
-                widths
-                    .get(usize::from(row.bus))
-                    .is_some_and(|&width| width > 0)
-            })
-            .count()
-    }
-
     pub(crate) fn validate_socket_counts(&self) -> Result<(), String> {
-        Self::check_socket_counts(
-            self.input_sockets(),
-            self.selected_output_count(&self.audio_out),
-        )
+        Self::check_socket_counts(self.input_sockets(), self.shown_rows().count())
     }
 
     fn can_add_param(&self) -> bool {
@@ -156,8 +142,7 @@ impl PluginPorts {
     }
 
     fn can_add_output_row(&self) -> bool {
-        self.next_row_id < u32::MAX
-            && self.selected_output_count(&self.audio_out) < MAX_PORTS_PER_DIRECTION
+        self.next_row_id < u32::MAX && self.shown_rows().count() < MAX_PORTS_PER_DIRECTION
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -293,10 +278,7 @@ impl PluginPorts {
     }
 
     pub fn show_output(&mut self, bus: u16) -> bool {
-        if !self.can_add_output_row()
-            || !self.output_available(bus)
-            || self.outputs.iter().any(|row| row.bus == bus)
-        {
+        if !self.can_add_output_row() || !self.output_available(bus) || self.output_selected(bus) {
             return false;
         }
         let Some(id) = next_row(&mut self.next_row_id) else {
@@ -320,18 +302,17 @@ impl PluginPorts {
     }
 
     pub fn shown_outputs(&self) -> Vec<u16> {
-        self.outputs
-            .iter()
-            .filter(|row| self.output_available(row.bus))
-            .map(|row| row.bus)
-            .collect()
+        self.shown_rows().map(|row| row.bus).collect()
     }
 
-    fn shown_rows(&self) -> Vec<&OutputPort> {
+    fn shown_rows(&self) -> impl Iterator<Item = &OutputPort> {
         self.outputs
             .iter()
             .filter(|row| self.output_available(row.bus))
-            .collect()
+    }
+
+    fn output_selected(&self, bus: u16) -> bool {
+        self.outputs.iter().any(|row| row.bus == bus)
     }
 
     fn output_available(&self, bus: u16) -> bool {
@@ -350,7 +331,10 @@ impl PluginPorts {
         };
         Self::check_socket_counts(
             discovered.input_count() + usize::from(discovered.accepts_notes) + self.params.len(),
-            self.selected_output_count(&discovered.audio_out)
+            self.outputs
+                .iter()
+                .filter(|row| discovered.output_available(row.bus))
+                .count()
                 + usize::from(initial_output.is_some()),
         )?;
 
@@ -442,10 +426,7 @@ impl Plugin {
 
 impl Node for Plugin {
     fn is_sink(&self) -> bool {
-        self.ports
-            .outputs
-            .iter()
-            .all(|row| !self.ports.output_available(row.bus))
+        self.ports.shown_rows().next().is_none()
     }
 
     fn title(&self) -> String {
@@ -487,10 +468,10 @@ impl Node for Plugin {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        let shown = self.ports.shown_rows();
-        let many = shown.len() > 1;
-        shown
-            .iter()
+        #[cfg(feature = "ui")]
+        let many = self.ports.shown_rows().nth(1).is_some();
+        self.ports
+            .shown_rows()
             .map(|row| {
                 let bus = row.bus;
                 let channels = self.ports.audio_out[usize::from(bus)];
@@ -504,7 +485,6 @@ impl Node for Plugin {
                 // the socket is how the others are got back.
                 #[cfg(feature = "ui")]
                 let port = port.removable(many);
-                let _ = many;
                 port
             })
             .collect()
@@ -935,20 +915,20 @@ impl Node for Plugin {
         if self.ports.audio_out.len() < 2 {
             return false;
         }
-        let shown = self.ports.shown_outputs();
-        let Some(&bus) = shown.get(usize::from(port)) else {
+        let Some(row) = self.ports.shown_rows().nth(usize::from(port)) else {
             return false;
         };
+        let (id, bus) = (row.id, row.bus);
         let mut picked = None;
         // A bus already on another socket is not offered: two sockets on one
         // bus would be the same signal twice, and the compiler splits each bus
         // to one buffer.
-        egui::ComboBox::from_id_salt(("out-bus", self.ports.shown_rows()[usize::from(port)].id))
+        egui::ComboBox::from_id_salt(("out-bus", id))
             .selected_text(out_name(bus))
             .width(ui.available_width().min(72.0))
             .show_ui(ui, |ui| {
                 for candidate in self.ports.available_outputs() {
-                    if candidate != bus && shown.contains(&candidate) {
+                    if candidate != bus && self.ports.output_selected(candidate) {
                         continue;
                     }
                     if ui
@@ -963,7 +943,6 @@ impl Node for Plugin {
         let Some(candidate) = picked else {
             return false;
         };
-        let id = self.ports.shown_rows()[usize::from(port)].id;
         self.ports
             .outputs
             .iter_mut()
@@ -978,7 +957,7 @@ impl Node for Plugin {
     #[cfg(feature = "ui")]
     fn add_output_label(&self) -> Option<&'static str> {
         (self.ports.can_add_output_row()
-            && self.ports.selected_output_count(&self.ports.audio_out)
+            && self.ports.shown_rows().count()
                 < self
                     .ports
                     .audio_out
@@ -992,21 +971,26 @@ impl Node for Plugin {
         if !self.ports.can_add_output_row() {
             return;
         }
-        let shown = self.ports.shown_outputs();
         // The lowest bus not already on a socket, so adding twice gives two
         // different buses rather than two of the same.
-        let Some(next) = self.ports.available_outputs().find(|b| !shown.contains(b)) else {
+        let Some(next) = self
+            .ports
+            .available_outputs()
+            .find(|&bus| !self.ports.output_selected(bus))
+        else {
             return;
         };
         self.ports.show_output(next);
     }
 
     fn remove_output(&mut self, port: u8) -> u8 {
-        let index = usize::from(port);
-        if self.ports.shown_outputs().len() <= 1 || index >= self.ports.shown_outputs().len() {
+        if self.ports.shown_rows().nth(1).is_none() {
             return 0;
         }
-        let id = self.ports.shown_rows()[index].id;
+        let Some(row) = self.ports.shown_rows().nth(usize::from(port)) else {
+            return 0;
+        };
+        let id = row.id;
         self.ports.outputs.retain(|row| row.id != id);
         1
     }
