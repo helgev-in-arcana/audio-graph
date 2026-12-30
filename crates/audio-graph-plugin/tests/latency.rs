@@ -7,10 +7,11 @@
 //! ours to set.
 
 mod harness;
+mod support;
 
 use harness::{LIVE, fixture_as_clap, fixture_state, fx_layout};
 
-use audio_graph_engine::{AudioIn, AudioOut, Graph, NodeId, NodeKind, Plugin, PluginPorts};
+use audio_graph_engine::{AudioIn, AudioOut, NodeId, NodeKind};
 use audio_graph_plugin::{Shared, Wrapper, WrapperKind};
 use plugin_host::ParamId;
 
@@ -35,55 +36,41 @@ struct Patch {
 }
 
 fn two_plugins(shared: &Shared, path: &std::path::Path) -> Patch {
-    shared.load_into(0, path).expect("the fixture loads");
-    shared.load_into(1, path).expect("the fixture loads twice");
-
-    let patch = {
-        let mut held = shared.patch();
-        let graph = &mut held.graph;
-        *graph = Graph::new();
-        Patch {
-            input: graph.add(
-                NodeKind::AudioIn(AudioIn {
-                    bus: 0,
-                    channels: 2,
-                }),
-                [40.0, 40.0],
-            ),
-            output: graph.add(
-                NodeKind::AudioOut(AudioOut {
-                    bus: 0,
-                    channels: 2,
-                }),
-                [600.0, 40.0],
-            ),
-            first: graph.add(
-                NodeKind::Plugin(Plugin {
-                    instance: 0,
-                    ports: PluginPorts::default(),
-                }),
-                [200.0, 40.0],
-            ),
-            second: graph.add(
-                NodeKind::Plugin(Plugin {
-                    instance: 1,
-                    ports: PluginPorts::default(),
-                }),
-                [400.0, 40.0],
-            ),
-        }
-    };
-    // Sockets before links: `discover_ports` prunes, and a link into a socket
-    // the node does not have yet is exactly what it prunes.
-    shared.discover_ports(patch.first);
-    shared.discover_ports(patch.second);
-    patch
+    let first = shared
+        .add_plugin(path, [200.0, 40.0])
+        .expect("the fixture loads");
+    let second = shared
+        .add_plugin(path, [400.0, 40.0])
+        .expect("the fixture loads twice");
+    shared
+        .edit_graph_data(|graph| {
+            support::retain_children(graph);
+            Patch {
+                input: graph.add(
+                    NodeKind::AudioIn(AudioIn {
+                        bus: 0,
+                        channels: 2,
+                    }),
+                    [40.0, 40.0],
+                ),
+                output: graph.add(
+                    NodeKind::AudioOut(AudioOut {
+                        bus: 0,
+                        channels: 2,
+                    }),
+                    [600.0, 40.0],
+                ),
+                first,
+                second,
+            }
+        })
+        .unwrap()
 }
 
 /// Ask each fixture to claim `samples` of latency from now on.
-fn claims(shared: &Shared, instance: usize, samples: f64) {
+fn claims(shared: &Shared, node: NodeId, samples: f64) {
     shared
-        .load_sub_state(instance, &fixture_state(samples))
+        .load_sub_state(node, &fixture_state(samples))
         .expect("the fixture takes its state");
 }
 
@@ -109,15 +96,16 @@ fn the_daw_is_told_what_the_graph_costs() {
 
     // In → first → second → out, each plugin holding the signal up by the same
     // amount.
-    {
-        let mut held = wrapper.shared().patch();
-        let graph = &mut held.graph;
-        graph.connect(patch.input, 0, patch.first, 0);
-        graph.connect(patch.first, 0, patch.second, 0);
-        graph.connect(patch.second, 0, patch.output, 0);
-    }
-    claims(wrapper.shared(), 0, f64::from(LATENCY));
-    claims(wrapper.shared(), 1, f64::from(LATENCY));
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            support::connect(graph, patch.input, 0, patch.first, 0);
+            support::connect(graph, patch.first, 0, patch.second, 0);
+            support::connect(graph, patch.second, 0, patch.output, 0);
+        })
+        .unwrap();
+    claims(wrapper.shared(), patch.first, f64::from(LATENCY));
+    claims(wrapper.shared(), patch.second, f64::from(LATENCY));
     assert_eq!(
         wrapper.activate(WrapperKind::Effect, &layout, &LIVE),
         Some(LATENCY * 2),
@@ -128,14 +116,15 @@ fn the_daw_is_told_what_the_graph_costs() {
     // nobody is waiting on. A plugin sitting unwired on the canvas costs the
     // project nothing.
     wrapper.deactivate();
-    {
-        let mut held = wrapper.shared().patch();
-        let graph = &mut held.graph;
-        graph.links.clear();
-        graph.connect(patch.input, 0, patch.second, 0);
-        graph.connect(patch.second, 0, patch.output, 0);
-    }
-    claims(wrapper.shared(), 0, 4.0 * f64::from(LATENCY));
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            graph.links.clear();
+            support::connect(graph, patch.input, 0, patch.second, 0);
+            support::connect(graph, patch.second, 0, patch.output, 0);
+        })
+        .unwrap();
+    claims(wrapper.shared(), patch.first, 4.0 * f64::from(LATENCY));
     assert_eq!(
         wrapper.activate(WrapperKind::Effect, &layout, &LIVE),
         Some(LATENCY),

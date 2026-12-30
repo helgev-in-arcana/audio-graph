@@ -19,9 +19,11 @@ pub enum Detect {
     /// The largest sample in the window. What catches a transient, and what a
     /// peak meter or a limiter's sidechain reads.
     #[default]
+    #[serde(rename = "Peak")]
     Peak,
     /// The root mean square of the window. Closer to how loud something
     /// sounds, and steadier, which is what a compressor usually wants.
+    #[serde(rename = "Rms")]
     Rms,
 }
 
@@ -244,11 +246,16 @@ pub enum Op {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Waveform {
+    #[serde(rename = "Sine")]
     Sine,
+    #[serde(rename = "Triangle")]
     Triangle,
+    #[serde(rename = "Saw")]
     Saw,
+    #[serde(rename = "Square")]
     Square,
     /// Sample and hold: a new random value at each cycle boundary.
+    #[serde(rename = "Random")]
     Random,
 }
 
@@ -296,10 +303,13 @@ impl Waveform {
 pub enum Follow {
     /// Velocity of the most recent note-on, `0..=1`.
     #[default]
+    #[serde(rename = "Velocity")]
     Velocity,
     /// 1 while any note from this stream is held, 0 otherwise.
+    #[serde(rename = "Gate")]
     Gate,
     /// Key number of the most recent note-on, `0..=1` across the MIDI range.
+    #[serde(rename = "KeyTrack")]
     KeyTrack,
     /// How many keys are down, `0..=128`, counted off the mask of held keys
     /// rather than off the running note count beside it.
@@ -314,6 +324,7 @@ pub enum Follow {
     /// are two, and what that is worth is the business of a `Param Map` or of
     /// the thresholds on a `Param Select` — both of which read the number as
     /// it stands.
+    #[serde(rename = "HeldKeys")]
     HeldKeys,
 }
 
@@ -337,12 +348,18 @@ impl Follow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MathOp {
+    #[serde(rename = "Add")]
     Add,
+    #[serde(rename = "Subtract")]
     Subtract,
+    #[serde(rename = "Multiply")]
     Multiply,
+    #[serde(rename = "Min")]
     Min,
+    #[serde(rename = "Max")]
     Max,
     /// `a^b` on a 0..1 input — the curve control.
+    #[serde(rename = "Curve")]
     Curve,
 }
 

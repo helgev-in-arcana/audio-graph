@@ -1,178 +1,481 @@
 //! Hosted sub-plugin node and its port configuration.
 
-use serde::{Deserialize, Serialize};
-
 use crate::compile::{AudioCx, CompileError, ParamCx};
 use crate::ir::{AudioOp, Buf, MAX_AUX_BUSES};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{CAUTION, NodeAction, NodeUi, shorten};
-use crate::port::{Port, PortType};
+use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType, RowId, next_row};
+use serde::{Deserialize, Serialize};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
-/// One sub-plugin parameter the graph is allowed to drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIdentity {
+    pub format: plugin_host::Format,
+    pub plugin_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParamPort {
-    /// The sub-plugin's own id for the parameter. A plain `u32` because the
-    /// common data model is CLAP-shaped; nothing here is VST3.
+    #[serde(rename = "row_id")]
+    pub row_id: RowId,
+    #[serde(rename = "id")]
     pub id: u32,
+    #[serde(rename = "name")]
     pub name: String,
+    /// A parameter number only identifies a target within its product.
+    /// Keep the wire dormant until its owner returns or the user reassigns it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub detached_from: Option<PluginIdentity>,
 }
 
-/// A sub-plugin's port layout, as discovered after loading.
-///
-/// Cached in the graph rather than asked for on demand. A patch has to reopen
-/// with the right shape *before* its plugins have finished loading, and a node
-/// whose plugin has gone missing still has to draw with the links it had.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct PluginPorts {
-    /// Channel count of each input bus. Bus 0 is main; the rest are aux
-    /// (sidechain). Discovered from what the plugin *accepted*, not from what
-    /// was asked for.
-    #[serde(default)]
-    pub audio_in: Vec<u16>,
-    #[serde(default)]
-    pub audio_out: Vec<u16>,
-    /// Which output buses have a socket, in socket order.
-    ///
-    /// A plugin may report a dozen output buses — a synth's scenes, a drum
-    /// machine's per-voice outs — and a node with a dozen sockets is a node
-    /// nobody can read. The user adds the ones they want, the way they add
-    /// parameter sockets, and each socket picks its bus from a dropdown.
-    ///
-    /// Empty means *all of them*, which is what a patch saved before this field
-    /// existed meant by having no field: every bus had a socket then, and
-    /// reading it as "none" would cut every link on the way in. A fresh node
-    /// gets an explicit `[0]` from [`PluginPorts::from_layout`].
-    #[serde(default)]
-    pub audio_out_shown: Vec<u16>,
-    #[serde(default)]
-    pub accepts_notes: bool,
-    #[serde(default)]
-    pub params: Vec<ParamPort>,
-    /// The plugin's reported latency, in samples.
-    ///
-    /// Discovered after loading like everything else here, and re-read when the
-    /// plugin says it changed. The compiler needs it to line up parallel paths
-    /// and to work out how short a feedback loop may be, so a change to it means
-    /// a recompile.
-    #[serde(default)]
-    pub latency: u32,
+impl ParamPort {
+    pub(crate) fn key(&self) -> PortKey {
+        PortKey::row(self.row_id, 1)
+    }
+
+    pub fn targets(&self, id: u32) -> bool {
+        self.detached_from.is_none() && self.id == id
+    }
+
+    /// Confirming a target on a different product may keep the number but changes its owner.
+    pub fn assign(&mut self, id: u32, name: impl Into<String>) {
+        self.id = id;
+        self.name = name.into();
+        self.detached_from = None;
+    }
 }
 
-/// One hosted sub-plugin.
-///
-/// `instance` indexes the wrapper's table of loaded sub-plugins, the same way
-/// `slot` indexes the slot table: which file that is, and how it was bound,
-/// stays outside the graph. `ports` is the layout that was discovered after
-/// loading, cached here.
-///
-/// A plugin node does not get a socket per parameter — real plugins have
-/// thousands. The user picks which ones to expose, and each pick becomes a
-/// port.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputBus {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "bus")]
+    pub bus: u16,
+    #[serde(rename = "channels")]
+    pub channels: u16,
+    #[serde(rename = "available")]
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputPort {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "bus")]
+    pub bus: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPorts {
+    #[serde(rename = "audio_in")]
+    pub audio_in: Vec<InputBus>,
+    #[serde(rename = "audio_out")]
+    pub audio_out: Vec<u16>,
+    #[serde(rename = "outputs")]
+    pub outputs: Vec<OutputPort>,
+    #[serde(rename = "accepts_notes")]
+    pub accepts_notes: bool,
+    #[serde(rename = "params")]
+    pub params: Vec<ParamPort>,
+    #[serde(rename = "latency")]
+    pub latency: u32,
+    #[serde(rename = "next_row_id")]
+    pub next_row_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plugin {
-    pub instance: usize,
+    #[serde(rename = "ports")]
     pub ports: PluginPorts,
 }
 
 impl PluginPorts {
-    /// Builds a node's ports from what a loaded plugin reported.
-    ///
-    /// `params` is deliberately left empty. The parameter sockets are the user's
-    /// choice, not the plugin's: a compressor with 90 parameters would otherwise
-    /// arrive as a node with 90 sockets. The editor adds them one at a time.
-    ///
-    /// Widths are clamped to [`MAX_CHANNELS`][crate::MAX_CHANNELS]: a node drawn
-    /// with a socket the compiler will refuse is worse than one drawn narrow.
-    pub fn from_layout(layout: &plugin_host::IoLayout, latency: u32) -> PluginPorts {
-        let widths = |buses: &[plugin_host::BusInfo]| -> Vec<u16> {
-            buses
-                .iter()
-                .map(|b| b.channels.min(crate::MAX_CHANNELS as u16))
-                .filter(|&c| c > 0)
-                .collect()
-        };
-        let audio_out = widths(&layout.outputs);
-        PluginPorts {
-            // Just the main bus to start with. The extra buses are the
-            // plugin's business until the patch says otherwise, and a node that
-            // arrives with one socket per bus is the wall of sockets this field
-            // exists to prevent.
-            audio_out_shown: if audio_out.is_empty() {
-                Vec::new()
-            } else {
-                vec![0]
-            },
-            audio_in: widths(&layout.inputs),
-            audio_out,
-            accepts_notes: layout.accepts_notes,
-            params: Vec::new(),
-            latency,
+    fn check_bus_counts(inputs: usize, outputs: usize) -> Result<(), String> {
+        if inputs.max(outputs) > usize::from(u16::MAX) + 1 {
+            return Err("a native bus ordinal does not fit in u16".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_native_layout(layout: &plugin_host::IoLayout) -> Result<(), String> {
+        Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())?;
+        let audio_inputs = layout.inputs.iter().filter(|bus| bus.channels > 0).count();
+        Self::check_socket_counts(audio_inputs + usize::from(layout.accepts_notes), 0)
+    }
+
+    fn check_socket_counts(inputs: usize, outputs: usize) -> Result<(), String> {
+        for (direction, count) in [("input", inputs), ("output", outputs)] {
+            if count > MAX_PORTS_PER_DIRECTION {
+                return Err(format!(
+                    "plugin has {count} visible {direction} sockets; the limit is {MAX_PORTS_PER_DIRECTION}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_widths(mut widths: impl Iterator<Item = u16>) -> Result<(), String> {
+        if widths.any(|width| usize::from(width) > crate::MAX_CHANNELS) {
+            Err("native audio buses must be absent, mono or stereo".into())
+        } else {
+            Ok(())
         }
     }
 
-    /// The output bus each output socket carries, in socket order.
-    ///
-    /// Picks past the end of `audio_out` are dropped: a plugin that reloaded
-    /// with fewer buses than it had cannot honour them, and a socket that cannot
-    /// be compiled is worse than one that is not drawn.
-    pub fn shown_outputs(&self) -> Vec<u16> {
-        if self.audio_out_shown.is_empty() {
-            return (0..self.audio_out.len() as u16).collect();
-        }
-        self.audio_out_shown
+    fn input_sockets(&self) -> usize {
+        self.input_count() + usize::from(self.accepts_notes) + self.params.len()
+    }
+
+    fn selected_output_count(&self, widths: &[u16]) -> usize {
+        self.outputs
             .iter()
-            .copied()
-            .filter(|&bus| usize::from(bus) < self.audio_out.len())
+            .filter(|row| {
+                widths
+                    .get(usize::from(row.bus))
+                    .is_some_and(|&width| width > 0)
+            })
+            .count()
+    }
+
+    pub(crate) fn validate_socket_counts(&self) -> Result<(), String> {
+        Self::check_socket_counts(
+            self.input_sockets(),
+            self.selected_output_count(&self.audio_out),
+        )
+    }
+
+    fn can_add_param(&self) -> bool {
+        self.next_row_id < u32::MAX && self.input_sockets() < MAX_PORTS_PER_DIRECTION
+    }
+
+    fn can_add_output_row(&self) -> bool {
+        self.next_row_id < u32::MAX
+            && self.selected_output_count(&self.audio_out) < MAX_PORTS_PER_DIRECTION
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        Self::check_bus_counts(self.audio_in.len(), self.audio_out.len())?;
+        self.validate_socket_counts()?;
+        Self::check_widths(
+            self.audio_in
+                .iter()
+                .map(|row| row.channels)
+                .chain(self.audio_out.iter().copied()),
+        )?;
+        if self
+            .audio_in
+            .iter()
+            .any(|row| row.available && row.channels == 0)
+        {
+            return Err("a zero-width native input cannot be available".into());
+        }
+        crate::nodes::persistence::validate_row_ids(
+            self.next_row_id,
+            self.audio_in
+                .iter()
+                .map(|row| row.id)
+                .chain(self.outputs.iter().map(|row| row.id))
+                .chain(self.params.iter().map(|row| row.row_id)),
+        )?;
+        let mut buses = std::collections::BTreeSet::new();
+        for row in &self.audio_in {
+            if !buses.insert(row.bus) {
+                return Err(format!("duplicate native input bus {}", row.bus));
+            }
+        }
+        buses.clear();
+        for row in &self.outputs {
+            if !buses.insert(row.bus) {
+                return Err(format!("duplicate native output bus {}", row.bus));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new(
+        audio_in: &[u16],
+        audio_out: &[u16],
+        accepts_notes: bool,
+        latency: u32,
+    ) -> Result<Self, String> {
+        Self::check_bus_counts(audio_in.len(), audio_out.len())?;
+        let audio_inputs = audio_in.iter().filter(|&&width| width > 0).count();
+        Self::check_socket_counts(audio_inputs + usize::from(accepts_notes), 0)?;
+        Self::check_widths(audio_in.iter().chain(audio_out).copied())?;
+        let mut ports = Self {
+            audio_in: Vec::with_capacity(audio_in.len()),
+            audio_out: audio_out.to_vec(),
+            accepts_notes,
+            latency,
+            ..Self::default()
+        };
+        for (bus, &channels) in audio_in.iter().enumerate() {
+            let id = next_row(&mut ports.next_row_id).expect("input bus identities exhausted");
+            ports.audio_in.push(InputBus {
+                id,
+                bus: bus.try_into().expect("too many input buses"),
+                channels,
+                available: channels > 0,
+            });
+        }
+        if let Some(bus) = audio_out.iter().position(|&channels| channels > 0) {
+            ports.show_output(bus.try_into().expect("too many output buses"));
+        }
+        Ok(ports)
+    }
+
+    pub fn from_layout(layout: &plugin_host::IoLayout, latency: u32) -> Result<Self, String> {
+        Self::validate_native_layout(layout)?;
+        // A zero-width bus still occupies its native ordinal, which saved rows reference.
+        let widths =
+            |buses: &[plugin_host::BusInfo]| buses.iter().map(native_width).collect::<Vec<_>>();
+        Self::new(
+            &widths(&layout.inputs),
+            &widths(&layout.outputs),
+            layout.accepts_notes,
+            latency,
+        )
+    }
+
+    /// Whether refreshing these validated ports would preserve their rows, widths and note input.
+    pub fn matches_native_layout(&self, layout: &plugin_host::IoLayout) -> bool {
+        if self.accepts_notes != layout.accepts_notes
+            || !self
+                .audio_out
+                .iter()
+                .copied()
+                .eq(layout.outputs.iter().map(native_width))
+            || (self.outputs.is_empty() && self.audio_out.iter().any(|&width| width > 0))
+        {
+            return false;
+        }
+        let mut previous = None;
+        let mut represented = 0;
+        for row in &self.audio_in {
+            if previous.is_some_and(|bus| bus >= row.bus) {
+                return false;
+            }
+            previous = Some(row.bus);
+            if let Some(bus) = layout.inputs.get(usize::from(row.bus)) {
+                let width = native_width(bus);
+                if row.channels != width || row.available != (width > 0) {
+                    return false;
+                }
+                represented += 1;
+            } else if row.available {
+                return false;
+            }
+        }
+        represented == layout.inputs.len()
+    }
+
+    pub fn add_param(&mut self, id: u32, name: impl Into<String>) -> bool {
+        if !self.can_add_param() {
+            return false;
+        }
+        let Some(row_id) = next_row(&mut self.next_row_id) else {
+            return false;
+        };
+        self.params.push(ParamPort {
+            row_id,
+            id,
+            name: name.into(),
+            detached_from: None,
+        });
+        true
+    }
+
+    pub fn show_output(&mut self, bus: u16) -> bool {
+        if !self.can_add_output_row()
+            || !self.output_available(bus)
+            || self.outputs.iter().any(|row| row.bus == bus)
+        {
+            return false;
+        }
+        let Some(id) = next_row(&mut self.next_row_id) else {
+            return false;
+        };
+        self.outputs.push(OutputPort { id, bus });
+        true
+    }
+
+    fn available_outputs(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..=u16::MAX)
+            .zip(&self.audio_out)
+            .filter_map(|(bus, &width)| (width > 0).then_some(bus))
+    }
+
+    pub fn input_count(&self) -> usize {
+        self.audio_in
+            .iter()
+            .filter(|row| row.available && row.channels > 0)
+            .count()
+    }
+
+    pub fn shown_outputs(&self) -> Vec<u16> {
+        self.outputs
+            .iter()
+            .filter(|row| self.output_available(row.bus))
+            .map(|row| row.bus)
             .collect()
     }
 
-    /// `audio_out_shown`, written out first if it was standing for "all".
-    #[cfg(feature = "ui")]
-    fn shown_mut(&mut self) -> &mut Vec<u16> {
-        if self.audio_out_shown.is_empty() {
-            self.audio_out_shown = self.shown_outputs();
-        }
-        &mut self.audio_out_shown
+    fn shown_rows(&self) -> Vec<&OutputPort> {
+        self.outputs
+            .iter()
+            .filter(|row| self.output_available(row.bus))
+            .collect()
     }
+
+    fn output_available(&self, bus: u16) -> bool {
+        self.audio_out
+            .get(usize::from(bus))
+            .is_some_and(|&channels| channels > 0)
+    }
+
+    /// Refreshes native metadata while retaining the row identities referenced by saved wires.
+    pub fn refreshed(&self, discovered: Self) -> Result<Self, String> {
+        Self::check_bus_counts(discovered.audio_in.len(), discovered.audio_out.len())?;
+        let initial_output = if self.outputs.is_empty() {
+            discovered.available_outputs().next()
+        } else {
+            None
+        };
+        Self::check_socket_counts(
+            discovered.input_count() + usize::from(discovered.accepts_notes) + self.params.len(),
+            self.selected_output_count(&discovered.audio_out)
+                + usize::from(initial_output.is_some()),
+        )?;
+
+        self.validate()?;
+        discovered.validate()?;
+        let mut next_row_id = self.next_row_id;
+        let mut inputs = self.audio_in.clone();
+        inputs.sort_unstable_by_key(|row| row.bus);
+        let previous = inputs.len();
+        for row in &mut inputs {
+            row.available = false;
+        }
+        for found in discovered.audio_in {
+            if let Ok(index) = inputs[..previous].binary_search_by_key(&found.bus, |row| row.bus) {
+                let row = &mut inputs[index];
+                row.channels = found.channels;
+                row.available = found.available;
+            } else {
+                let id =
+                    next_row(&mut next_row_id).ok_or("plugin port row identities exhausted")?;
+                inputs.push(InputBus { id, ..found });
+            }
+        }
+        if inputs.len() > previous {
+            inputs.sort_unstable_by_key(|row| row.bus);
+        }
+        let mut outputs = self.outputs.clone();
+        if let Some(bus) = initial_output {
+            let id = next_row(&mut next_row_id).ok_or("plugin port row identities exhausted")?;
+            outputs.push(OutputPort { id, bus });
+        }
+        Ok(Self {
+            audio_in: inputs,
+            audio_out: discovered.audio_out,
+            accepts_notes: discovered.accepts_notes,
+            params: self.params.clone(),
+            latency: discovered.latency,
+            outputs,
+            next_row_id,
+        })
+    }
+}
+
+fn native_width(bus: &plugin_host::BusInfo) -> u16 {
+    bus.channels.min(crate::MAX_CHANNELS as u16)
 }
 
 fn out_name(bus: u16) -> String {
     if bus == 0 {
         "out".to_string()
     } else {
-        format!("out {}", bus + 1)
+        format!("out {}", u32::from(bus) + 1)
     }
 }
 
+fn check_native_prefix(
+    node: crate::NodeId,
+    buses: &[u16],
+    direction: &str,
+) -> Result<(), CompileError> {
+    if buses
+        .iter()
+        .any(|&width| usize::from(width) > crate::MAX_CHANNELS)
+    {
+        return Err(CompileError::InvalidGraph {
+            reason: format!("plugin node {node} has an unsupported {direction} bus width"),
+        });
+    }
+    // AudioConfig rejects zero-width auxiliary buses, so this prefix cannot retain its ordinals.
+    if let Some(index) = buses
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(index, &width)| (width == 0).then_some(index))
+    {
+        return Err(CompileError::InvalidGraph {
+            reason: format!(
+                "plugin node {node} cannot route beyond zero-width auxiliary {direction} bus {index}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl Plugin {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xf31e059124bc40d2bbc50c63775ea042);
+}
+
 impl Node for Plugin {
+    fn is_sink(&self) -> bool {
+        self.ports
+            .outputs
+            .iter()
+            .all(|row| !self.ports.output_available(row.bus))
+    }
+
     fn title(&self) -> String {
-        format!("Plugin {}", self.instance + 1)
+        "Plugin".into()
     }
 
     /// Main audio, then aux (sidechain), then notes if it takes them, then one
     /// socket per exposed parameter.
-    ///
-    /// The order matters more than it looks: it is what link indices mean, so
-    /// inserting a category in the middle would re-point every saved link.
-    /// Grow it only at the end.
     fn input_ports(&self) -> Vec<Port> {
         let mut out = Vec::new();
-        for (i, &channels) in self.ports.audio_in.iter().enumerate() {
-            let name = match i {
+        for row in self
+            .ports
+            .audio_in
+            .iter()
+            .filter(|row| row.available && row.channels > 0)
+        {
+            let channels = row.channels;
+            let name = match row.bus {
                 0 => "in".to_string(),
                 1 => "sidechain".to_string(),
-                _ => format!("aux {i}"),
+                bus => format!("aux {bus}"),
             };
-            let port = Port::new(name, PortType::Audio { channels });
-            out.push(if i == 0 { port } else { port.aux() });
+            let port = Port::new(PortKey::row(row.id, 0), name, PortType::Audio { channels });
+            out.push(if row.bus == 0 { port } else { port.aux() });
         }
         if self.ports.accepts_notes {
-            out.push(Port::new("notes", PortType::Note));
+            out.push(Port::new(PortKey::Fixed(0), "notes", PortType::Note));
         }
         for param in &self.ports.params {
-            let port = Port::param(param.name.clone());
+            let port = Port::param(param.key(), param.name.clone());
             // A parameter socket is the user's own, so it is theirs to take
             // away again; the audio and note sockets are the plugin's and are
             // not.
@@ -184,13 +487,18 @@ impl Node for Plugin {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        let shown = self.ports.shown_outputs();
+        let shown = self.ports.shown_rows();
         let many = shown.len() > 1;
         shown
             .iter()
-            .map(|&bus| {
+            .map(|row| {
+                let bus = row.bus;
                 let channels = self.ports.audio_out[usize::from(bus)];
-                let port = Port::new(out_name(bus), PortType::Audio { channels });
+                let port = Port::new(
+                    PortKey::row(row.id, 0),
+                    out_name(bus),
+                    PortType::Audio { channels },
+                );
                 // The last one stays, its button greyed: a plugin with no way
                 // out of it is a node that cannot be wired to anything, and
                 // the socket is how the others are got back.
@@ -207,14 +515,14 @@ impl Node for Plugin {
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
         // A plugin node's parameter sockets sit after its audio inputs and its
         // notes port. Only the ones with something wired to them cost anything.
-        let first = self.ports.audio_in.len() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
         for (index, param) in self.ports.params.iter().enumerate() {
             let Some(reg) = cx.input((first + index) as u8) else {
                 continue;
             };
             cx.drive_param(
                 ParamTarget {
-                    instance: self.instance as u32,
+                    instance: cx.instance(),
                     param: param.id,
                 },
                 reg,
@@ -235,24 +543,47 @@ impl Node for Plugin {
         // Which input buses the graph actually feeds. A sidechain nobody wired
         // is left off entirely rather than activated and fed silence: a
         // compressor with an active, silent sidechain ducks to nothing.
-        let mut wired = self.ports.audio_in.len();
-        while wired > 1 && cx.source(wired - 1).is_none() {
-            wired -= 1;
-        }
+        let input_rows: Vec<_> = self
+            .ports
+            .audio_in
+            .iter()
+            .filter(|row| row.available && row.channels > 0)
+            .collect();
+        let wired = input_rows
+            .iter()
+            .enumerate()
+            .filter(|(socket, _)| cx.source(*socket).is_some())
+            .map(|(_, row)| usize::from(row.bus) + 1)
+            .max()
+            .unwrap_or(0)
+            .max(usize::from(input_rows.iter().any(|row| row.bus == 0)));
         if wired > 1 + MAX_AUX_BUSES {
             return Err(CompileError::TooLarge {
                 what: "aux input buses on one plugin",
                 limit: 1 + MAX_AUX_BUSES,
             });
         }
-        let buses: Vec<u16> = self.ports.audio_in[..wired].to_vec();
+        let mut buses = vec![0; wired];
+        for row in &input_rows {
+            if let Some(width) = buses.get_mut(usize::from(row.bus)) {
+                *width = row.channels;
+            }
+        }
+        check_native_prefix(cx.node(), &buses, "input")?;
 
         // One buffer per bus, at the width the plugin wants. An unwired bus
         // before a wired one still needs something to read.
         let mut in_latency = 0u32;
         let mut parts: Vec<(Buf, u16)> = Vec::with_capacity(buses.len());
         for (index, &width) in buses.iter().enumerate() {
-            match cx.source(index) {
+            if width == 0 {
+                continue;
+            }
+            let source = input_rows
+                .iter()
+                .position(|row| usize::from(row.bus) == index)
+                .and_then(|socket| cx.source(socket));
+            match source {
                 Some((buf, late)) => {
                     in_latency = in_latency.max(late);
                     parts.push((buf, width));
@@ -310,22 +641,29 @@ impl Node for Plugin {
                 port: (cx.outputs_read() - 1) as u8,
             });
         }
+        let first_output = self
+            .ports
+            .audio_out
+            .iter()
+            .position(|&width| width > 0)
+            .expect("a visible output has a native bus");
         let out_wired = shown
             .iter()
             .enumerate()
             .filter(|&(port, _)| cx.readers_of(port as u8) > 0)
             .map(|(_, &bus)| usize::from(bus) + 1)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(first_output + 1);
         if out_wired > 1 + MAX_AUX_BUSES {
             return Err(CompileError::TooLarge {
                 what: "output buses read from one plugin",
                 limit: 1 + MAX_AUX_BUSES,
             });
         }
-        // At least the main bus, even when nothing reads it: a plugin still has
-        // to be given somewhere to write.
-        let out_buses: Vec<u16> = self.ports.audio_out[..out_wired.max(1)].to_vec();
+        // An always-on plugin needs storage even when none of its outputs are read.
+        let out_buses: Vec<u16> = self.ports.audio_out[..out_wired].to_vec();
+        check_native_prefix(cx.node(), &out_buses, "output")?;
         let out_total: u16 = out_buses.iter().sum();
 
         // One bus is the overwhelmingly common case and costs nothing extra:
@@ -334,9 +672,13 @@ impl Node for Plugin {
         let single = out_buses.len() == 1;
         let readers = cx.readers();
         let output = cx.alloc_avoiding(out_total, if single { readers } else { 1 }, &[input])?;
-        let notes = cx.note_source_of(self.ports.audio_in.len() as u8);
+        let notes = if self.ports.accepts_notes {
+            cx.note_source_of(self.ports.input_count() as u8)
+        } else {
+            None
+        };
         cx.emit(AudioOp::Plugin {
-            instance: self.instance as u32,
+            instance: cx.instance(),
             input,
             input_buses: buses.clone(),
             output,
@@ -344,14 +686,21 @@ impl Node for Plugin {
             notes,
         });
         cx.declare_instance(InstanceIo {
-            instance: self.instance as u32,
+            instance: cx.instance(),
             input_channels: buses.first().copied().unwrap_or(0),
             aux_inputs: buses.get(1..).unwrap_or(&[]).to_vec(),
             output_channels: out_buses[0],
             aux_outputs: out_buses.get(1..).unwrap_or(&[]).to_vec(),
         });
 
-        let latency = in_latency + self.ports.latency;
+        let latency = in_latency.checked_add(self.ports.latency).ok_or_else(|| {
+            CompileError::InvalidGraph {
+                reason: format!(
+                    "plugin node {} exceeds the representable path latency",
+                    cx.node()
+                ),
+            }
+        })?;
         if single {
             // Only bus 0 exists, so any socket that reads carries it, and the
             // combo never offers two sockets the same bus.
@@ -387,20 +736,15 @@ impl Node for Plugin {
         Ok(())
     }
 
-    /// The name of what is loaded, not "Plugin 3".
-    ///
-    /// The instance number stays on the front of it: two copies of the same
-    /// plugin are two nodes that would otherwise be titled identically,
-    /// and the number is also what the slot bindings outside the graph are
-    /// keyed on.
+    /// A missing runtime occupant still has the name retained by its document.
     #[cfg(feature = "ui")]
     fn ui_title(&self, cx: &NodeUi<'_>) -> String {
-        match cx.instances.get(self.instance) {
-            Some(view) if !view.name.is_empty() => {
-                format!("{}: {}", self.instance + 1, view.name)
-            }
-            _ => self.title(),
-        }
+        cx.instance
+            .and_then(|instance| cx.instances.get(instance.index as usize))
+            .filter(|view| !view.name.is_empty())
+            .map(|view| view.name.clone())
+            .or_else(|| cx.plugin_name.map(str::to_owned))
+            .unwrap_or_else(|| self.title())
     }
 
     /// The sub-plugin's own window, opened from the title bar, and learning a
@@ -414,7 +758,10 @@ impl Node for Plugin {
     /// another does not leave a socket behind.
     #[cfg(feature = "ui")]
     fn title_controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
-        let Some(view) = cx.instances.get(self.instance).cloned() else {
+        let Some(instance) = cx.instance else {
+            return false;
+        };
+        let Some(view) = cx.instances.get(instance.index as usize).cloned() else {
             return false;
         };
         if !view.loaded {
@@ -443,38 +790,42 @@ impl Node for Plugin {
             .clicked()
         {
             cx.act(if view.editor_open {
-                NodeAction::CloseSubEditor(self.instance)
+                NodeAction::CloseSubEditor(cx.node)
             } else {
-                NodeAction::OpenSubEditor(self.instance)
+                NodeAction::OpenSubEditor(cx.node)
             });
         }
 
-        let armed = cx
-            .learning
-            .and_then(|(instance, since)| (instance == self.instance).then_some(since));
+        let armed = cx.learning.and_then(|(node, generation, since)| {
+            (node == cx.node && generation == instance.generation).then_some(since)
+        });
         let mut changed = false;
         if let Some(since) = armed
-            && let Some(touch) = cx.touched.get(self.instance)
+            && let Some(touch) = cx.touched.get(instance.index as usize)
+            && touch.generation == instance.generation
             && touch.edit != 0
             && touch.edit != since
         {
-            if !self.ports.params.iter().any(|port| port.id == touch.param) {
+            if self.ports.can_add_param()
+                && !self
+                    .ports
+                    .params
+                    .iter()
+                    .any(|port| port.targets(touch.param))
+            {
                 let name = view
                     .params
                     .iter()
                     .find(|(id, _)| *id == touch.param)
                     .map(|(_, name)| name.clone())
                     .unwrap_or_default();
-                self.ports.params.push(ParamPort {
-                    id: touch.param,
-                    name,
-                });
-                changed = true;
+                changed = self.ports.add_param(touch.param, name);
             }
             cx.act(NodeAction::StopLearning);
         }
         if ui
-            .add(
+            .add_enabled(
+                armed.is_some() || self.ports.can_add_param(),
                 egui::Button::new("Learn")
                     .small()
                     .selected(armed.is_some())
@@ -491,7 +842,7 @@ impl Node for Plugin {
             cx.act(if armed.is_some() {
                 NodeAction::StopLearning
             } else {
-                NodeAction::Learn(self.instance)
+                NodeAction::Learn(cx.node)
             });
         }
         changed
@@ -504,7 +855,10 @@ impl Node for Plugin {
     /// drives.
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
-        let loaded = cx.instances.get(self.instance).is_some_and(|v| v.loaded);
+        let loaded = cx
+            .instance
+            .and_then(|instance| cx.instances.get(instance.index as usize))
+            .is_some_and(|v| v.loaded);
         if !loaded {
             ui.colored_label(CAUTION, "not loaded").on_hover_text(
                 "the plugin could not be found, or is still loading. Its links and \
@@ -527,7 +881,7 @@ impl Node for Plugin {
         _connected: bool,
         cx: &mut NodeUi<'_>,
     ) -> bool {
-        let first = self.ports.audio_in.len() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
         let Some(index) = (port as usize).checked_sub(first) else {
             return false;
         };
@@ -537,27 +891,32 @@ impl Node for Plugin {
         // Cloned because the combo's contents borrow `cx` while `param` borrows
         // `self`, and the two would otherwise overlap.
         let available = cx
-            .instances
-            .get(self.instance)
+            .instance
+            .and_then(|instance| cx.instances.get(instance.index as usize))
             .map(|view| view.params.clone())
             .unwrap_or_default();
         let mut changed = false;
-        let label = if param.name.is_empty() {
+        let name = if param.name.is_empty() {
             format!("#{}", param.id)
         } else {
             param.name.clone()
         };
+        let label = if !available.iter().any(|(id, _)| param.targets(*id)) {
+            format!("Unassigned: {name}")
+        } else {
+            name
+        };
         // The width the row has left, not a number of pixels: an absolute width
         // does not move when the canvas is zoomed, so the dropdown was the one
         // thing on a zoomed-out node still drawn at full size.
-        egui::ComboBox::from_id_salt(("param", index))
+        egui::ComboBox::from_id_salt(("param", param.row_id))
             .selected_text(shorten(&label))
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, name) in &available {
-                    if ui.selectable_label(*id == param.id, name).clicked() && *id != param.id {
-                        param.id = *id;
-                        param.name = name.clone();
+                    let selected = param.targets(*id);
+                    if ui.selectable_label(selected, name).clicked() && !selected {
+                        param.assign(*id, name);
                         changed = true;
                     }
                 }
@@ -586,11 +945,11 @@ impl Node for Plugin {
         // A bus already on another socket is not offered: two sockets on one
         // bus would be the same signal twice, and the compiler splits each bus
         // to one buffer.
-        egui::ComboBox::from_id_salt(("out-bus", port))
+        egui::ComboBox::from_id_salt(("out-bus", self.ports.shown_rows()[usize::from(port)].id))
             .selected_text(out_name(bus))
             .width(ui.available_width().min(72.0))
             .show_ui(ui, |ui| {
-                for candidate in 0..self.ports.audio_out.len() as u16 {
+                for candidate in self.ports.available_outputs() {
                     if candidate != bus && shown.contains(&candidate) {
                         continue;
                     }
@@ -606,9 +965,13 @@ impl Node for Plugin {
         let Some(candidate) = picked else {
             return false;
         };
-        let picks = self.ports.shown_mut();
-        let index = picks.iter().position(|&b| b == bus).unwrap();
-        picks[index] = candidate;
+        let id = self.ports.shown_rows()[usize::from(port)].id;
+        self.ports
+            .outputs
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap()
+            .bus = candidate;
         true
     }
 
@@ -616,31 +979,37 @@ impl Node for Plugin {
     /// they are added the way parameter sockets are.
     #[cfg(feature = "ui")]
     fn add_output_label(&self) -> Option<&'static str> {
-        (self.ports.shown_outputs().len() < self.ports.audio_out.len())
-            .then_some("a socket for another output bus")
+        (self.ports.can_add_output_row()
+            && self.ports.selected_output_count(&self.ports.audio_out)
+                < self
+                    .ports
+                    .audio_out
+                    .iter()
+                    .filter(|&&width| width > 0)
+                    .count())
+        .then_some("a socket for another output bus")
     }
 
-    #[cfg(feature = "ui")]
     fn add_output(&mut self) {
+        if !self.ports.can_add_output_row() {
+            return;
+        }
         let shown = self.ports.shown_outputs();
         // The lowest bus not already on a socket, so adding twice gives two
         // different buses rather than two of the same.
-        let Some(next) = (0..self.ports.audio_out.len() as u16).find(|b| !shown.contains(b)) else {
+        let Some(next) = self.ports.available_outputs().find(|b| !shown.contains(b)) else {
             return;
         };
-        self.ports.shown_mut().push(next);
+        self.ports.show_output(next);
     }
 
-    #[cfg(feature = "ui")]
     fn remove_output(&mut self, port: u8) -> u8 {
         let index = usize::from(port);
         if self.ports.shown_outputs().len() <= 1 || index >= self.ports.shown_outputs().len() {
             return 0;
         }
-        let bus = self.ports.shown_outputs()[index];
-        let picks = self.ports.shown_mut();
-        let index = picks.iter().position(|&b| b == bus).unwrap();
-        picks.remove(index);
+        let id = self.ports.shown_rows()[index].id;
+        self.ports.outputs.retain(|row| row.id != id);
         1
     }
 
@@ -651,22 +1020,19 @@ impl Node for Plugin {
     /// picks what it drives from a dropdown.
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        Some("a socket for another parameter")
+        self.ports
+            .can_add_param()
+            .then_some("a socket for another parameter")
     }
 
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {
         // Named for nothing in particular: the dropdown on its row is where it
         // is pointed at something, and it says "#0" until it has been.
-        self.ports.params.push(ParamPort {
-            id: 0,
-            name: String::new(),
-        });
+        self.ports.add_param(0, String::new());
     }
 
-    #[cfg(feature = "ui")]
     fn remove_input(&mut self, port: u8) -> u8 {
-        let first = self.ports.audio_in.len() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
         let Some(index) = (port as usize).checked_sub(first) else {
             return 0;
         };
@@ -680,8 +1046,7 @@ impl Node for Plugin {
 
 #[cfg(feature = "ui")]
 impl Plugin {
-    /// Not in the plain menu: a plugin node needs an instance number and a file
-    /// to load, so the editor offers it through the plugin list instead.
+    /// The plugin list supplies the identity and file needed to create this node.
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, Plugin)> {
         Vec::new()
     }

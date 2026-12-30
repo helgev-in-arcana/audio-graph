@@ -9,9 +9,8 @@
 //! resources are moved into [`Engine`][crate::Engine], alongside LFO phases,
 //! delay rings and latches, so swapping a program preserves processing state.
 //!
-//! **Nothing in this module may reach back into the edit side**: no `use` of
-//! `graph`, `nodes` or `port` appears here or in its children. That is what
-//! keeps a `Program` independent of the editable graph's lifetime.
+//! The program owns its socket identities and link diagnostics so the editor
+//! can drop or replace its graph while this program is still running.
 
 mod audio_kernel;
 mod audio_op;
@@ -41,17 +40,23 @@ pub use note_op::{
 
 pub use tremolo::{MAX_TREMOLO_ROWS, MAX_TREMOLOS, TREMOLO_NOTES, TremoloSpec};
 
+pub(crate) use crate::identity::NodeId;
+use crate::identity::PortKey;
 pub use op::{Detect, Follow, MathOp, Op, Operand, RateSpec, Reg, Waveform};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
-/// Unique identifier for a node, persistent across graph recompilations.
-///
-/// Defined here rather than with the graph because a `Program` carries a few of
-/// them: an LFO's phase, a delay line's ring and a latch are matched to their
-/// node across a swap, so that recompiling — which happens on every drag of
-/// every control — does not restart an oscillator, empty a delay or forget which
-/// way a switch was thrown.
-pub type NodeId = u32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnresolvedReason {
+    MissingNode,
+    MissingPort,
+    UnavailableTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnresolvedLink {
+    pub link_index: usize,
+    pub reason: UnresolvedReason,
+}
 
 /// How many sub-plugin parameters one graph may drive directly.
 ///
@@ -96,6 +101,27 @@ pub const MAX_AUDIO_DELAY_LINES: usize = 8;
 /// `max_time`, and a delay longer than it is a looper rather than a delay.
 pub const MAX_DELAY_SECONDS: f64 = 10.0;
 
+/// A writer can move to another line, and a line can acquire a different writer.
+/// Either change starts a fresh history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingOwner {
+    line: crate::DelayLineId,
+    writer: NodeId,
+    /// First consecutive publication with this pairing. The engine may miss
+    /// every intervening program while playback is stopped.
+    since: u64,
+}
+
+impl RingOwner {
+    pub fn new(line: crate::DelayLineId, writer: NodeId) -> Self {
+        Self {
+            line,
+            writer,
+            since: 0,
+        }
+    }
+}
+
 /// The rings of one kind of delay line, as a program carries them to the audio
 /// thread.
 ///
@@ -106,11 +132,8 @@ pub const MAX_DELAY_SECONDS: f64 = 10.0;
 /// only this side knows both.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Rings<T> {
-    /// Line index → the `DelayWrite` node it belongs to, which is what the
-    /// ring's contents follow across a program swap: a feedback loop that
-    /// emptied itself every time the user nudged an unrelated control would
-    /// not be usable.
-    pub(crate) nodes: Vec<NodeId>,
+    /// A read with no writer still has a program index but owns no ring.
+    pub(crate) nodes: Vec<Option<RingOwner>>,
     /// Line index → the furthest any read of it asked to reach, in seconds.
     pub(crate) seconds: Vec<f64>,
     /// Line index → how many samples per channel its ring holds, or zero for
@@ -135,26 +158,33 @@ impl<T: Copy + Default> Rings<T> {
         &mut self,
         channels: usize,
         len_of: impl Fn(f64) -> usize,
-        previous: &[(NodeId, usize)],
-    ) -> Vec<(NodeId, usize)> {
+        previous: &[(RingOwner, usize)],
+        publication: u64,
+    ) -> Vec<(RingOwner, usize)> {
         self.len = self
-            .seconds
-            .iter()
-            .map(|&seconds| len_of(seconds))
-            .collect();
-        let want: Vec<(NodeId, usize)> = self
             .nodes
             .iter()
-            .copied()
-            .zip(self.len.iter().copied())
+            .zip(&self.seconds)
+            .map(|(owner, &seconds)| owner.map_or(0, |_| len_of(seconds)))
             .collect();
-        self.rings = want
-            .iter()
-            .map(|entry| {
-                if entry.1 == 0 || previous.contains(entry) {
+        let mut want = Vec::with_capacity(self.nodes.len());
+        self.rings = self
+            .nodes
+            .iter_mut()
+            .zip(&self.len)
+            .map(|(owner, &len)| {
+                let Some(owner) = owner else {
+                    return Vec::new();
+                };
+                let prior = previous
+                    .iter()
+                    .find(|(old, _)| old.line == owner.line && old.writer == owner.writer);
+                owner.since = prior.map_or(publication, |(old, _)| old.since);
+                want.push((*owner, len));
+                if len == 0 || prior.is_some_and(|&(_, old_len)| old_len == len) {
                     Vec::new()
                 } else {
-                    vec![T::default(); channels * entry.1]
+                    vec![T::default(); channels * len]
                 }
             })
             .collect();
@@ -162,16 +192,19 @@ impl<T: Copy + Default> Rings<T> {
     }
 
     /// Takes over the rings a superseded, never-adopted program was carrying
-    /// for the same nodes at the same lengths, so replacing it does not throw
+    /// for the same owners at the same lengths, so replacing it does not throw
     /// them away.
     fn carry(&mut self, pending: &mut Rings<T>) {
         for line in 0..self.nodes.len() {
-            let (node, len) = (self.nodes[line], self.len[line]);
+            let Some(owner) = self.nodes[line] else {
+                continue;
+            };
+            let len = self.len[line];
             let Some(old_line) = pending
                 .nodes
                 .iter()
                 .zip(&pending.len)
-                .position(|(&old_node, &old_len)| old_node == node && old_len == len)
+                .position(|(&old_node, &old_len)| old_node == Some(owner) && old_len == len)
             else {
                 continue;
             };
@@ -182,11 +215,12 @@ impl<T: Copy + Default> Rings<T> {
     }
 }
 
-/// What [`Program::size_rings`] decided, per kind of line.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct RingSizes {
-    audio: Vec<(NodeId, usize)>,
-    params: Vec<(NodeId, usize)>,
+/// What [`Program::size_rings`] decided at the last publication.
+#[derive(Default)]
+pub(crate) struct PublicationHistory {
+    publication: u64,
+    audio: Vec<(RingOwner, usize)>,
+    params: Vec<(RingOwner, usize)>,
 }
 
 /// Lanes past the slot table that carry something the *audio* half reads: a
@@ -307,6 +341,7 @@ pub struct Program {
     /// MIDI tremolo index → its node, carried across recompiles so neither
     /// the grid moves nor a note being cut is lost.
     pub(crate) tremolo_nodes: Vec<NodeId>,
+    pub(crate) unresolved_links: Vec<UnresolvedLink>,
     /// Param output socket → the register holding its value, in the order the
     /// outputs were bound.
     ///
@@ -314,7 +349,7 @@ pub struct Program {
     /// a socket is carrying: every register is written once per row and
     /// never reused, so after a block has run, the register named here still
     /// holds that socket's value from the last row.
-    pub(crate) output_registers: Vec<((NodeId, u8), Reg)>,
+    pub(crate) output_registers: Vec<((NodeId, PortKey), Reg)>,
 }
 
 /// A compiled program prepared for its publisher's receiving engine and sample
@@ -350,9 +385,9 @@ impl PreparedProgram {
     pub(crate) fn prepare(
         mut program: Program,
         sample_rate: f64,
-        previous: &RingSizes,
-    ) -> (Self, RingSizes) {
-        let sizes = program.size_rings(sample_rate, previous);
+        previous: &PublicationHistory,
+    ) -> (Self, PublicationHistory) {
+        let history = program.size_rings(sample_rate, previous);
         (
             Self {
                 custom_audio: std::mem::take(&mut program.custom_audio),
@@ -363,9 +398,9 @@ impl PreparedProgram {
                     .map(|io| crate::notes::FallbackDestination::new(io.instance))
                     .collect(),
                 program,
-                publication: 0,
+                publication: history.publication,
             },
-            sizes,
+            history,
         )
     }
 
@@ -403,12 +438,6 @@ pub struct ProgramPublisher {
     handoff: crate::Handoff<PreparedProgram>,
 }
 
-#[derive(Default)]
-struct PublicationHistory {
-    rings: RingSizes,
-    publication: u64,
-}
-
 impl Default for ProgramPublisher {
     fn default() -> Self {
         Self {
@@ -419,9 +448,14 @@ impl Default for ProgramPublisher {
 }
 
 impl ProgramPublisher {
-    /// Forces the next publication to supply every delay ring for a new activation.
+    /// A new activation needs storage for every ring, but a surviving engine
+    /// can still resume the same writers and their histories.
     pub fn reset(&self) {
-        self.history.lock().unwrap().rings = RingSizes::default();
+        let mut history = self.history.lock().unwrap();
+        let PublicationHistory { audio, params, .. } = &mut *history;
+        for (_, len) in audio.iter_mut().chain(params) {
+            *len = 0;
+        }
     }
 
     pub(crate) fn handoff(&self) -> &crate::Handoff<PreparedProgram> {
@@ -437,13 +471,8 @@ impl ProgramPublisher {
     /// [`Engine::publication`][crate::Engine::publication].
     pub fn publish(&self, program: Program, sample_rate: f64) -> u64 {
         let mut history = self.history.lock().unwrap();
-        let (mut prepared, sizes) = PreparedProgram::prepare(program, sample_rate, &history.rings);
-        history.rings = sizes;
-        history.publication = history
-            .publication
-            .checked_add(1)
-            .expect("publication identifiers exhausted");
-        prepared.publication = history.publication;
+        let (prepared, next) = PreparedProgram::prepare(program, sample_rate, &history);
+        *history = next;
         self.handoff.send_with(Box::new(prepared), |next, pending| {
             next.carry_pending_rings(pending);
         });
@@ -478,6 +507,7 @@ impl Program {
             dsp_nodes: Vec::new(),
             tremolo_nodes: Vec::new(),
             output_registers: Vec::new(),
+            unresolved_links: Vec::new(),
         }
     }
 
@@ -492,16 +522,26 @@ impl Program {
     /// `previous` is what the last call returned. A line already holding a ring
     /// of the right length gets an empty entry, which the engine reads as "keep
     /// the one you have".
-    pub(crate) fn size_rings(&mut self, sample_rate: f64, previous: &RingSizes) -> RingSizes {
+    pub(crate) fn size_rings(
+        &mut self,
+        sample_rate: f64,
+        previous: &PublicationHistory,
+    ) -> PublicationHistory {
+        let publication = previous
+            .publication
+            .checked_add(1)
+            .expect("publication identifiers exhausted");
         let ceiling = (MAX_DELAY_SECONDS * sample_rate.max(1.0)) as usize;
         let samples = |seconds: f64| (seconds.max(0.0) * sample_rate).ceil() as usize;
-        RingSizes {
+        PublicationHistory {
+            publication,
             // Four samples over what was asked for: the read pointer is
             // fractional and the interpolator looks two samples past it.
             audio: self.audio_lines.size(
                 MAX_CHANNELS,
                 |seconds| (samples(seconds) + 4).clamp(64, ceiling),
                 &previous.audio,
+                publication,
             ),
             // One over, because a read reaches back from the sample the row's
             // write is about to fill. A line no read asked anything of — an
@@ -516,6 +556,7 @@ impl Program {
                     }
                 },
                 &previous.params,
+                publication,
             ),
         }
     }
@@ -543,10 +584,15 @@ impl Program {
         self.latency
     }
 
+    /// Link indices in the graph used to compile this program, for diagnostics on that graph.
+    pub fn unresolved_links(&self) -> &[UnresolvedLink] {
+        &self.unresolved_links
+    }
+
     /// Every param output socket this program computes, with the register
     /// holding its value. See [`Engine::registers`][crate::Engine::registers]
     /// for where to read it.
-    pub fn output_registers(&self) -> &[((NodeId, u8), Reg)] {
+    pub fn output_registers(&self) -> &[((NodeId, PortKey), Reg)] {
         &self.output_registers
     }
 }
@@ -558,12 +604,15 @@ mod tests {
     /// Pending replacements preserve rings by node identity, even when compile order changes.
     #[test]
     fn pending_ring_transfer_follows_nodes_not_line_numbers() {
+        let owner = |writer| Some(RingOwner::new(crate::DelayLineId::new(), writer));
+        let a = owner(11);
+        let b = owner(22);
         let mut old = Program::empty();
-        old.audio_lines.nodes = vec![11, 22];
+        old.audio_lines.nodes = vec![a, b];
         old.audio_lines.len = vec![4, 8];
         old.audio_lines.rings = vec![vec![1.0; 8], Vec::new()];
         let mut next = Program::empty();
-        next.audio_lines.nodes = vec![22, 11];
+        next.audio_lines.nodes = vec![b, a];
         next.audio_lines.len = vec![8, 4];
         next.audio_lines.rings = vec![Vec::new(), Vec::new()];
 

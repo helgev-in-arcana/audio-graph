@@ -1,9 +1,12 @@
+#[path = "../tests/support/mod.rs"]
+mod support;
 use std::hint::black_box;
 use std::time::Instant;
+use support::{ConnectByIndex, compile, ports as support_ports};
 
 use audio_graph_engine::{
-    Engine, Granularity, Graph, KeyParam, KeyParamMode, Math, MathOp, NodeKind, ParamPort, Plugin,
-    PluginPorts, ProgramPublisher, SlotIn, compile,
+    Engine, Granularity, Graph, KeyParam, KeyParamMode, Math, MathOp, NodeKind, Plugin,
+    ProgramPublisher, SlotIn,
 };
 use plugin_host::{Event, NoteEvent};
 use subhost_adapter::{NoInstances, SlotSchedule};
@@ -17,43 +20,39 @@ fn graph(name: &str) -> Graph {
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                accepts_notes: true,
-                params: (0..PATHS)
-                    .map(|id| ParamPort {
-                        id: id as u32,
-                        name: format!("p{id}"),
-                    })
-                    .collect(),
-                ..PluginPorts::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                (0..PATHS).map(|id| (id as u32, format!("p{id}"))).collect(),
+                0,
+            ),
         }),
         [0.0; 2],
     );
-    graph.connect(notes, 0, sink, 0);
+    graph.connect_at(notes, 0, sink, 0);
     for path in 0..PATHS {
         let input = graph.add(NodeKind::SlotIn(SlotIn { slot: path }), [0.0; 2]);
         let custom = name != "core" && (name != "mixed" || path % 2 == 0);
         let result = if custom {
             let count = if name == "key2" { 2 } else { 8 };
             let node = graph.add(
-                NodeKind::KeyParam(KeyParam {
-                    mode: if path % 2 == 0 {
+                NodeKind::KeyParam(KeyParam::new(
+                    if path % 2 == 0 {
                         KeyParamMode::Select
                     } else {
                         KeyParamMode::Toggle
                     },
-                    keys: (60..60 + count).collect(),
-                    values: (0..count).map(|i| f64::from(i + 1) / 10.0).collect(),
-                    mute_keys: name == "key8_muted",
-                }),
+                    (0..count).map(|i| (60 + i, f64::from(i + 1) / 10.0)),
+                    name == "key8_muted",
+                )),
                 [0.0; 2],
             );
-            graph.connect(notes, 0, node, 0);
-            graph.connect(input, 0, node, 1);
+            graph.connect_at(notes, 0, node, 0);
+            graph.connect_at(input, 0, node, 1);
             if path == 0 {
-                graph.connect(node, 1, sink, 0);
+                graph.connect_at(node, 1, sink, 0);
             }
             node
         } else {
@@ -66,12 +65,12 @@ fn graph(name: &str) -> Graph {
                     }),
                     [0.0; 2],
                 );
-                graph.connect(previous, 0, node, 0);
+                graph.connect_at(previous, 0, node, 0);
                 previous = node;
             }
             previous
         };
-        graph.connect(result, 0, sink, path as u8 + 1);
+        graph.connect_at(result, 0, sink, path as u8 + 1);
     }
     graph
 }

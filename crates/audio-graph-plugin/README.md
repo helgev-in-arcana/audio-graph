@@ -20,8 +20,8 @@ binary, using nice-plug for the wrapper and nice-plug-egui for its editor.
 - Owning the state split between the main thread and the audio thread, and
   handing each compiled program to the engine's `ProgramPublisher` for
   preparation and publication.
-- The wrapper's saved document, with the adapter's and the engine's states
-  nested inside it.
+- The authoritative document: graph settings, persistent bindings, hosted-plugin
+  references and state. Native instance indices are derived from node identities.
 - The main-thread tick that keeps sub-plugins alive whether or not any window is
   open.
 
@@ -43,9 +43,15 @@ and resets child processing without replacing the patch. The graph toolbar has
 a separate `Reset` that restores the default graph, while `Clear` makes it empty.
 Graph replacement and loading a saved document are main-thread operations.
 
+The graph and standalone node exports use `Document::encode` and `Document::encode_node`.
+Use `Document::from_bytes` and `NodePreset::from_bytes` for external input, including
+empty or non-UTF-8 files. A failed read returns a `Recovery` with the untouched
+input. `insert_preset` and `insert_group` allocate new placement and delay IDs.
+
 ## Not this crate's job
 
-- **Hosting mechanics.** Loading, binding, latency, nesting: `subhost-adapter`.
+- **Hosting mechanics.** Native loading, runtime parameter targets, latency and
+  processor lifetime: `subhost-adapter`. Persistent ownership belongs here.
 - **Graph semantics.** Nodes, compilation, evaluation: `audio-graph-engine`.
 - **Anything format-specific.** No VST3 or CLAP type appears here.
 
@@ -53,8 +59,7 @@ Graph replacement and loading a saved document are main-thread operations.
 
 - **What you hear is what is drawn.** There is no implicit pass-through and no
   implicit "through the loaded plugin" route. A new instance gets a real patch —
-  input wired to output — and an empty canvas is silence. A patch saved when
-  those implicit routes existed is migrated to the graph it was really running.
+  input wired to output — and an empty canvas is silence.
 - **The audio thread is never made to wait for the editor.** State is split by
   how often it is touched: main-thread-only state takes no lock, the live
   processors sit behind a mutex the audio thread only ever *tries*, and the
@@ -72,14 +77,27 @@ Graph replacement and loading a saved document are main-thread operations.
   retry it using matching catalogue entries. Connections whose ports are
   temporarily unavailable remain pending until the ports return or the user
   explicitly discards them.
-- **An unreadable document remains intact.** A document that cannot be decoded
-  is retained, playback is silent, and the editor offers an explicit new-graph
-  action. Loading a readable preset also resumes normal operation.
-- **An unknown node does not make the whole document unreadable.** Its saved
-  representation and connections remain in the graph, but it does not execute.
-  Readable routes can still run. A warning identifies unreadable nodes and
-  documents written by a newer release; unknown fields on otherwise readable
-  nodes are not guaranteed to survive saving through an older build.
+- **A replacement is provisional until it can run.** The candidate document
+  and native processors have to agree before publication. Failure restores
+  the previous occupant and its last runnable routing. A parameter row owned
+  by a different product keeps its wire outside the executable graph until
+  reassigned or reunited with its owner.
+- **An unreadable document remains intact.** Playback is silent during recovery.
+  The editor offers exact copies of the source and identifiable records. A repair,
+  reset or removal takes effect only after confirmation and validation of the
+  whole candidate. A new host delivery invalidates old recovery actions.
+- **Unsupported data is never silently normalized.** Unknown type UUIDs,
+  future document or node versions, duplicate JSON keys and unknown fields retain
+  the original document without editing, compilation or child loading.
+- **A successful native snapshot updates an existing document.** Missing or
+  failed children keep their last state. Snapshot application checks document
+  epoch/revision and native instance identity before updating a whole batch.
+  External exports refresh the fallback state while leaving the DAW's
+  committed cache alone. Using a fallback requires consent and identifies
+  the affected child in the export panel.
+- **Save capture respects the native owner thread.** Native CLAP/VST3 save
+  callbacks capture current child state; non-owner and reentrant calls use the
+  committed cache. A newly received preset takes precedence over older capture.
 - **Capacity loss is visible.** Dropped note events and voices cut off at the
   live-note limit are counted and reported through the editor's notifications.
 
@@ -88,12 +106,11 @@ Graph replacement and loading a saved document are main-thread operations.
 From the repository root:
 
 ```sh
-cargo build --workspace --locked
 cargo test -p audio-graph-plugin --locked
 cargo xtask bundle audio-graph-plugin --release --locked
 ```
 
-The workspace build provides native fixtures for the integration tests. Bundling
+`cargo test` builds the native fixtures for the unit and integration tests. Bundling
 produces `target/bundled/AudioGraph.vst3` and `AudioGraph.clap`. Optional tests
 against installed plugins use [`AUDIO_GRAPH_TEST_PLUGINS`](../../.env.example).
 

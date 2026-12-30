@@ -8,7 +8,7 @@ use crate::ir::{KernelState, NOTE_BUF_CAPACITY, NoteKernel, NoteOwnership, Reset
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, beats_control, decimals, fallback};
 use crate::nodes::{Beats, Node};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Holds a note stream back by a time, in seconds or in beats of the host's
 /// tempo: an echo for a plugin, a flam against its own copy, or a part pushed
@@ -21,13 +21,35 @@ use crate::port::{Port, PortType};
 /// stays with the notes it was pressed under. Shortening the time never lets
 /// an event overtake one already waiting, keeping a note-off behind its note-on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MidiDelay {
     /// The time while `sync` is off.
+    #[serde(rename = "seconds")]
     pub seconds: f64,
     /// The time while `sync` is on. Both are kept, so turning sync on to try
     /// it and off again gives back the time that was there.
+    #[serde(rename = "beats")]
     pub beats: Beats,
+    #[serde(rename = "sync")]
     pub sync: bool,
+}
+
+const SECONDS: std::ops::RangeInclusive<f64> = 0.0..=60.0;
+
+crate::nodes::persistence::impl_codec!(
+    MidiDelay,
+    |node: &MidiDelay| {
+        node.beats.validate()?;
+        super::persistence::bounded("delay (s)", node.seconds, SECONDS)
+    },
+    |node: &mut MidiDelay| node.seconds = super::persistence::clamp(node.seconds, SECONDS),
+);
+
+impl MidiDelay {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x9ca070e54a5f426d8c9b52c1e01295ae);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for MidiDelay {
@@ -36,11 +58,14 @@ impl Node for MidiDelay {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note), Port::param("time")]
+        vec![
+            Port::new(PortKey::Fixed(0), "notes", PortType::Note),
+            Port::param(PortKey::Fixed(1), "time"),
+        ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
@@ -113,10 +138,8 @@ impl Node for MidiDelay {
             // shown the same way; the range is only for dragging.
             *time = time.max(0.0);
             ui.add(
-                egui::DragValue::new(time)
+                super::widgets::bounded_drag(time, SECONDS)
                     .speed(0.01)
-                    .range(0.0..=60.0)
-                    .clamp_existing_to_range(false)
                     .fixed_decimals(if sync {
                         decimals::PLAIN
                     } else {

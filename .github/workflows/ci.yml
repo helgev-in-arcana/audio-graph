@@ -36,10 +36,12 @@ jobs:
       # that signs binaries other people install. The version beside each is
       # what the commit was released as.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
-      # Not the composite action the build jobs use. Nothing here links, so the
-      # system libraries a link wants are not wanted here, and installing them
-      # would cost every run a minute for nothing.
+      # These checks do not link the native plugin hosts, so they do not need
+      # the window-system libraries installed by the build jobs.
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
@@ -50,6 +52,11 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
+
+      - name: Check the append-only node ledger and released fixtures
+        env:
+          COMPAT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: cargo xtask check-node-ids --base "$COMPAT_BASE"
 
       # Hold the warning count at zero, so a new warning is dealt with while
       # the pull request is open. clippy lives in this job alone. Putting it in
@@ -73,7 +80,7 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - macos-15-intel
-          - macos-14
+          - macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,27 +101,20 @@ jobs:
           key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # CLAP and VST3 host tests load their fixture cdylibs. cargo will not build
-      # another package's cdylib on its own, so it is built once before the
-      # tests run.
-      #
-      # `--locked` belongs on this call and no other: once it passes, Cargo.lock
-      # already agrees with the resolved graph, so nothing later in the run can
-      # rewrite it. One word, and a lock that has come loose is found while the
-      # pull request is open rather than at the tag.
-      - name: Build the test fixtures
-        run: cargo build --workspace --locked
-
+      # Run tests first so a separate build cannot mask missing fixture dependencies.
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # The Linux window tests open real X windows, so the runner needs an X
       # server. Running them under Xvfb is what keeps "not one test in CI opens
       # a window" from being true of Linux.
       - name: Test (under an X server)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --workspace
+        run: xvfb-run -a cargo test --workspace --locked
+
+      - name: Build without test dependencies
+        run: cargo build --workspace --locked
 
       # Whether this crate still stands without the editor is not something
       # the run above can answer: `audio-graph-plugin` pulls it in with

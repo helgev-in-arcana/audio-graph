@@ -1,15 +1,9 @@
 //! Graph node definitions and common trait interface.
 //!
-//! One file per node. Everything a node *is* — its settings, its sockets, its
-//! title, and the code the compiler emits for it — belongs in that file, so
-//! that adding a node is reading one example rather than finding four places
-//! that already mention every other node.
-//!
-//! [`NodeKind`] stays an enum, and stays the only way a node reaches the rest of
-//! the crate. That is what keeps the exhaustiveness check, the derived
-//! `Serialize` / `Deserialize` / `PartialEq`, and static dispatch: a node is not
-//! a `Box<dyn …>` here, it is a variant carrying its own struct. The delegating
-//! arms are the whole cost of that, and they are one line each.
+//! Each node owns its settings, ports and compilation rules. [`NodeKind`] dispatches
+//! their runtime behavior. The codec registry in `nodes::persistence` maps saved
+//! type UUIDs to engine-owned nodes. New type UUIDs also need a ledger entry in
+//! `compatibility/node-type-ids.csv` and a saved example in `compatibility/fixtures`.
 
 #[cfg(feature = "ui")]
 pub mod widgets;
@@ -38,13 +32,13 @@ mod note_in;
 mod note_merge;
 mod note_mute;
 mod param_to_cc;
+pub(crate) mod persistence;
 mod plugin;
 mod range_map;
 mod ratio;
 mod slot;
 mod switch;
 mod tremolo;
-mod unknown;
 
 pub use audio_io::{AudioIn, AudioOut};
 pub use audio_math::AudioMath;
@@ -70,15 +64,12 @@ pub use note_in::NoteIn;
 pub use note_merge::NoteMerge;
 pub use note_mute::NoteMute;
 pub use param_to_cc::ParamToCc;
-pub use plugin::{ParamPort, Plugin, PluginPorts};
+pub use plugin::{ParamPort, Plugin, PluginIdentity, PluginPorts};
 pub use range_map::RangeMap;
 pub use ratio::Ratio;
 pub use slot::SlotIn;
 pub use switch::Switch;
 pub use tremolo::{TremoloKeys, TremoloRow};
-pub use unknown::Unknown;
-
-use serde::{Deserialize, Serialize};
 
 /// What every node is, in one declaration.
 ///
@@ -92,12 +83,10 @@ use serde::{Deserialize, Serialize};
 /// makes them different from each other.
 ///
 /// **Why an enum and not `Box<dyn Node>`.** [`NodeKind`] keeps delegating
-/// through `for_kind!` on purpose: an enum keeps the exhaustiveness check, the
-/// derived `Serialize`/`Deserialize`/`PartialEq`, and static dispatch, at the
-/// cost of one line per node in that macro. Trait objects would buy third-party
-/// nodes and cost all four — plus a public contract for the patch format, a
-/// receptacle for unknown kinds, and a validation pass over `Program`, since an
-/// outside node could emit an instruction stream the engine indexes without
+/// through `for_kind!` on purpose: an enum keeps exhaustive matching, derived
+/// equality, and static dispatch at the cost of one arm per node. Trait objects
+/// would require a third-party extension contract and a validation pass over
+/// `Program`, since an outside node could emit instructions the engine indexes without
 /// checking.
 ///
 /// Not in this trait: `catalogue_defaults`, which returns `Self` and so would
@@ -107,6 +96,11 @@ pub(crate) trait Node {
     fn title(&self) -> String;
     fn input_ports(&self) -> Vec<Port>;
     fn output_ports(&self) -> Vec<Port>;
+
+    /// A sink consumes its inputs even when no downstream socket needs its output.
+    fn is_sink(&self) -> bool {
+        false
+    }
 
     /// Says what has to be booked before anything is emitted — today, delay
     /// lines. Runs over the whole graph before either half compiles.
@@ -300,11 +294,9 @@ pub(crate) trait Node {
 
     /// Give this node another output. Only called when
     /// [`Node::add_output_label`] offered one.
-    #[cfg(feature = "ui")]
     fn add_output(&mut self) {}
 
     /// Takes away output `port`, and says how many sockets went with it.
-    #[cfg(feature = "ui")]
     fn remove_output(&mut self, port: u8) -> u8 {
         let _ = port;
         0
@@ -323,13 +315,9 @@ pub(crate) trait Node {
 
     /// Give this node another input group. Only called when
     /// [`Node::add_input_label`] offered one.
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {}
 
-    /// Takes away the input group beginning at `port`, and says how many
-    /// sockets went with it — the canvas needs the count to slide the links in
-    /// the sockets after it down by that much.
-    #[cfg(feature = "ui")]
+    /// Removes the input group at `port`. Zero means the group was retained.
     fn remove_input(&mut self, port: u8) -> u8 {
         let _ = port;
         0
@@ -349,14 +337,8 @@ pub(crate) struct NoteTremolo {
 }
 use crate::port::Port;
 
-/// One node's identity and settings.
-///
-/// Each variant is a newtype over the struct of the same name. That spelling is
-/// not cosmetic: `{"Lfo": {"waveform": …}}` is exactly what a struct variant
-/// wrote, so patches saved before the split reopen unchanged, and it is what
-/// lets a node's whole implementation move into its own file without the enum
-/// having to know any of it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Editable settings whose persistent identity belongs to each node's codec.
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
     Constant(Constant),
     SlotIn(SlotIn),
@@ -390,23 +372,11 @@ pub enum NodeKind {
     ParamToCc(ParamToCc),
     CcIn(CcIn),
     DelayRead(DelayRead),
-    /// Anything the variants above cannot read, as it was saved. See
-    /// [`Unknown`].
-    ///
-    /// Untagged and last: serde tries it only after every named variant has
-    /// failed, and writes it back as the bare JSON it holds, so the saved form
-    /// is exactly what was read. It must stay the last variant — serde
-    /// requires untagged variants to follow the tagged ones.
-    #[serde(untagged)]
-    Unknown(Unknown),
 }
 
 /// Runs `$body` against whichever node the kind is carrying.
 ///
-/// The one place every variant is listed. Every delegating method below is one
-/// line through here, so adding a node means adding an arm here and nothing else
-/// in this file — and the exhaustiveness check still makes forgetting it a
-/// compile error rather than a silent no-op.
+/// The exhaustive match keeps node behavior in the node's own implementation.
 ///
 /// `NoteIn` carries nothing and so has nothing to bind; the arm makes one on the
 /// spot, which is free.
@@ -445,7 +415,6 @@ macro_rules! for_kind {
             NodeKind::ParamToCc($node) => $body,
             NodeKind::CcIn($node) => $body,
             NodeKind::DelayRead($node) => $body,
-            NodeKind::Unknown($node) => $body,
         }
     };
 }
@@ -460,9 +429,13 @@ impl NodeKind {
         for_kind!(self, node => node.input_ports())
     }
 
-    /// This kind's output sockets, in order. Empty for a sink node.
+    /// This kind's output sockets, in order.
     pub fn output_ports(&self) -> Vec<Port> {
         for_kind!(self, node => node.output_ports())
+    }
+
+    pub(crate) fn is_sink(&self) -> bool {
+        for_kind!(self, node => node.is_sink())
     }
 
     pub fn title(&self) -> String {
@@ -542,12 +515,7 @@ impl NodeKind {
     /// The title as the canvas shows it — see [`Node::ui_title`].
     #[cfg(feature = "ui")]
     pub fn ui_title(&self, cx: &widgets::NodeUi<'_>) -> String {
-        // `for_kind!` binds mutably, and this takes `&self`. One arm of its
-        // own is cheaper than a second macro.
-        match self {
-            NodeKind::Plugin(node) => node.ui_title(cx),
-            other => other.title(),
-        }
+        for_kind!(self, node => node.ui_title(cx))
     }
 
     /// This node's title-bar controls — see [`Node::title_controls`].
@@ -586,13 +554,11 @@ impl NodeKind {
     }
 
     /// Give this node another output.
-    #[cfg(feature = "ui")]
     pub fn add_output(&mut self) {
         for_kind!(self, node => node.add_output())
     }
 
     /// Take away output `port`, returning how many sockets went.
-    #[cfg(feature = "ui")]
     pub fn remove_output(&mut self, port: u8) -> u8 {
         for_kind!(self, node => node.remove_output(port))
     }
@@ -604,13 +570,11 @@ impl NodeKind {
     }
 
     /// Give this node another input group.
-    #[cfg(feature = "ui")]
     pub fn add_input(&mut self) {
         for_kind!(self, node => node.add_input())
     }
 
     /// Take away the input group at `port`, returning how many sockets went.
-    #[cfg(feature = "ui")]
     pub fn remove_input(&mut self, port: u8) -> u8 {
         for_kind!(self, node => node.remove_input(port))
     }
@@ -853,16 +817,112 @@ pub fn catalogue() -> Vec<(NodeGroup, &'static str, NodeKind)> {
     out
 }
 
-/// The rule every growable group follows, checked on all of them at once.
-///
-/// It is one rule about the canvas rather than one about any node, and the
-/// nodes are where it is actually spelled — so the place to state it is where
-/// the set of nodes is, and a node added without it fails here rather than in
-/// somebody's hands.
 #[cfg(all(test, feature = "ui"))]
 mod tests {
     use super::*;
-    use crate::port::Remove;
+    use crate::port::{PortType, Remove};
+
+    /// Outputless catalogue nodes run without a downstream reader.
+    #[test]
+    fn every_catalogue_sink_is_a_compilation_root() {
+        use std::collections::BTreeSet;
+        let mut kinds: Vec<_> = catalogue().into_iter().map(|(_, _, kind)| kind).collect();
+        let mut delays = crate::Graph::new();
+        for ty in [PortType::Param, PortType::STEREO] {
+            delays.add_delay(ty, [0.0; 2]);
+        }
+        kinds.extend(delays.nodes.into_iter().map(|node| node.kind));
+        let mut ports = PluginPorts::new(&[], &[2], false, 0).unwrap();
+        kinds.push(NodeKind::Plugin(Plugin {
+            ports: ports.clone(),
+        }));
+        ports.audio_out[0] = 0;
+        kinds.push(NodeKind::Plugin(Plugin { ports }));
+        kinds.push(NodeKind::Plugin(Plugin {
+            ports: PluginPorts::default(),
+        }));
+        let mut seen = BTreeSet::new();
+        for kind in kinds {
+            let id = match &kind {
+                NodeKind::Plugin(_) => Plugin::TYPE_ID,
+                _ => crate::encode_node_data(&kind).unwrap().type_uuid,
+            };
+            seen.insert(id);
+            if kind.output_ports().is_empty() {
+                assert!(kind.is_sink(), "{} has no execution root", kind.title());
+            } else if matches!(kind, NodeKind::Plugin(_)) {
+                assert!(!kind.is_sink());
+            }
+        }
+        let creatable = crate::builtin_node_types()
+            .iter()
+            .filter(|metadata| metadata.creatable)
+            .map(|metadata| metadata.type_uuid)
+            .chain([Plugin::TYPE_ID])
+            .collect();
+        assert_eq!(
+            seen, creatable,
+            "a registered node has no catalogue representative"
+        );
+    }
+
+    /// An empty selector cannot be saved or cause an upstream chain to run on its own.
+    #[test]
+    fn empty_selectors_are_neither_persistent_nor_roots() {
+        let switch = NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Select, [], false));
+        let param = NodeKind::KeyParam(KeyParam::new(KeyParamMode::Select, [], false));
+        assert!(switch.output_ports().is_empty());
+        assert!(!param.output_ports().is_empty());
+        for selector in [switch, param] {
+            assert!(!selector.is_sink());
+            assert!(crate::encode_node_data(&selector).is_err());
+        }
+    }
+
+    /// A changed sample rate can put a valid manual time below the current processing floor.
+    #[test]
+    fn viewing_delay_settings_preserves_their_saved_times() {
+        let mut midi = MidiDelay {
+            seconds: 60.0,
+            beats: Beats::new(1, 1),
+            sync: false,
+        };
+        let mut context = widgets::NodeUi {
+            node: 0,
+            delay_lines: &[],
+            plugin_name: None,
+            instance: None,
+            slot_count: 32,
+            bindings: &[],
+            live: &[],
+            inputs: &[],
+            poly_modulation: false,
+            quantum: 32,
+            resolution: 32,
+            sample_rate: 48_000.0,
+            instances: &[],
+            touched: &[],
+            learning: None,
+            actions: Vec::new(),
+        };
+        for (max_time, time) in [(0.01, 0.00001), (2.0, 2.0)] {
+            let mut read = DelayRead {
+                line: crate::DelayLineId::new(),
+                ty: PortType::STEREO,
+                max_time,
+                time,
+            };
+            egui::__run_test_ui(|ui| {
+                read.controls(ui, &mut context);
+                read.input_control(ui, 0, false, &mut context);
+                midi.input_control(ui, 1, false, &mut context);
+            });
+            assert_eq!(
+                (read.max_time, read.time, midi.seconds),
+                (max_time, time, 60.0)
+            );
+        }
+    }
 
     /// A group at its floor keeps its remove button, greyed. Dropping the
     /// button instead moves every other control on that row by its width, and
@@ -871,40 +931,28 @@ mod tests {
     /// used on it.
     #[test]
     fn a_group_at_its_floor_keeps_the_button_that_cannot_be_pressed() {
-        let mix = Mix {
-            channels: 2,
-            inputs: 1,
-            gains: vec![0.0],
-        };
+        let mix = Mix::new(2, vec![0.0]);
         assert_eq!(mix.input_ports()[0].remove, Remove::Held);
 
-        let switch = KeySwitch {
-            mode: KeySwitchMode::Select,
-            keys: vec![24],
-            mute_keys: true,
-        };
+        let switch = KeySwitch::new(KeySwitchMode::Select, vec![24], true);
         assert_eq!(switch.output_ports()[0].remove, Remove::Held);
 
-        let param = KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24],
-            values: vec![0.0],
-            mute_keys: true,
-        };
+        let param = KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24])
+                .into_iter()
+                .zip((vec![0.0]).into_iter().chain(std::iter::repeat(0.0))),
+            true,
+        );
         // Socket 0 is the notes input, which is not one of the group.
         assert_eq!(param.input_ports()[0].remove, Remove::None);
         assert_eq!(param.input_ports()[1].remove, Remove::Held);
 
-        let split = KeySplit { splits: Vec::new() };
+        let split = KeySplit::new(Vec::new());
         assert_eq!(split.output_ports()[0].remove, Remove::Held);
 
         let plugin = Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                ..PluginPorts::default()
-            },
+            ports: PluginPorts::new(&[], &[2], false, 0).unwrap(),
         };
         assert_eq!(plugin.output_ports()[0].remove, Remove::Held);
     }
@@ -913,18 +961,14 @@ mod tests {
     /// group rather than on the ones past the first.
     #[test]
     fn a_group_with_one_to_spare_offers_the_button_on_every_socket() {
-        let mix = Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, 0.0],
-        };
+        let mix = Mix::new(2, vec![0.0, 0.0]);
         let ports = mix.input_ports();
         // A mix input is a signal socket and the gain beside it; the button is
         // on the signal, which is the even one of each pair.
         assert_eq!(ports[0].remove, Remove::Offered);
         assert_eq!(ports[2].remove, Remove::Offered);
 
-        let split = KeySplit { splits: vec![60] };
+        let split = KeySplit::new(vec![60]);
         let ports = split.output_ports();
         assert_eq!(ports[0].remove, Remove::Offered);
         assert_eq!(ports[1].remove, Remove::Offered);

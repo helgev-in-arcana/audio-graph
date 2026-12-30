@@ -104,5 +104,6 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [],
 }

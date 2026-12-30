@@ -3,11 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, key_control};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// How many keys one node may swallow. Past this the node is a wall of rows,
 /// and a second mute reads better than a taller one.
-#[cfg(feature = "ui")]
 const MAX_KEYS: usize = 8;
 
 /// Takes named keys out of a note stream and passes the rest on: for keys that
@@ -20,9 +19,23 @@ const MAX_KEYS: usize = 8;
 /// The keys are a list on the node rather than a socket each: they name events
 /// rather than carry anything.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteMute {
     /// The keys taken out. Empty passes everything.
+    #[serde(rename = "keys")]
     pub keys: Vec<u8>,
+}
+
+crate::nodes::persistence::impl_codec!(NoteMute, |node: &NoteMute| {
+    super::persistence::row_count(node.keys.len(), 0, MAX_KEYS)?;
+    super::persistence::midi_values("key", node.keys.iter().copied(), 127)
+});
+
+impl NoteMute {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xf5ed9da2f42d4740bf949a6b311d83e1);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for NoteMute {
@@ -31,11 +44,11 @@ impl Node for NoteMute {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     fn note_passthrough(&self, port: u8) -> Option<u8> {

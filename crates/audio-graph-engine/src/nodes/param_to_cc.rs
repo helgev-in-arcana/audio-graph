@@ -4,7 +4,7 @@ use crate::compile::{CompileError, ParamCx};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Turns a parameter signal into control change events on a note stream.
 ///
@@ -21,10 +21,13 @@ use crate::port::{Port, PortType};
 /// The value is taken as `0..=1` and clamped. Scaling belongs upstream, in a
 /// Range Map, rather than in two more fields here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParamToCc {
     /// MIDI channel, `0..16`.
+    #[serde(rename = "channel")]
     pub channel: u8,
     /// Controller number, `0..128`.
+    #[serde(rename = "cc")]
     pub cc: u8,
 }
 
@@ -40,17 +43,32 @@ impl Default for ParamToCc {
 pub(crate) const VALUE_PORT: u8 = 0;
 pub(crate) const NOTES_PORT: u8 = 1;
 
+crate::nodes::persistence::impl_codec!(ParamToCc, |node: &ParamToCc| {
+    super::persistence::midi_values("channel", [node.channel], 15)?;
+    super::persistence::midi_values("controller", [node.cc], 127)
+});
+
+impl ParamToCc {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xda3a20437564413594882eab7df84903);
+
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for ParamToCc {
     fn title(&self) -> String {
         "Param → CC".into()
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::param("value"), Port::new("notes", PortType::Note)]
+        vec![
+            Port::param(PortKey::Fixed(0), "value"),
+            Port::new(PortKey::Fixed(1), "notes", PortType::Note),
+        ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     /// The stream this node adds to passes through it, so a chain of these
@@ -77,7 +95,7 @@ impl Node for ParamToCc {
         ui.horizontal(|ui| {
             ui.label("CC");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.cc).range(0..=127))
+                .add(super::widgets::bounded_drag(&mut self.cc, 0..=127))
                 .on_hover_text(match self.cc {
                     1 => "modulation wheel",
                     7 => "channel volume",
@@ -88,7 +106,7 @@ impl Node for ParamToCc {
                 .changed();
             ui.label("ch");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.channel).range(0..=15))
+                .add(super::widgets::bounded_drag(&mut self.channel, 0..=15))
                 .changed();
         });
         changed

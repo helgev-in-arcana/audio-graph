@@ -292,19 +292,8 @@ impl HostContext for Host {
 }
 
 fn fixture_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let name = format!(
-        "{}vst3_test_plugin{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let path = profile.join(name);
-    assert!(
-        path.is_file(),
-        "build vst3-test-plugin before running its native contract tests"
-    );
-    path
+    use plugin_test_support::{VST3, library};
+    library(VST3)
 }
 
 /// Only the owning thread can reuse an initialized binary; release permits a new owner.

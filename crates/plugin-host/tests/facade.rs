@@ -21,42 +21,9 @@ impl HostContext for TestHost {
     fn request_restart(&self, _reason: RestartReason) {}
 }
 
-/// Locates the built CLAP test fixture and copies it under a `.clap` name.
-///
-/// The facade infers the format from the extension and cargo's artefact is
-/// named `.dll`, so it is copied rather than renamed: the original belongs to
-/// cargo and the next build would replace it anyway.
-///
-/// Panics when the fixture is missing rather than skipping, because a skip
-/// would make a green run mean nothing.
 fn fixture_as_clap() -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary has a path");
-    let build_dir = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("the test binary is two levels below the build directory");
-    let source = [
-        "clap_test_plugin.dll",
-        "libclap_test_plugin.so",
-        "libclap_test_plugin.dylib",
-    ]
-    .iter()
-    .map(|n| build_dir.join(n))
-    .find(|p| p.is_file())
-    .unwrap_or_else(|| {
-        panic!(
-            "clap-test-plugin is not in {}.\n\
-             Run `cargo build --workspace` before `cargo test --workspace`: \
-             cargo does not build another package's cdylib on its own.",
-            build_dir.display()
-        )
-    });
-
-    // A distinct name per test binary, so two of them cannot copy over each
-    // other's file while the other has it loaded.
-    let target = build_dir.join("facade-fixture.clap");
-    std::fs::copy(&source, &target).expect("the fixture can be copied");
-    target
+    use plugin_test_support::{CLAP, copy_as};
+    copy_as(CLAP, "facade-fixture.clap")
 }
 
 #[test]

@@ -6,11 +6,19 @@
 //! says to the host while blocks are going through it.
 
 mod harness;
+mod support;
 
 use harness::{BOUNCE, Block, Daw, LIVE, fixture_as_clap, fixture_state, fx_layout};
 use nice_plug::midi::{Channel, Key, VoiceID};
 
 use audio_graph_plugin::{Wrapper, WrapperKind};
+use support::{connect, retain_children};
+
+fn child(shared: &audio_graph_plugin::Shared) -> (audio_graph_engine::NodeId, usize) {
+    let children = shared.child_instances();
+    assert_eq!(children.len(), 1);
+    (children[0].0, children[0].1.index as usize)
+}
 
 /// The latency the fixture is asked to claim. Any number a plugin might
 /// plausibly want; nothing here depends on which.
@@ -34,6 +42,41 @@ fn playing(name: &str) -> Wrapper {
     wrapper
 }
 
+/// A saved main input is silent on an instrument and its sidechain stays on bus one.
+#[test]
+fn saved_input_buses_keep_their_roles_across_wrappers() {
+    let _thread = plugin_host::init_thread().unwrap();
+    for (bus, fx_peak, instrument_peak) in [(0, 0.25, 0.0), (1, 0.75, 0.75)] {
+        let mut document = audio_graph_plugin::Document::new();
+        document
+            .edit_graph(|graph| {
+                for node in &mut graph.nodes {
+                    if let audio_graph_engine::NodeKind::AudioIn(input) = &mut node.kind {
+                        input.bus = bus;
+                    }
+                }
+            })
+            .unwrap();
+        let saved = document.encode().unwrap();
+        for (kind, expected) in [
+            (WrapperKind::Effect, fx_peak),
+            (WrapperKind::Instrument, instrument_peak),
+        ] {
+            let mut layout = fx_layout();
+            if kind == WrapperKind::Instrument {
+                layout.main_input_channels = None;
+            }
+            let mut wrapper = Wrapper::default();
+            wrapper.wrapper_params().state.replace(saved.clone());
+            wrapper.activate(kind, &layout, &LIVE).unwrap();
+            let mut block = Block::silent(64);
+            block.fill(0.25).fill_sidechain(0.75);
+            block.process(&mut wrapper, &mut Daw::playing());
+            assert_eq!(block.peak(), expected, "{kind:?} bus {bus}");
+        }
+    }
+}
+
 /// Main-thread refresh preserves running notes for labels, and rebuilds routing and slots for structural changes.
 #[test]
 fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
@@ -41,29 +84,26 @@ fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
     use audio_graph_engine::NodeKind;
     use plugin_host::ParamId;
     let mut wrapper = playing("metadata-refresh");
-    {
-        let mut patch = wrapper.shared().patch();
-        let (plugin, note_port) = patch
-            .graph
-            .nodes
-            .iter()
-            .find_map(|node| {
-                if let NodeKind::Plugin(plugin) = &node.kind {
-                    Some((node.id, plugin.ports.audio_in.len() as u8))
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        let notes = patch.graph.add(NodeKind::NoteIn, [0.0; 2]);
-        patch.graph.connect(notes, 0, plugin, note_port);
-    }
+    let (node, instance) = child(wrapper.shared());
     wrapper
         .shared()
-        .main()
-        .host
-        .bind_slot(0, 0, ParamId(1))
+        .edit_graph_data(|graph| {
+            let (plugin, note_port) = graph
+                .nodes
+                .iter()
+                .find_map(|node| {
+                    if let NodeKind::Plugin(plugin) = &node.kind {
+                        Some((node.id, plugin.ports.input_count()))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+            connect(graph, notes, 0, plugin, note_port);
+        })
         .unwrap();
+    wrapper.shared().bind_slot(node, 0, ParamId(1)).unwrap();
     wrapper.shared().publish_graph();
     wrapper.shared().rebind().unwrap();
     let mut daw = Daw::playing();
@@ -81,13 +121,16 @@ fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
             .shared()
             .main()
             .host
-            .set_sub_param(0, ParamId(5), value)
+            .set_sub_param(instance, ParamId(5), value)
             .unwrap();
         Block::silent(64).process(wrapper, daw);
         wrapper.tick();
     };
     ask(&mut wrapper, &mut daw, 8.0);
-    assert_eq!(wrapper.shared().main().host.params(0)[0].name, "Level");
+    assert_eq!(
+        wrapper.shared().main().host.params(instance)[0].name,
+        "Level"
+    );
     let mut held = Block::silent(64);
     held.process(&mut wrapper, &mut daw);
     assert_eq!(
@@ -96,12 +139,13 @@ fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
         "renaming cannot deactivate the native voice"
     );
     ask(&mut wrapper, &mut daw, 7.0);
-    assert_eq!(wrapper.shared().main().host.params(0)[0].max, 4.0);
+    assert_eq!(wrapper.shared().main().host.params(instance)[0].max, 4.0);
     assert!(wrapper.shared().main().host.slots().resolved(0).is_none());
     let patch = wrapper.shared().patch();
     assert!(patch.compile_error.is_none(), "{:?}", patch.compile_error);
     let ports = patch
-        .graph
+        .graph()
+        .unwrap()
         .nodes
         .iter()
         .find_map(|node| {
@@ -112,7 +156,7 @@ fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
             }
         })
         .unwrap();
-    assert_eq!(ports.audio_in[0], 1);
+    assert_eq!(ports.audio_in[0].channels, 1);
     assert_eq!(ports.audio_out[0], 1);
     drop(patch);
     let mut block = Block::silent(64);
@@ -135,27 +179,27 @@ fn metadata_changes_reach_graph_ports_and_parameter_bindings() {
         .shared()
         .main()
         .host
-        .set_sub_param(0, ParamId(5), 8.0)
+        .set_sub_param(instance, ParamId(5), 8.0)
         .unwrap();
     wrapper.tick();
     assert!(wrapper.shared().patch().compile_error.is_none());
     block.process(&mut wrapper, &mut daw);
     wrapper
         .shared()
-        .load_sub_state(0, &fixture_state(0.0))
+        .load_sub_state(node, &fixture_state(0.0))
         .unwrap();
     assert_eq!(
         wrapper
             .shared()
             .main()
             .host
-            .io_layout(0)
+            .io_layout(instance)
             .main_input_channels(),
         2
     );
     assert!(wrapper.shared().main().host.slots().resolved(0).is_some());
-    assert!(wrapper.shared().patch().graph.nodes.iter().any(
-        |node| matches!(&node.kind, NodeKind::Plugin(plugin) if plugin.ports.audio_in[0] == 2)
+    assert!(wrapper.shared().graph().nodes.iter().any(
+        |node| matches!(&node.kind, NodeKind::Plugin(plugin) if plugin.ports.audio_in[0].channels == 2)
     ));
     block.process(&mut wrapper, &mut daw);
 }
@@ -205,9 +249,7 @@ fn a_bounce_renders_the_audio_and_gives_it_back_afterwards() {
 #[test]
 fn changing_parameter_bindings_keeps_each_block_consistent() {
     let _thread = plugin_host::init_thread().unwrap();
-    use audio_graph_engine::{
-        AudioIn, AudioOut, Constant, Graph, NodeKind, ParamPort, Plugin, PluginPorts,
-    };
+    use audio_graph_engine::{AudioIn, AudioOut, Constant, NodeKind, Plugin, PluginPorts};
     use std::sync::{
         Arc, Barrier,
         atomic::{AtomicBool, Ordering},
@@ -215,11 +257,13 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
 
     let mut wrapper = playing("audio-path-configurations");
     let shared = wrapper.shared().clone();
-    let layout = shared.main().host.io_layout(0);
+    let (plugin, instance) = child(&shared);
+    let layout = shared.main().host.io_layout(instance);
     let graphs: Vec<_> = [false, true]
         .into_iter()
         .map(|reverse| {
-            let mut graph = Graph::new();
+            let mut graph = shared.graph();
+            retain_children(&mut graph);
             let input = graph.add(
                 NodeKind::AudioIn(AudioIn {
                     bus: 0,
@@ -234,28 +278,26 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
                 }),
                 [0.0, 0.0],
             );
-            let mut ports = PluginPorts::from_layout(&layout, 0);
-            let first_parameter = ports.audio_in.len() + usize::from(ports.accepts_notes);
+            let mut ports = PluginPorts::from_layout(&layout, 0).unwrap();
+            let first_parameter = ports.input_count() + usize::from(ports.accepts_notes);
             let ids = if reverse { [1, 0] } else { [0, 1] };
-            ports.params = ids
-                .iter()
-                .map(|&id| ParamPort {
-                    id,
-                    name: id.to_string(),
-                })
-                .collect();
-            let plugin = graph.add(NodeKind::Plugin(Plugin { instance: 0, ports }), [0.0, 0.0]);
-            graph.connect(input, 0, plugin, 0);
-            graph.connect(plugin, 0, output, 0);
+            for id in ids {
+                assert!(ports.add_param(id, id.to_string()));
+            }
+            graph.node_mut(plugin).unwrap().kind = NodeKind::Plugin(Plugin { ports });
+            connect(&mut graph, input, 0, plugin, 0);
+            connect(&mut graph, plugin, 0, output, 0);
             for (index, id) in ids.into_iter().enumerate() {
                 let value = if id == 0 { 0.75 } else { 0.25 };
                 let constant = graph.add(NodeKind::Constant(Constant { value }), [0.0, 0.0]);
-                graph.connect(constant, 0, plugin, (first_parameter + index) as u8);
+                connect(&mut graph, constant, 0, plugin, first_parameter + index);
             }
             graph
         })
         .collect();
-    shared.patch().graph = graphs[0].clone();
+    shared
+        .edit_graph_data(|graph| *graph = graphs[0].clone())
+        .unwrap();
     shared.publish_graph();
     let mut initial = Block::silent(32);
     initial.fill(0.5).process(&mut wrapper, &mut Daw::playing());
@@ -288,7 +330,9 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
     };
     start.wait();
     for index in 0..500 {
-        shared.patch().graph = graphs[index % 2].clone();
+        shared
+            .edit_graph_data(|graph| *graph = graphs[index % 2].clone())
+            .unwrap();
         shared.publish_graph();
         std::thread::yield_now();
     }
@@ -302,11 +346,13 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
 #[test]
 fn a_failed_configuration_is_silent_and_can_be_rebuilt() {
     let _thread = plugin_host::init_thread().unwrap();
-    use audio_graph_engine::{AudioIn, AudioOut, Graph, NodeKind, Plugin, PluginPorts};
+    use audio_graph_engine::{AudioIn, AudioOut, NodeKind, Plugin, PluginPorts};
     let mut wrapper = playing("audio-path-failed-configuration");
     let shared = wrapper.shared().clone();
-    let original = shared.patch().graph.clone();
-    let mut mono = Graph::new();
+    let original = shared.graph();
+    let (plugin, _) = child(&shared);
+    let mut mono = original.clone();
+    retain_children(&mut mono);
     let input = mono.add(
         NodeKind::AudioIn(AudioIn {
             bus: 0,
@@ -314,17 +360,9 @@ fn a_failed_configuration_is_silent_and_can_be_rebuilt() {
         }),
         [0.0, 0.0],
     );
-    let plugin = mono.add(
-        NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_in: vec![2],
-                audio_out: vec![1],
-                ..Default::default()
-            },
-        }),
-        [0.0, 0.0],
-    );
+    mono.node_mut(plugin).unwrap().kind = NodeKind::Plugin(Plugin {
+        ports: PluginPorts::new(&[2], &[1], false, 0).unwrap(),
+    });
     let output = mono.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -332,9 +370,9 @@ fn a_failed_configuration_is_silent_and_can_be_rebuilt() {
         }),
         [0.0, 0.0],
     );
-    mono.connect(input, 0, plugin, 0);
-    mono.connect(plugin, 0, output, 0);
-    shared.patch().graph = mono;
+    connect(&mut mono, input, 0, plugin, 0);
+    connect(&mut mono, plugin, 0, output, 0);
+    shared.edit_graph_data(|graph| *graph = mono).unwrap();
     assert!(shared.rebind().is_err());
     assert!(
         shared.patch().compile_error.is_none(),
@@ -345,7 +383,7 @@ fn a_failed_configuration_is_silent_and_can_be_rebuilt() {
     let mut daw = Daw::playing();
     block.fill(0.5).process(&mut wrapper, &mut daw);
     assert_eq!(block.peak(), 0.0);
-    shared.patch().graph = original;
+    shared.edit_graph_data(|graph| *graph = original).unwrap();
     shared.publish_graph();
     assert!(shared.has_processors());
     block.fill(0.5).process(&mut wrapper, &mut daw);
@@ -406,13 +444,13 @@ fn a_latency_that_appears_mid_session_reaches_the_daw() {
     );
 
     // The user picks a plugin, and it comes with lookahead.
-    wrapper
+    let node = wrapper
         .shared()
         .load(&fixture_as_clap("audio-path-latency"))
         .expect("the fixture loads");
     wrapper
         .shared()
-        .load_sub_state(0, &fixture_state(f64::from(LATENCY)))
+        .load_sub_state(node, &fixture_state(f64::from(LATENCY)))
         .expect("the fixture takes its state");
     wrapper.shared().adopt_default_patch();
 

@@ -1,0 +1,280 @@
+use audio_graph_engine::{Graph, NodeId, NodeKind, Plugin, encode_node_data};
+use serde_json::{Value, json};
+
+pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), String> {
+    use plugin_host::SubPluginMain;
+    let (class, plugin) = crate::render::load(
+        std::path::Path::new(path),
+        None,
+        std::sync::Arc::new(crate::host::CliHost::new()),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((
+        reference(&class, path),
+        audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0)?,
+    ))
+}
+
+pub fn reference(class: &plugin_host::ClassInfo, path: &str) -> Value {
+    json!({
+        "format": class.format.tag(),
+        "plugin_id": class.id,
+        "path_hint": path,
+        "display_name": class.name,
+    })
+}
+
+pub fn connect_at(
+    graph: &mut Graph,
+    from: NodeId,
+    output: usize,
+    to: NodeId,
+    input: usize,
+) -> bool {
+    let output = graph
+        .node(from)
+        .and_then(|node| node.kind.output_ports().get(output).map(|port| port.key));
+    let input = graph
+        .node(to)
+        .and_then(|node| node.kind.input_ports().get(input).map(|port| port.key));
+    match (output, input) {
+        (Some(output), Some(input)) => graph.connect(from, output, to, input),
+        _ => false,
+    }
+}
+
+pub fn connect_to_bus(
+    graph: &mut Graph,
+    from: NodeId,
+    output: usize,
+    to: NodeId,
+    bus: u16,
+) -> bool {
+    let source = graph
+        .node(from)
+        .and_then(|node| node.kind.output_ports().get(output).map(|port| port.key));
+    let target = graph.node(to).and_then(|node| match &node.kind {
+        NodeKind::Plugin(plugin) => plugin
+            .ports
+            .audio_in
+            .iter()
+            .find(|row| row.bus == bus && row.available && row.channels > 0)
+            .map(|row| audio_graph_engine::PortKey::row(row.id, 0)),
+        _ => None,
+    });
+    match (source, target) {
+        (Some(source), Some(target)) => graph.connect(from, source, to, target),
+        _ => false,
+    }
+}
+
+pub fn replace_graph(
+    document: &mut Value,
+    graph: &Graph,
+    children: &[(NodeId, Value)],
+) -> Result<(), String> {
+    if document["version"] != 2 {
+        return Err("the diagnostic writer requires an AudioGraph version 2 document".into());
+    }
+    graph.validate()?;
+    let mut nodes = Vec::new();
+    for node in &graph.nodes {
+        let (type_uuid, data_version, data) = match &node.kind {
+            NodeKind::Plugin(plugin) => {
+                let reference = children
+                    .iter()
+                    .find(|(id, _)| *id == node.id)
+                    .map(|(_, reference)| reference)
+                    .ok_or_else(|| format!("plugin node {} has no saved reference", node.id))?;
+                (
+                    Plugin::TYPE_ID,
+                    1,
+                    json!({
+                        "reference": reference,
+                        "state": null,
+                        "ports": plugin.ports,
+                    }),
+                )
+            }
+            kind => {
+                let saved = encode_node_data(kind).map_err(|e| e.to_string())?;
+                (saved.type_uuid, saved.data_version, saved.data)
+            }
+        };
+        nodes.push(json!({
+            "id": node.uuid,
+            "pos": node.pos,
+            "always_on": node.always_on,
+            "type_uuid": type_uuid,
+            "data_version": data_version,
+            "data": data,
+        }));
+    }
+    let endpoint = |end: audio_graph_engine::Endpoint| {
+        let node = graph
+            .node(end.node)
+            .ok_or("link refers to a missing node")?;
+        Ok::<_, String>(json!({"node": node.uuid, "port": end.port}))
+    };
+    let mut links = Vec::with_capacity(graph.links.len());
+    for link in &graph.links {
+        links.push(json!({"from": endpoint(link.from)?, "to": endpoint(link.to)?}));
+    }
+    document["graph"] = json!({
+        "nodes": nodes,
+        "links": links,
+    });
+    document["slots"] = json!(
+        (0..32)
+            .map(|_| json!({"name":null,"binding":null}))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+pub fn replace_single_plugin(
+    document: &mut Value,
+    graph: &Graph,
+    reference: Value,
+) -> Result<(), String> {
+    let mut plugins = graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, NodeKind::Plugin(_)));
+    let id = plugins
+        .next()
+        .ok_or("the diagnostic graph has no plugin")?
+        .id;
+    if plugins.next().is_some() {
+        return Err("the diagnostic graph has more than one plugin".into());
+    }
+    replace_graph(document, graph, &[(id, reference)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_graph_engine::{AudioIn, AudioOut};
+    use plugin_host::{Format, SubPluginMain};
+    use std::sync::Arc;
+
+    fn block(plugin: &mut plugin_host::Plugin, level: f32) -> Vec<f32> {
+        use plugin_host::{
+            AudioBuffers, AudioConfig, AuxBuses, BufferLayout, EventSink, ProcessStatus,
+            SubPluginProcessor, TimeContext,
+        };
+        let config = AudioConfig {
+            sample_rate: 48_000.0,
+            max_block_size: 64,
+            input_channels: 2,
+            output_channels: 2,
+            aux_inputs: AuxBuses::new(&[2]),
+            offline: true,
+            ..Default::default()
+        };
+        let mut processor = plugin.activate(config).unwrap();
+        let mut input = vec![0.0; 256];
+        input[..128].fill(level);
+        let mut output = vec![0.0; 128];
+        let mut buffers = AudioBuffers::new(&input, &mut output, 4, 2, 64, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        assert_ne!(
+            processor.process(
+                &mut buffers,
+                &[],
+                &TimeContext::default(),
+                &mut EventSink::with_capacity(64)
+            ),
+            ProcessStatus::Error
+        );
+        processor.deactivate();
+        plugin.tick();
+        output
+    }
+
+    /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
+    #[test]
+    fn the_reference_writer_loads_and_plays_through_both_formats() {
+        use plugin_test_support::{CLAP, WRAPPER, copy_as};
+        let _thread = plugin_host::init_thread().unwrap();
+        let child = copy_as(
+            CLAP,
+            format!("cli-contract-child-{}.clap", std::process::id()),
+        );
+        let (reference, ports) = describe(child.to_str().unwrap()).unwrap();
+        for format in [Format::Clap, Format::Vst3] {
+            let path = copy_as(
+                WRAPPER,
+                format!(
+                    "cli-contract-wrapper-{}.{}",
+                    std::process::id(),
+                    format.extension()
+                ),
+            );
+            let class = plugin_host::scan_module(&path)
+                .unwrap()
+                .into_iter()
+                .find(|class| !class.is_instrument)
+                .unwrap();
+            let (_, mut wrapper) = crate::render::load(
+                &path,
+                Some(&class.id),
+                Arc::new(crate::host::CliHost::new()),
+            )
+            .unwrap();
+            block(&mut wrapper, 0.0);
+            let baseline = wrapper.save_state().unwrap();
+            let mut document: Value =
+                serde_json::from_str(&crate::read_wrapper_state(&baseline).unwrap()).unwrap();
+            let mut graph = Graph::new();
+            let input = graph.add(
+                NodeKind::AudioIn(AudioIn {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [0.0; 2],
+            );
+            let child_node = graph.add(
+                NodeKind::Plugin(Plugin {
+                    ports: ports.clone(),
+                }),
+                [1.0; 2],
+            );
+            let output = graph.add(
+                NodeKind::AudioOut(AudioOut {
+                    bus: 0,
+                    channels: 2,
+                }),
+                [2.0; 2],
+            );
+            assert!(connect_at(&mut graph, input, 0, child_node, 0));
+            assert!(connect_at(&mut graph, child_node, 0, output, 0));
+            replace_graph(&mut document, &graph, &[(child_node, reference.clone())]).unwrap();
+            let mut bound = document.clone();
+            bound["slots"][0]["binding"] = json!({
+                "node_id": graph.node(child_node).unwrap().uuid,
+                "identity": {
+                    "format": reference["format"],
+                    "plugin_id": reference["plugin_id"],
+                },
+                "param_id": 0,
+                "param_name": "Gain",
+            });
+            let injected = crate::inject_graph(&bound.to_string(), 1.0).unwrap();
+            let injected: Value = serde_json::from_str(&injected).unwrap();
+            assert_eq!(
+                injected["graph"]["nodes"][1]["data"]["reference"],
+                reference
+            );
+            bound["slots"][0]["binding"]["identity"]["plugin_id"] = "different".into();
+            assert!(crate::inject_graph(&bound.to_string(), 1.0).is_err());
+            let state = crate::edit_wrapper_state(&baseline, &document.to_string()).unwrap();
+            wrapper.load_state(&state).unwrap();
+            let output = block(&mut wrapper, 0.25);
+            assert!(
+                output.iter().all(|sample| (*sample - 0.25).abs() < 1e-6),
+                "{format}"
+            );
+        }
+    }
+}

@@ -4,7 +4,7 @@ use crate::compile::{CompileError, ParamCx};
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
 use crate::nodes::{Node, NoteTremolo, TremoloKeys};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Cuts a note stream into repeated notes while a key switch says so: each
 /// held note struck again on every step, and let go for the cut part of it.
@@ -19,12 +19,23 @@ use crate::port::{Port, PortType};
 /// hears one note played again rather than a stream of new ones, and the DAW
 /// hears the note end once, after the last of them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MidiTremolo {
-    #[serde(flatten)]
+    #[serde(rename = "keys")]
     pub keys: TremoloKeys,
     /// Whether the keys that steer are taken out of the stream on the way
     /// out, as a router's are, and for a router's reason.
+    #[serde(rename = "mute_keys")]
     pub mute_keys: bool,
+}
+
+crate::nodes::persistence::impl_codec!(MidiTremolo, |node: &MidiTremolo| { node.keys.validate() });
+
+impl MidiTremolo {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xd180c2d9b6784b33a7d2774ea147b9ee);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for MidiTremolo {
@@ -33,11 +44,11 @@ impl Node for MidiTremolo {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

@@ -1,3 +1,4 @@
+use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -6,8 +7,8 @@ use std::thread::{self, ThreadId};
 
 use super::{BlockContext, Engine, ParamEvalContext};
 use crate::ir::{CustomParam, Operand, ParamBindings, ParamKernel, Program};
-use crate::nodes::{KeyParam, KeyParamMode, ParamPort, Plugin, PluginPorts, SlotIn};
-use crate::{Graph, NodeKind, ProgramPublisher, compile};
+use crate::nodes::{KeyParam, KeyParamMode, Plugin, SlotIn};
+use crate::{Graph, NodeKind, ProgramPublisher};
 use plugin_host::{Event, NoteEvent};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,33 +93,36 @@ fn program() -> Program {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Toggle,
-            keys: vec![24, 25, 26],
-            values: vec![0.2, 0.8, 0.4],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Toggle,
+            (vec![24, 25, 26]).into_iter().zip(
+                (vec![0.2, 0.8, 0.4])
+                    .into_iter()
+                    .chain(std::iter::repeat(0.0)),
+            ),
+            true,
+        )),
         [0.0; 2],
     );
-    graph.connect(notes, 0, key, 0);
+    graph.connect_at(notes, 0, key, 0);
     for slot in 0..3 {
         let input = graph.add(NodeKind::SlotIn(SlotIn { slot }), [0.0; 2]);
-        graph.connect(input, 0, key, slot as u8 + 1);
+        graph.connect_at(input, 0, key, slot as u8 + 1);
     }
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 0,
-                    name: String::new(),
-                }],
-                ..Default::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                vec![(0, String::new())],
+                0,
+            ),
         }),
         [0.0; 2],
     );
-    graph.connect(key, 0, sink, 0);
+    graph.connect_at(key, 0, sink, 0);
     compile(&graph, 3).unwrap()
 }
 
@@ -362,9 +366,9 @@ fn audio_note_program_with_pairs(pairs: usize) -> Program {
             }),
             [0.0; 2],
         );
-        graph.connect(audio, 0, cut, 0);
-        graph.connect(notes, 0, delay, 0);
-        graph.connect(delay, 0, cut, 1);
+        graph.connect_at(audio, 0, cut, 0);
+        graph.connect_at(notes, 0, delay, 0);
+        graph.connect_at(delay, 0, cut, 1);
         audio = cut;
         notes = delay;
     }
@@ -375,7 +379,7 @@ fn audio_note_program_with_pairs(pairs: usize) -> Program {
         }),
         [0.0; 2],
     );
-    graph.connect(audio, 0, out, 0);
+    graph.connect_at(audio, 0, out, 0);
     compile(&graph, 0).unwrap()
 }
 

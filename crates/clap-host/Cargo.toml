@@ -13,4 +13,6 @@ clap-sys.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+clap-test-plugin.workspace = true
+plugin-test-support.workspace = true
 plugin-host-api.workspace = true

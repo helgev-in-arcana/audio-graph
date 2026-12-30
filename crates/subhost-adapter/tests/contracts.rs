@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use plugin_host::{ParamId, RestartReason};
-use subhost_adapter::{InstanceState, SubHost, SubHostConfig, SubHostState, SubPluginRef};
+use subhost_adapter::{SubHost, SubHostConfig};
 
 struct Host;
 
@@ -56,138 +56,70 @@ fn host() -> SubHost {
     )
 }
 
-/// Offers no path beyond the saved one.
-fn nowhere(_: &plugin_host::PluginRef) -> Vec<PathBuf> {
-    Vec::new()
-}
-
 fn fixture(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let build = exe.parent().unwrap().parent().unwrap();
-    let source = build.join(format!(
-        "{}clap_test_plugin{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
-    let directory = build.join("adapter-contracts").join(name);
+    use plugin_test_support::{CLAP, library};
+    let source = library(CLAP);
+    let directory = source.with_file_name("adapter-contracts").join(name);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("fixture.clap");
-    std::fs::copy(source, &path).expect("build clap-test-plugin before running contract tests");
+    std::fs::copy(source, &path).expect("copy the CLAP fixture");
     path
 }
 
-/// Where else a saved plugin may be is the caller's to say: with nothing
-/// offered, one that moved stays unloaded rather than every module in its
-/// folder being opened to ask; offered its new path, it loads from there.
+/// Native snapshots report failure to their caller without inventing a replacement state.
 #[test]
-fn restore_finds_a_moved_plugin_where_the_caller_says() {
-    let _thread = plugin_host::init_thread().unwrap();
-    let path = fixture("relocation");
-    let mut host = host();
-    host.load(0, &path, None).unwrap();
-    let mut saved = host.save_state();
-    saved.instances[0].reference.path_hint = path.with_extension("missing").display().to_string();
-    assert_eq!(host.load_state(&saved, nowhere).len(), 1);
-    assert!(!host.is_loaded(0));
-    assert!(host.load_state(&saved, |_| vec![path.clone()]).is_empty());
-    assert!(host.is_loaded(0));
-}
-
-/// An instance that could not be loaded when the project opened comes back,
-/// state and all, once the caller knows where its plugin is.
-#[test]
-fn a_later_retry_brings_a_missing_instance_back() {
-    let _thread = plugin_host::init_thread().unwrap();
-    let path = fixture("later-scan");
-    let mut host = host();
-    host.load(0, &path, None).unwrap();
-    let mut saved = host.save_state();
-    saved.instances[0].reference.path_hint = path.with_extension("missing").display().to_string();
-    host.load_state(&saved, nowhere);
-    assert!(!host.is_loaded(0));
-    assert_eq!(host.retry_unloaded(nowhere), 0, "nothing new to go on");
-
-    let found = |_: &plugin_host::PluginRef| vec![path.clone()];
-    assert_eq!(host.retry_unloaded(found), 1);
-    assert!(host.is_loaded(0));
-    assert_eq!(
-        host.reference(0).unwrap().path_hint,
-        path.display().to_string(),
-        "and is saved at where it was found"
-    );
-    assert_eq!(
-        host.retry_unloaded(found),
-        0,
-        "a loaded instance is left alone"
-    );
-}
-
-/// Missing and out-of-range entries survive saves and reserve their document identities.
-#[test]
-fn unavailable_instances_survive_until_explicitly_removed() {
-    let mut host = host();
-    let saved = SubHostState {
-        slots: vec![],
-        instances: [0, usize::MAX]
-            .map(|instance| InstanceState {
-                instance,
-                reference: SubPluginRef {
-                    format: "unavailable-format".into(),
-                    plugin_id: "missing".into(),
-                    display_name: "Unavailable".into(),
-                    path_hint: "missing".into(),
-                },
-                state: Some("AQID".into()),
-            })
-            .into(),
-    };
-    assert_eq!(host.load_state(&saved, nowhere).len(), 2);
-    assert_eq!(host.save_state().instances, saved.instances);
-    assert_eq!(host.free_instance(), Some(1));
-    assert_eq!(host.reference(0).unwrap().display_name, "Unavailable");
-    host.unload(0);
-    assert_eq!(host.free_instance(), Some(0));
-    assert_eq!(host.save_state().instances, saved.instances[1..]);
-    host.unload_all();
-    assert!(host.save_state().instances.is_empty());
-}
-
-/// A rejected blob cannot be replaced by the default state of a newly created native plugin.
-#[test]
-fn failed_native_restoration_keeps_the_original_blob() {
-    let _thread = plugin_host::init_thread().unwrap();
-    let path = fixture("rejected-state");
-    let mut host = host();
-    host.load(0, &path, None).unwrap();
-    host.bind_slot(0, 0, ParamId(0)).unwrap();
-    let mut saved = host.save_state();
-    saved.instances[0].state = Some("AQID".into());
-    assert_eq!(host.load_state(&saved, nowhere).len(), 1);
-    assert!(!host.is_loaded(0));
-    assert_eq!(host.save_state(), saved);
-    assert!(host.slots().resolved(0).is_none());
-    host.load(0, &path, None).unwrap();
-    assert!(host.is_loaded(0));
-    assert!(host.slots().resolved(0).is_some());
-    assert_ne!(
-        host.save_state().instances[0].state,
-        saved.instances[0].state
-    );
-}
-
-/// Native save failures preserve the last successful snapshot and can recover on a later save.
-#[test]
-fn failed_saves_keep_the_last_successful_blob() {
+fn native_state_capture_is_fallible_and_retryable() {
     let _thread = plugin_host::init_thread().unwrap();
     let path = fixture("failed-save");
     let mut host = host();
     host.load(0, &path, None).unwrap();
     host.set_sub_param(0, ParamId(0), 0.5).unwrap();
-    let good = host.save_state();
+    let good = host.save_instance_state(0).unwrap();
     host.set_sub_param(0, ParamId(0), 1.5).unwrap();
     host.set_sub_param(0, ParamId(5), 13.0).unwrap();
-    assert_eq!(host.save_state(), good);
-    assert_ne!(host.save_state(), good);
+    assert!(host.save_instance_state(0).is_err());
+    assert_ne!(host.save_instance_state(0).unwrap(), good);
+    assert!(host.load_sub_state(0, &[1, 2, 3]).is_err());
+    host.load_sub_state(0, &good).unwrap();
+    assert_eq!(host.save_instance_state(0).unwrap(), good);
+    host.unload(0);
+    assert!(host.save_instance_state(0).is_err());
+    assert!(host.reference(0).is_none());
+}
+
+/// A rejected replacement restores its exact native occupant and cannot roll back a different host or generation.
+#[test]
+fn replacement_rollback_is_bound_to_the_installed_lifetime() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("replacement-generations");
+    let mut owner = host();
+    let mut other = host();
+    owner.load(0, &path, None).unwrap();
+    other.load(0, &path, None).unwrap();
+    let original = owner.source(0).unwrap();
+    let unrelated = other.source(0).unwrap();
+    owner.set_sub_param(0, ParamId(0), 1.75).unwrap();
+    owner.bind_slot(0, 0, ParamId(0)).unwrap();
+    let state = owner.save_instance_state(0).unwrap();
+    let (replacement, ()) = owner
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    assert_eq!(owner.source(0), Some(replacement.installed()));
+    assert_ne!(owner.source(0), Some(original));
+    let replacement = replacement.rollback(&mut other).expect_err("foreign token");
+    assert_eq!(other.source(0), Some(unrelated));
+    assert!(replacement.rollback(&mut owner).is_ok());
+    assert_eq!(owner.source(0), Some(original));
+    assert_eq!(owner.save_instance_state(0).unwrap(), state);
+    assert_eq!(owner.slots().resolved(0).unwrap().id, ParamId(0));
+
+    let (stale, ()) = owner
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    owner.load(0, &path, None).unwrap();
+    let latest = owner.source(0).unwrap();
+    assert!(stale.rollback(&mut owner).is_err());
+    assert_eq!(owner.source(0), Some(latest));
 }
 
 /// Invalid preparation is rejected before native activation and remains retryable.
@@ -261,14 +193,20 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
     use std::sync::Mutex;
     use subhost_adapter::{InstanceEventSink, InstanceId, SubHostContext};
     #[derive(Default)]
-    struct Recording(Mutex<Vec<(InstanceId, ParamId, f64)>>);
+    struct Recording {
+        edits: Mutex<Vec<(InstanceId, ParamId, f64)>>,
+        changes: Mutex<Vec<InstanceId>>,
+    }
     impl SubHostContext for Recording {
         fn host_name(&self) -> &str {
             "source test"
         }
         fn request_restart(&self, _: InstanceId, _: RestartReason) {}
         fn param_edited(&self, source: InstanceId, id: ParamId, value: f64) {
-            self.0.lock().unwrap().push((source, id, value));
+            self.edits.lock().unwrap().push((source, id, value));
+        }
+        fn state_changed(&self, source: InstanceId) {
+            self.changes.lock().unwrap().push(source);
         }
     }
     let _thread = plugin_host::init_thread().unwrap();
@@ -284,7 +222,7 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
         host.tick_editors();
     }
     assert_eq!(
-        *context.0.lock().unwrap(),
+        *context.edits.lock().unwrap(),
         [
             (sources[0], ParamId(0), 0.375),
             (sources[1], ParamId(0), 0.375)
@@ -306,6 +244,10 @@ fn notifications_and_outputs_keep_the_native_occupant_identity() {
         sources
     );
     assert_eq!(sink.events()[0].event, sink.events()[1].event);
+    assert!(context.changes.lock().unwrap().is_empty());
+    host.tick_editors();
+    host.tick_editors();
+    assert_eq!(*context.changes.lock().unwrap(), sources);
 
     host.set_sub_param(0, ParamId(5), 12.0).unwrap();
     run_bound(&mut old, 0, &mut sink);
@@ -583,14 +525,12 @@ fn slot_edits_preserve_direct_lane_positions() {
     processors.deactivate();
 
     host.clear_slot(0);
-    let mut saved = host.save_state();
-    assert_eq!(saved.slots[0].name.as_deref(), Some("Gain"));
-    assert!(saved.slots[0].binding.is_none());
+    let mut saved = host.slots().slots().to_vec();
+    assert_eq!(saved[0].name.as_deref(), Some("Gain"));
+    assert!(saved[0].binding.is_none());
     assert!(host.slots().resolved(0).is_none());
-    saved
-        .slots
-        .resize(host.config().slot_count + 1, Default::default());
-    assert!(host.load_state(&saved, nowhere).is_empty());
+    saved.resize(host.config().slot_count + 1, Default::default());
+    host.configure_slots(saved);
     assert_eq!(host.slots().count(), host.config().slot_count);
     let mut processors = host.activate(audio_config(), &[], &direct).unwrap();
     assert_eq!(run(&mut processors, &[0.25, 0.0, 0.75]), 1.5);

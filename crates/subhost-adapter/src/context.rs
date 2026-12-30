@@ -30,6 +30,7 @@ pub trait SubHostContext: Send + Sync {
         self.request_restart(source, RestartReason::Latency);
     }
     fn param_edited(&self, _source: InstanceId, _id: ParamId, _plain: f64) {}
+    fn state_changed(&self, _source: InstanceId) {}
 }
 
 pub(crate) struct InstanceContext {
@@ -49,5 +50,8 @@ impl HostContext for InstanceContext {
     }
     fn param_edited(&self, id: ParamId, plain: f64) {
         self.parent.param_edited(self.source, id, plain);
+    }
+    fn state_changed(&self) {
+        self.parent.state_changed(self.source);
     }
 }

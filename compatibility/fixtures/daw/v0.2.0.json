@@ -1,0 +1,282 @@
+{
+  "classes": [
+    {
+      "instrument": false,
+      "clap_id": "io.github.helgev-in-arcana.audio-graph.fx",
+      "vst3_id": "21f5968314c0466e911bcc12b7853aaa",
+      "inputs": [
+        {
+          "channels": 2,
+          "aux": false
+        },
+        {
+          "channels": 2,
+          "aux": true
+        }
+      ],
+      "outputs": [
+        {
+          "channels": 2,
+          "aux": false
+        }
+      ],
+      "clap_input_ids": [
+        0,
+        1
+      ],
+      "clap_output_ids": [
+        2
+      ]
+    },
+    {
+      "instrument": true,
+      "clap_id": "io.github.helgev-in-arcana.audio-graph.instrument",
+      "vst3_id": "c6d15c26fa9c43b4bd58e7f061c7d794",
+      "inputs": [
+        {
+          "channels": 2,
+          "aux": true
+        }
+      ],
+      "outputs": [
+        {
+          "channels": 2,
+          "aux": false
+        }
+      ],
+      "clap_input_ids": [
+        0
+      ],
+      "clap_output_ids": [
+        1
+      ]
+    }
+  ],
+  "slots": [
+    {
+      "id": "slot_1",
+      "parameter_id": 1248030256,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_2",
+      "parameter_id": 1248030257,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_3",
+      "parameter_id": 1248030258,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_4",
+      "parameter_id": 1248030259,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_5",
+      "parameter_id": 1248030260,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_6",
+      "parameter_id": 1248030261,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_7",
+      "parameter_id": 1248030262,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_8",
+      "parameter_id": 1248030263,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_9",
+      "parameter_id": 1248030264,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_10",
+      "parameter_id": 34232320,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_11",
+      "parameter_id": 34232321,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_12",
+      "parameter_id": 34232322,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_13",
+      "parameter_id": 34232323,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_14",
+      "parameter_id": 34232324,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_15",
+      "parameter_id": 34232325,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_16",
+      "parameter_id": 34232326,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_17",
+      "parameter_id": 34232327,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_18",
+      "parameter_id": 34232328,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_19",
+      "parameter_id": 34232329,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_20",
+      "parameter_id": 34232351,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_21",
+      "parameter_id": 34232352,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_22",
+      "parameter_id": 34232353,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_23",
+      "parameter_id": 34232354,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_24",
+      "parameter_id": 34232355,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_25",
+      "parameter_id": 34232356,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_26",
+      "parameter_id": 34232357,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_27",
+      "parameter_id": 34232358,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_28",
+      "parameter_id": 34232359,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_29",
+      "parameter_id": 34232360,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_30",
+      "parameter_id": 34232382,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_31",
+      "parameter_id": 34232383,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    },
+    {
+      "id": "slot_32",
+      "parameter_id": 34232384,
+      "min": 0,
+      "max": 1,
+      "default": 0
+    }
+  ],
+  "vst3_hidden_midi_parameters": 2080
+}

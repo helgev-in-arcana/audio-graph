@@ -17,14 +17,15 @@
 //! each node.
 
 use super::audio::Audio;
-use super::{CompileError, Line, NO_WRITER};
-use crate::graph::{Graph, LineId, NodeId};
+use super::resolve::ResolvedGraph as Graph;
+use super::{CompileError, Line};
 use crate::ir::{
     AudioKernel, AudioOp, Buf, CustomAudio, CustomParam, MAX_AUDIO_DELAY_LINES, MAX_AUDIO_LANES,
     MAX_BUFFER_CHANNELS, MAX_BUFFERS, MAX_COMPENSATION, MAX_COMPENSATORS, MAX_DELAY_LINES,
     MAX_DELAY_SECONDS, MAX_DSP_STATES, MAX_GRAPH_PARAMS, MAX_LATCHES, MAX_LFOS, MAX_REGISTERS,
     NoteBuf, Op, Operand, ParamBindings, ParamKernel, Reg, Span,
 };
+use crate::{DelayLineId, NodeId};
 
 /// Offset added to an output socket index when filing a note gate's lane, so it
 /// cannot collide with the lane of an input socket of the same number.
@@ -33,7 +34,11 @@ use crate::ir::{
 /// *input* socket by it. A gate belongs to an output, and a node has both.
 /// Adding this rather than widening the key keeps every existing lookup as it
 /// was.
-const OUTPUT_SOCKET: u8 = 128;
+const OUTPUT_SOCKET: u8 = (crate::port::MAX_PORTS_PER_DIRECTION / 2) as u8;
+
+/// Gated outputs occupy the upper half of the node's byte-sized lane key space.
+pub(crate) const MAX_GATED_OUTPUTS: usize =
+    crate::port::MAX_PORTS_PER_DIRECTION - OUTPUT_SOCKET as usize;
 
 use crate::compile::notes::Notes;
 use crate::nodes::NodeKind;
@@ -42,7 +47,7 @@ use subhost_adapter::{InstanceIo, ParamTarget};
 
 /// What a node is handed while the parameter half is being compiled.
 pub(crate) struct ParamCx<'a> {
-    graph: &'a Graph,
+    graph: &'a Graph<'a>,
     lines: &'a [Line],
     slot_count: usize,
     /// The node currently being compiled. Set by [`ParamCx::begin`].
@@ -80,7 +85,7 @@ pub(crate) struct ParamCx<'a> {
 }
 
 /// What the parameter half produced.
-pub(crate) struct ParamHalf {
+pub(super) struct ParamHalf {
     pub ops: Vec<Op>,
     pub custom_params: Vec<CustomParam>,
     /// One per stage, in the order they run.
@@ -103,8 +108,12 @@ pub(crate) struct ParamHalf {
 }
 
 impl<'a> ParamCx<'a> {
-    pub(crate) fn new(
-        graph: &'a Graph,
+    pub fn instance(&self) -> u32 {
+        self.graph.instance(self.id)
+    }
+
+    pub(super) fn new(
+        graph: &'a Graph<'a>,
         lines: &'a [Line],
         slot_count: usize,
         notes: &'a Notes,
@@ -136,7 +145,7 @@ impl<'a> ParamCx<'a> {
     }
 
     /// Says which node the calls that follow belong to.
-    pub(crate) fn begin(&mut self, id: NodeId) {
+    pub(super) fn begin(&mut self, id: NodeId) {
         self.id = id;
         self.node_first_reg = self.next_reg;
     }
@@ -144,7 +153,7 @@ impl<'a> ParamCx<'a> {
     /// Ends the run of ops that execute together, and any writes it held
     /// back. See [`AudioCx::close_stage`], which does the same job for the
     /// same reason.
-    pub(crate) fn close_stage(&mut self) {
+    pub(super) fn close_stage(&mut self) {
         self.ops.append(&mut self.deferred);
         let end = self.ops.len() as u32;
         self.spans.push(Span {
@@ -154,7 +163,7 @@ impl<'a> ParamCx<'a> {
         self.span_start = end;
     }
 
-    pub(crate) fn finish(mut self) -> ParamHalf {
+    pub(super) fn finish(mut self) -> ParamHalf {
         self.ops.append(&mut self.deferred);
         let stage_of = |reg: Reg| self.reg_stage.get(reg as usize).copied().unwrap_or(0);
         self.outputs
@@ -195,7 +204,7 @@ impl<'a> ParamCx<'a> {
     ///
     /// Only ever asked for `Param` inputs; the type check that makes that safe
     /// is in `check_links`.
-    pub(crate) fn input(&self, port: u8) -> Option<Reg> {
+    pub fn input(&self, port: u8) -> Option<Reg> {
         let from = self.graph.source_of(self.id, port)?;
         self.reg_of
             .iter()
@@ -207,7 +216,7 @@ impl<'a> ParamCx<'a> {
     ///
     /// The identity element for each operator would be a slightly nicer answer,
     /// but "nothing plugged in reads as zero" is one rule instead of six.
-    pub(crate) fn input_or_zero(&mut self, port: u8) -> Result<Reg, CompileError> {
+    pub fn input_or_zero(&mut self, port: u8) -> Result<Reg, CompileError> {
         match self.input(port) {
             Some(reg) => Ok(reg),
             None => self.zero(),
@@ -218,7 +227,7 @@ impl<'a> ParamCx<'a> {
     ///
     /// Reused across the program if one was already needed: constants are free
     /// to run but not free to hold, and a wide graph can want a lot of them.
-    pub(crate) fn zero(&mut self) -> Result<Reg, CompileError> {
+    pub fn zero(&mut self) -> Result<Reg, CompileError> {
         if let Some(&Op::Const { out, .. }) = self
             .ops
             .iter()
@@ -234,7 +243,7 @@ impl<'a> ParamCx<'a> {
     // --- emitting ---------------------------------------------------------
 
     /// Books the next register. The call order is what decides the numbering.
-    pub(crate) fn alloc(&mut self) -> Result<Reg, CompileError> {
+    pub fn alloc(&mut self) -> Result<Reg, CompileError> {
         if self.next_reg >= MAX_REGISTERS {
             return Err(CompileError::TooLarge {
                 what: "nodes",
@@ -254,25 +263,21 @@ impl<'a> ParamCx<'a> {
     /// parameter op that reads audio cannot know its buffer yet. It books the
     /// socket instead and `resolve_follows` fills the hole — the mirror of
     /// what the note half does with the lanes this pass books for *it*.
-    pub(crate) fn emit_follow(&mut self, op: Op, socket: (NodeId, u8)) {
+    pub fn emit_follow(&mut self, op: Op, socket: (NodeId, u8)) {
         self.follows.push((self.ops.len(), socket));
         self.ops.push(op);
     }
 
     /// The socket wired into this node's audio input `port`, if anything is.
-    pub(crate) fn audio_source_of(&self, port: u8) -> Option<(NodeId, u8)> {
+    pub fn audio_source_of(&self, port: u8) -> Option<(NodeId, u8)> {
         self.graph.source_of(self.id, port)
     }
 
-    pub(crate) fn emit(&mut self, op: Op) {
+    pub fn emit(&mut self, op: Op) {
         self.ops.push(op);
     }
 
-    pub(crate) fn emit_custom(
-        &mut self,
-        kernel: impl ParamKernel + 'static,
-        bindings: ParamBindings,
-    ) {
+    pub fn emit_custom(&mut self, kernel: impl ParamKernel + 'static, bindings: ParamBindings) {
         assert!(bindings.outputs.start < bindings.outputs.end);
         assert!(usize::from(bindings.outputs.start) >= self.node_first_reg);
         assert_eq!(usize::from(bindings.outputs.end), self.next_reg);
@@ -304,14 +309,14 @@ impl<'a> ParamCx<'a> {
     /// sees the line as it stood at the end of the previous sub-block — and
     /// that rule belongs to the compiler rather than to the delay node, which
     /// is why it is spelled out here rather than there.
-    pub(crate) fn emit_deferred(&mut self, op: Op) {
+    pub fn emit_deferred(&mut self, op: Op) {
         self.deferred.push(op);
     }
 
     /// Says that this node's output `port` is the value in `reg`.
     ///
     /// Keyed by socket rather than by node: a plugin node has one per bus.
-    pub(crate) fn bind_output(&mut self, port: u8, reg: Reg) {
+    pub fn bind_output(&mut self, port: u8, reg: Reg) {
         self.reg_of.push(((self.id, port), reg));
     }
 
@@ -321,7 +326,7 @@ impl<'a> ParamCx<'a> {
     ///
     /// The table is what survives a program swap, so that recompiling — which
     /// happens on every drag of every knob — does not restart an oscillator.
-    pub(crate) fn lfo_state(&mut self) -> Result<u16, CompileError> {
+    pub fn lfo_state(&mut self) -> Result<u16, CompileError> {
         if self.lfo_nodes.len() >= MAX_LFOS {
             return Err(CompileError::TooLarge {
                 what: "LFOs",
@@ -335,7 +340,7 @@ impl<'a> ParamCx<'a> {
 
     /// Books this node a latch, which is what survives a program swap — see
     /// [`Op::KeyToggle`][crate::Op::KeyToggle].
-    pub(crate) fn latch(&mut self) -> Result<u16, CompileError> {
+    pub fn latch(&mut self) -> Result<u16, CompileError> {
         if self.latch_nodes.len() >= MAX_LATCHES {
             return Err(CompileError::TooLarge {
                 what: "nodes that keep a value of their own",
@@ -348,7 +353,7 @@ impl<'a> ParamCx<'a> {
     }
 
     /// Returns the compiled program index for `line`.
-    pub(crate) fn line_index(&self, line: LineId) -> u16 {
+    pub fn line_index(&self, line: DelayLineId) -> u16 {
         self.lines
             .iter()
             .position(|l| l.id == line)
@@ -359,20 +364,22 @@ impl<'a> ParamCx<'a> {
     ///
     /// Several reads may share a line, and the ring has to reach the furthest
     /// of them. See [`AudioCx::want_ring`], which does the same for audio.
-    pub(crate) fn want_ring(&mut self, index: u16, seconds: f64) {
+    pub fn want_ring(&mut self, index: u16, seconds: f64) {
         if let Some(slot) = self.ring_seconds.get_mut(index as usize) {
             *slot = slot.max(seconds.clamp(0.0, MAX_DELAY_SECONDS));
         }
     }
 
-    pub(crate) fn check_slot(&self, slot: usize) -> Result<(), CompileError> {
-        if slot >= self.slot_count {
-            return Err(CompileError::BadSlot {
-                node: self.id,
-                slot,
-            });
+    pub fn slot_index(&self, slot: usize) -> Result<u16, CompileError> {
+        if slot < self.slot_count
+            && let Ok(index) = u16::try_from(slot)
+        {
+            return Ok(index);
         }
-        Ok(())
+        Err(CompileError::BadSlot {
+            node: self.id,
+            slot,
+        })
     }
 
     /// Drives one of a sub-plugin's own parameters from `reg`.
@@ -380,11 +387,7 @@ impl<'a> ParamCx<'a> {
     /// Two sockets naming one parameter is a patch the user can draw; the last
     /// one to compile wins, which at least is a rule rather than an accident of
     /// node order.
-    pub(crate) fn drive_param(
-        &mut self,
-        target: ParamTarget,
-        reg: Reg,
-    ) -> Result<(), CompileError> {
+    pub fn drive_param(&mut self, target: ParamTarget, reg: Reg) -> Result<(), CompileError> {
         if self.param_targets.len() >= MAX_GRAPH_PARAMS {
             return Err(CompileError::TooLarge {
                 what: "graph-driven parameters",
@@ -411,7 +414,7 @@ impl<'a> ParamCx<'a> {
     ///
     /// The note pass settled this before either half ran, which is the whole
     /// reason it is a pass of its own.
-    pub(crate) fn note_source_of(&self, port: u8) -> Option<NoteBuf> {
+    pub fn note_source_of(&self, port: u8) -> Option<NoteBuf> {
         self.notes.source_of(self.graph, self.id, port)
     }
 
@@ -420,9 +423,17 @@ impl<'a> ParamCx<'a> {
     ///
     /// Booked as an audio lane, because the audio half is where the decision is
     /// applied and the two halves run at different rates.
-    pub(crate) fn bind_note_gate(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
+    pub fn bind_note_gate(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
         self.note_gates.push(((self.id, port), reg));
-        self.drive_audio(OUTPUT_SOCKET + port, reg)
+        self.drive_audio(
+            OUTPUT_SOCKET
+                .checked_add(port)
+                .ok_or(CompileError::TooLarge {
+                    what: "gated output ports",
+                    limit: MAX_GATED_OUTPUTS,
+                })?,
+            reg,
+        )
     }
 
     /// Carries the value in `reg` across to the audio half, as this node's
@@ -432,7 +443,7 @@ impl<'a> ParamCx<'a> {
     /// past the parameter lanes, so that each consumer reads only what it
     /// understands: the sub-plugin adapter never sees one of these, and the
     /// audio half never sees a parameter.
-    pub(crate) fn drive_audio(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
+    pub fn drive_audio(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
         let socket = (self.id, port);
         let lane = match self.audio_lanes.iter().find(|&&(s, _)| s == socket) {
             Some(&(_, lane)) => lane,
@@ -561,7 +572,7 @@ impl Pool {
 /// *not* be ([`AudioCx::alloc_avoiding`]); and what a node produces carries an
 /// accumulated latency, which is what a merge has to line up.
 pub(crate) struct AudioCx<'a> {
-    graph: &'a Graph,
+    graph: &'a Graph<'a>,
     lines: &'a [Line],
     /// The nodes the program runs, in order. A link is a read only when the
     /// node at its far end is one of these.
@@ -596,8 +607,7 @@ pub(crate) struct AudioCx<'a> {
     instances: Vec<InstanceIo>,
     latency: u32,
     compensators: u16,
-    audio_lines: Vec<LineId>,
-    delay_nodes: Vec<NodeId>,
+    audio_lines: Vec<&'a Line>,
     ring_seconds: Vec<f64>,
     dsp_nodes: Vec<NodeId>,
 
@@ -605,8 +615,12 @@ pub(crate) struct AudioCx<'a> {
 }
 
 impl<'a> AudioCx<'a> {
-    pub(crate) fn new(
-        graph: &'a Graph,
+    pub fn instance(&self) -> u32 {
+        self.graph.instance(self.id)
+    }
+
+    pub(super) fn new(
+        graph: &'a Graph<'a>,
         lines: &'a [Line],
         order: &'a [NodeId],
         lanes: &'a [((NodeId, u8), u16)],
@@ -636,7 +650,6 @@ impl<'a> AudioCx<'a> {
             latency: 0,
             compensators: 0,
             audio_lines: Vec::new(),
-            delay_nodes: Vec::new(),
             ring_seconds: Vec::new(),
             dsp_nodes: Vec::new(),
             notes,
@@ -649,7 +662,7 @@ impl<'a> AudioCx<'a> {
     /// Audio lines are numbered among themselves: their rings are a scarcer
     /// resource than a param line's, so they get their own ceiling and their
     /// own index space.
-    pub(crate) fn begin(&mut self, id: NodeId, kind: &NodeKind) {
+    pub(super) fn begin(&mut self, id: NodeId, kind: &NodeKind) {
         self.id = id;
         let ports = kind.input_ports();
         let audio = || {
@@ -688,25 +701,7 @@ impl<'a> AudioCx<'a> {
         };
     }
 
-    pub(crate) fn finish(mut self) -> Audio {
-        // A line nobody writes still has to advance: its ring outlives the
-        // program it was filled by. Nothing carries anything back through such
-        // a line, so the head may as well move where the tail of the program
-        // runs.
-        for index in 0..self.audio_lines.len() as u16 {
-            let written = self
-                .ops
-                .iter()
-                .any(|op| matches!(op, AudioOp::DelayWrite { line, .. } if *line == index));
-            if !written {
-                self.ops.push(AudioOp::DelaySilence { line: index });
-            }
-        }
-        // Onto the tail of the last stage, which is where the program ends.
-        if let Some(last) = self.spans.last_mut() {
-            last.end = self.ops.len() as u32;
-        }
-
+    pub(super) fn finish(mut self) -> Audio {
         self.instances.sort_unstable_by_key(|i| i.instance);
         let sockets = self
             .produced
@@ -719,7 +714,7 @@ impl<'a> AudioCx<'a> {
             ops: self.ops,
             spans: self.spans,
             custom_audio: self.custom_audio,
-            delay_nodes: self.delay_nodes,
+            delay_nodes: self.audio_lines.into_iter().map(Line::owner).collect(),
             dsp_nodes: self.dsp_nodes,
             ring_seconds: self.ring_seconds,
             buffers: self.pool.widths,
@@ -727,14 +722,14 @@ impl<'a> AudioCx<'a> {
         }
     }
 
-    pub(crate) fn custom<K: AudioKernel>(&mut self, kernel: K) -> usize {
+    pub fn custom<K: AudioKernel>(&mut self, kernel: K) -> usize {
         assert!(!self.custom_audio.iter().any(|entry| entry.node == self.id));
         let index = self.custom_audio.len();
         self.custom_audio.push(CustomAudio::new(self.id, kernel));
         index
     }
 
-    pub(crate) fn emit_custom(&mut self, index: usize, a: Buf, out: Buf, notes: Option<NoteBuf>) {
+    pub fn emit_custom(&mut self, index: usize, a: Buf, out: Buf, notes: Option<NoteBuf>) {
         assert_eq!(self.custom_audio[index].node, self.id);
         assert_eq!(self.pool.widths[a as usize], self.pool.widths[out as usize]);
         assert!(notes.is_none_or(|buf| buf < self.notes.bufs));
@@ -749,7 +744,7 @@ impl<'a> AudioCx<'a> {
     /// Books this node a DSP state, which survives a program swap — see
     /// [`AudioOp::Math`]. One per node: the table that carries them across a
     /// swap is keyed by node.
-    pub(crate) fn dsp_state(&mut self) -> Result<u16, CompileError> {
+    pub fn dsp_state(&mut self) -> Result<u16, CompileError> {
         if self.dsp_nodes.len() >= MAX_DSP_STATES {
             return Err(CompileError::TooLarge {
                 what: "audio nodes that keep a state of their own",
@@ -764,12 +759,12 @@ impl<'a> AudioCx<'a> {
 
     /// The buffer and accumulated latency on this node's audio input `index`,
     /// counting only the audio sockets.
-    pub(crate) fn source(&self, index: usize) -> Option<(Buf, u32)> {
+    pub fn source(&self, index: usize) -> Option<(Buf, u32)> {
         self.sources.get(index).copied().flatten()
     }
 
     /// Every audio input in socket order, wired or not.
-    pub(crate) fn sources(&self) -> &[Option<(Buf, u32)>] {
+    pub fn sources(&self) -> &[Option<(Buf, u32)>] {
         &self.sources
     }
 
@@ -781,7 +776,7 @@ impl<'a> AudioCx<'a> {
     /// already at the right width emits no op.
     ///
     /// Plugin nodes assemble their own buses and do not go through here.
-    pub(crate) fn source_at_socket_width(
+    pub fn source_at_socket_width(
         &mut self,
         index: usize,
     ) -> Result<Option<(Buf, u32)>, CompileError> {
@@ -813,12 +808,12 @@ impl<'a> AudioCx<'a> {
     }
 
     /// How many of the links leaving this node are read by a node that runs.
-    pub(crate) fn readers(&self) -> usize {
+    pub fn readers(&self) -> usize {
         self.readers
     }
 
     /// The same count for one particular output socket.
-    pub(crate) fn readers_of(&self, port: u8) -> usize {
+    pub fn readers_of(&self, port: u8) -> usize {
         self.graph
             .links
             .iter()
@@ -827,7 +822,7 @@ impl<'a> AudioCx<'a> {
     }
 
     /// One past the highest output socket anything reads, or 0 if nothing does.
-    pub(crate) fn outputs_read(&self) -> usize {
+    pub fn outputs_read(&self) -> usize {
         self.graph
             .links
             .iter()
@@ -838,11 +833,11 @@ impl<'a> AudioCx<'a> {
     }
 
     /// The node being compiled, for an error that has to name it.
-    pub(crate) fn node(&self) -> NodeId {
+    pub fn node(&self) -> NodeId {
         self.id
     }
 
-    pub(crate) fn out_width(&self) -> u16 {
+    pub fn out_width(&self) -> u16 {
         self.out_width
     }
 
@@ -853,7 +848,7 @@ impl<'a> AudioCx<'a> {
     /// of state — an audio ramp that has to survive a swap is one — can name
     /// it from either side. A node takes out at most one, because the table
     /// that carries latches across a swap is keyed by node.
-    pub(crate) fn latch_of(&self) -> Option<u16> {
+    pub fn latch_of(&self) -> Option<u16> {
         self.latches
             .iter()
             .position(|&node| node == self.id)
@@ -862,7 +857,7 @@ impl<'a> AudioCx<'a> {
 
     /// The lane the param half booked for one of this node's sockets, if it
     /// booked one.
-    pub(crate) fn lane(&self, port: u8) -> Option<u16> {
+    pub fn lane(&self, port: u8) -> Option<u16> {
         self.lanes
             .iter()
             .find(|&&(socket, _)| socket == (self.id, port))
@@ -871,18 +866,18 @@ impl<'a> AudioCx<'a> {
 
     /// The note buffer wired into this node's input `port`, from the layout
     /// the note pass settled before either half ran.
-    pub(crate) fn note_source_of(&self, port: u8) -> Option<NoteBuf> {
+    pub fn note_source_of(&self, port: u8) -> Option<NoteBuf> {
         self.notes.source_of(self.graph, self.id, port)
     }
 
     // --- buffers ----------------------------------------------------------
 
-    pub(crate) fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
+    pub fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
         self.pool.alloc(channels, readers)
     }
 
     /// Allocates an audio buffer, avoiding any buffer in `avoid`.
-    pub(crate) fn alloc_avoiding(
+    pub fn alloc_avoiding(
         &mut self,
         channels: u16,
         readers: usize,
@@ -891,12 +886,12 @@ impl<'a> AudioCx<'a> {
         self.pool.alloc_avoiding(channels, readers, avoid)
     }
 
-    pub(crate) fn width_of(&self, buf: Buf) -> u16 {
+    pub fn width_of(&self, buf: Buf) -> u16 {
         self.pool.width_of(buf)
     }
 
     /// Decrements the pending reader count for `buf`.
-    pub(crate) fn consume(&mut self, buf: Buf) {
+    pub fn consume(&mut self, buf: Buf) {
         self.pool.consume(buf);
     }
 
@@ -909,13 +904,13 @@ impl<'a> AudioCx<'a> {
     /// be handed the buffer and fill it with something else, and the line
     /// would carry that. Held until the stage closes, which is when the write
     /// has actually happened.
-    pub(crate) fn consume_later(&mut self, buf: Buf) {
+    pub fn consume_later(&mut self, buf: Buf) {
         self.held.push(buf);
     }
 
     // --- emitting ---------------------------------------------------------
 
-    pub(crate) fn emit(&mut self, op: AudioOp) {
+    pub fn emit(&mut self, op: AudioOp) {
         self.ops.push(op);
     }
 
@@ -930,7 +925,7 @@ impl<'a> AudioCx<'a> {
     /// closed line's write and its reads are in the same stage by
     /// construction, and a later stage cannot be reading the line or it would
     /// be in that stage too.
-    pub(crate) fn emit_deferred(&mut self, op: AudioOp) {
+    pub fn emit_deferred(&mut self, op: AudioOp) {
         self.deferred.push(op);
     }
 
@@ -943,7 +938,7 @@ impl<'a> AudioCx<'a> {
     /// Emitting in an order the audio thread will not follow lets a buffer be
     /// reused while something still to run is holding it, which reads as a
     /// delay writing back its own output.
-    pub(crate) fn close_stage(&mut self) {
+    pub(super) fn close_stage(&mut self) {
         self.ops.append(&mut self.deferred);
         // The writes have run, so what they were reading is free now.
         for buf in std::mem::take(&mut self.held) {
@@ -959,7 +954,7 @@ impl<'a> AudioCx<'a> {
 
     /// Says what this node leaves in `buf` on its output socket `port`, and how
     /// much delay it has accumulated getting there.
-    pub(crate) fn produce(&mut self, port: u8, buf: Buf, latency: u32) {
+    pub fn produce(&mut self, port: u8, buf: Buf, latency: u32) {
         self.produced.push(Produced {
             node: self.id,
             port,
@@ -970,7 +965,7 @@ impl<'a> AudioCx<'a> {
 
     /// Reports a path that reaches the DAW, so the wrapper can tell it how far
     /// behind the audio is.
-    pub(crate) fn report_latency(&mut self, latency: u32) {
+    pub fn report_latency(&mut self, latency: u32) {
         self.latency = self.latency.max(latency);
     }
 
@@ -978,7 +973,7 @@ impl<'a> AudioCx<'a> {
     ///
     /// The alternative to doing this is the two branches phase-cancelling, so
     /// running out of compensators is refused rather than skipped.
-    pub(crate) fn compensate(&mut self, buf: Buf, samples: u32) -> Result<(), CompileError> {
+    pub fn compensate(&mut self, buf: Buf, samples: u32) -> Result<(), CompileError> {
         if self.compensators as usize >= MAX_COMPENSATORS {
             return Err(CompileError::TooLarge {
                 what: "compensated paths",
@@ -999,19 +994,15 @@ impl<'a> AudioCx<'a> {
 
     /// Says how a sub-plugin instance has to be activated: which buses, how
     /// wide.
-    pub(crate) fn declare_instance(&mut self, io: InstanceIo) {
+    pub fn declare_instance(&mut self, io: InstanceIo) {
         self.instances.push(io);
     }
 
     // --- delay lines ------------------------------------------------------
 
     /// The audio index of `line`, assigning one if this is its first mention.
-    ///
-    /// `delay_nodes` grows alongside, so index `i` always names the writer of
-    /// the line at `audio_lines[i]` — that pairing is what lets a program swap
-    /// keep the ring contents.
-    pub(crate) fn audio_line(&mut self, line: LineId) -> Result<u16, CompileError> {
-        if let Some(index) = self.audio_lines.iter().position(|&l| l == line) {
+    pub fn audio_line(&mut self, line: DelayLineId) -> Result<u16, CompileError> {
+        if let Some(index) = self.audio_lines.iter().position(|l| l.id == line) {
             return Ok(index as u16);
         }
         if self.audio_lines.len() >= MAX_AUDIO_DELAY_LINES {
@@ -1020,15 +1011,13 @@ impl<'a> AudioCx<'a> {
                 limit: MAX_AUDIO_DELAY_LINES,
             });
         }
-        self.audio_lines.push(line);
-        self.ring_seconds.push(0.0);
-        self.delay_nodes.push(
+        self.audio_lines.push(
             self.lines
                 .iter()
                 .find(|l| l.id == line)
-                .map(|l| l.writer)
-                .unwrap_or(NO_WRITER),
+                .expect("declared audio line"),
         );
+        self.ring_seconds.push(0.0);
         Ok((self.audio_lines.len() - 1) as u16)
     }
 
@@ -1036,7 +1025,7 @@ impl<'a> AudioCx<'a> {
     ///
     /// Several reads may share a line — that is a multi-tap delay — and the
     /// ring has to be long enough for the furthest of them.
-    pub(crate) fn want_ring(&mut self, index: u16, seconds: f64) {
+    pub fn want_ring(&mut self, index: u16, seconds: f64) {
         let slot = &mut self.ring_seconds[index as usize];
         *slot = slot.max(seconds.clamp(0.0, MAX_DELAY_SECONDS));
     }
@@ -1053,7 +1042,7 @@ impl<'a> AudioCx<'a> {
 /// delay line by matching on `DelayWrite` and `DelayRead` itself.
 ///
 /// Deliberately in graph order rather than topological order: line numbering
-/// comes from where the writers sit in the patch, and a `DelayRead` compiled
+/// comes from where the endpoints sit in the patch, and a `DelayRead` compiled
 /// early has to already know its line index.
 pub(crate) struct DeclareCx {
     id: NodeId,
@@ -1061,18 +1050,18 @@ pub(crate) struct DeclareCx {
 }
 
 impl DeclareCx {
-    pub(crate) fn new() -> DeclareCx {
+    pub(super) fn new() -> DeclareCx {
         DeclareCx {
             id: NodeId::MAX,
             lines: Vec::new(),
         }
     }
 
-    pub(crate) fn begin(&mut self, id: NodeId) {
+    pub(super) fn begin(&mut self, id: NodeId) {
         self.id = id;
     }
 
-    pub(crate) fn finish(self) -> Vec<Line> {
+    pub(super) fn finish(self) -> Vec<Line> {
         self.lines
     }
 
@@ -1083,9 +1072,9 @@ impl DeclareCx {
     /// not an error either — it is just unread. Two writers is an error, for
     /// the same reason two outputs on one slot are: which one wins would
     /// otherwise depend on node creation order.
-    pub(crate) fn declare_line(
+    pub fn declare_line(
         &mut self,
-        line: LineId,
+        line: DelayLineId,
         ty: PortType,
         writes: bool,
     ) -> Result<(), CompileError> {
@@ -1100,10 +1089,10 @@ impl DeclareCx {
                     return Err(CompileError::DelayTypeMismatch { line });
                 }
                 if writes {
-                    if existing.writer != NO_WRITER {
+                    if existing.writer.is_some() {
                         return Err(CompileError::DuplicateDelayWrite { line });
                     }
-                    existing.writer = self.id;
+                    existing.writer = Some(self.id);
                 }
             }
             None => {
@@ -1115,7 +1104,7 @@ impl DeclareCx {
                 }
                 self.lines.push(Line {
                     id: line,
-                    writer: if writes { self.id } else { NO_WRITER },
+                    writer: writes.then_some(self.id),
                     ty,
                 });
             }

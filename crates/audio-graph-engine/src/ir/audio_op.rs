@@ -262,8 +262,8 @@ pub enum AudioOp {
     },
     /// Advance an audio delay line's write head over silence.
     ///
-    /// Emitted for a line nothing writes. The read position is measured back
-    /// from the head, so a head that stopped would replay the ring forever.
+    /// An unplugged writer must advance with its taps or they replay the same
+    /// chunk until the next write.
     DelaySilence { line: u16 },
     /// Calls a prepared processor over these buffers and this chunk's notes.
     Custom {
@@ -282,14 +282,18 @@ pub enum AudioMathOp {
     /// offset in leaves behind, and what eats headroom and thumps on the next
     /// gate.
     #[default]
+    #[serde(rename = "RemoveDc")]
     RemoveDc,
     /// Flip the polarity.
+    #[serde(rename = "Invert")]
     Invert,
     /// The magnitude of each sample: full-wave rectification.
+    #[serde(rename = "Rectify")]
     Rectify,
     /// `a × b`, sample by sample: ring modulation. With nothing wired to `b`,
     /// `a` passes unchanged rather than going silent — an unwired modulator
     /// is not a modulator of zero.
+    #[serde(rename = "Multiply")]
     Multiply,
 }
 

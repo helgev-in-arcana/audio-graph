@@ -3,14 +3,13 @@ use serde::{Deserialize, Serialize};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, key_name};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType, RowId, next_row};
 
 /// How many bands one node may cut a keyboard into.
 ///
 /// The same reasoning as a `Mix`'s eight inputs: past this it is a wall of
 /// sockets, and a second split fed from one of these bands reads better than a
 /// taller node — the bands nest, so nothing is lost by splitting twice.
-#[cfg(feature = "ui")]
 const MAX_BANDS: usize = 8;
 
 /// The highest key there is, and so the top of the first output.
@@ -22,11 +21,9 @@ const TOP_KEY: u8 = 127;
 /// taken out, which is what makes a keyboard split one node rather than a key
 /// mute per layer with the same numbers typed into each of them twice.
 ///
-/// The bands meet and do not overlap. The first runs down from 127, the last
-/// runs down to 0, and each of the others from its own key to one below the
-/// next, so every key on the keyboard leaves exactly one output and no key
-/// leaves two. The first output has no key of its own for that reason: 127 is
-/// not a setting, it is where the keyboard ends.
+/// With descending splits every key leaves one output. The first band starts
+/// at 127, the last ends at 0, and each boundary separates two adjacent bands.
+/// Out-of-order splits would leave empty or overlapping bands.
 ///
 /// One band is allowed, and is the whole keyboard on one socket. The count
 /// falls out of the splits with no floor under it — `n` splits are `n + 1`
@@ -44,16 +41,65 @@ const TOP_KEY: u8 = 127;
 /// Both halves of a key outside a band go, note-on and note-off alike, so
 /// nothing hangs there waiting for a release.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeySplit {
-    /// The highest key of every output but the first, in socket order.
-    ///
-    /// `n` of them make `n + 1` outputs. Held descending by the control that
-    /// edits them, because an entry above the one before it would name a band
-    /// no key can fall in — an output wired to a synth that never speaks.
-    pub splits: Vec<u8>,
+    #[serde(rename = "first_band")]
+    pub first_band: RowId,
+    #[serde(rename = "bands")]
+    pub bands: Vec<SplitBand>,
+    #[serde(rename = "next_row_id")]
+    pub next_row_id: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitBand {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "high")]
+    pub high: u8,
+}
+
+crate::nodes::persistence::impl_codec!(KeySplit, |node: &KeySplit| {
+    super::persistence::row_count(node.bands.len(), 0, MAX_BANDS - 1)?;
+    let mut above = TOP_KEY;
+    for row in &node.bands {
+        if row.high >= above {
+            return Err(format!("split key {} must be below {above}", row.high));
+        }
+        above = row.high;
+    }
+    crate::nodes::persistence::validate_row_ids(
+        node.next_row_id,
+        std::iter::once(node.first_band).chain(node.bands.iter().map(|row| row.id)),
+    )
+});
+
 impl KeySplit {
+    pub fn new(splits: impl IntoIterator<Item = u8>) -> Self {
+        let bands: Vec<_> = splits
+            .into_iter()
+            .enumerate()
+            .map(|(i, high)| SplitBand {
+                id: RowId(
+                    u32::try_from(i)
+                        .ok()
+                        .and_then(|id| id.checked_add(1))
+                        .expect("row identities exhausted"),
+                ),
+                high,
+            })
+            .collect();
+        Self {
+            first_band: RowId(0),
+            next_row_id: u32::try_from(bands.len())
+                .ok()
+                .and_then(|id| id.checked_add(1))
+                .expect("row identities exhausted"),
+            bands,
+        }
+    }
+
     /// The keys output `port` takes, `(low, high)` inclusive, or `None` for a
     /// socket this node does not have.
     ///
@@ -61,20 +107,27 @@ impl KeySplit {
     /// edited by hand into a list that does not descend asks for.
     pub fn band(&self, port: u8) -> Option<(u8, u8)> {
         let index = usize::from(port);
-        if index > self.splits.len() {
+        if index > self.bands.len() {
             return None;
         }
         let high = if index == 0 {
             TOP_KEY
         } else {
-            self.splits[index - 1]
+            self.bands[index - 1].high
         };
         let low = self
-            .splits
+            .bands
             .get(index)
-            .map_or(0, |&next| next.saturating_add(1));
+            .map_or(0, |next| next.high.saturating_add(1));
         Some((low, high))
     }
+}
+
+impl KeySplit {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x473a615e4d3c41dfad8d34b029cb502e);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for KeySplit {
@@ -83,17 +136,26 @@ impl Node for KeySplit {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        (0..=self.splits.len())
+        (0..=self.bands.len())
             .map(|i| {
-                let port = Port::new(format!("out {}", i + 1), PortType::Note);
+                let id = if i == 0 {
+                    self.first_band
+                } else {
+                    self.bands[i - 1].id
+                };
+                let port = Port::new(
+                    PortKey::row(id, 0),
+                    format!("out {}", i + 1),
+                    PortType::Note,
+                );
                 // Held rather than dropped on the sole band, which has no
                 // split under it to take away.
                 #[cfg(feature = "ui")]
-                let port = port.removable(!self.splits.is_empty());
+                let port = port.removable(!self.bands.is_empty());
                 port
             })
             .collect()
@@ -101,7 +163,7 @@ impl Node for KeySplit {
 
     /// Every output is the input with a different set of keys missing.
     fn note_passthrough(&self, port: u8) -> Option<u8> {
-        (usize::from(port) <= self.splits.len()).then_some(0)
+        (usize::from(port) <= self.bands.len()).then_some(0)
     }
 
     /// Everything outside this output's band. The mask is exactly as wide as
@@ -110,6 +172,7 @@ impl Node for KeySplit {
         let Some((low, high)) = self.band(port) else {
             return 0;
         };
+        let high = high.min(TOP_KEY);
         if low > high {
             return u128::MAX;
         }
@@ -141,38 +204,30 @@ impl Node for KeySplit {
         // The neighbours are read out before the split itself is borrowed, and
         // they are what hold the list descending: a band may be dragged up to
         // one below the band above it and down to one above the band below.
-        // A patch is a file and may hold a list no edit could produce, so the
-        // floor is held at the ceiling rather than allowed past it: touching
-        // the control on such a patch is what puts the band back in order.
         let ceiling = if index == 0 {
             TOP_KEY
         } else {
-            self.splits[index - 1]
+            self.bands[index - 1].high
         }
         .saturating_sub(1);
         let floor = self
-            .splits
+            .bands
             .get(index + 1)
-            .map_or(0, |&next| next.saturating_add(1))
+            .map_or(0, |next| next.high.saturating_add(1))
             .min(ceiling);
-        let Some(key) = self.splits.get_mut(index) else {
+        let Some(row) = self.bands.get_mut(index) else {
             return false;
         };
 
         let mut changed = false;
         ui.horizontal(|ui| {
-            let mut value = i32::from(*key);
-            if ui
-                .add(egui::DragValue::new(&mut value).range(i32::from(floor)..=i32::from(ceiling)))
+            changed |= ui
+                .add(super::widgets::bounded_drag(&mut row.high, floor..=ceiling))
                 .on_hover_text("the highest key of this band; it runs down to one above the next")
-                .changed()
-            {
-                *key = value.clamp(i32::from(floor), i32::from(ceiling)) as u8;
-                changed = true;
-            }
+                .changed();
             // The number is what a DAW agrees with and the name is what the
             // split is chosen by ear as, so both are shown — see `key_name`.
-            ui.weak(key_name(*key));
+            ui.weak(key_name(row.high));
         });
         changed
     }
@@ -181,18 +236,21 @@ impl Node for KeySplit {
     /// bottom band has no room left under it to cut one off.
     #[cfg(feature = "ui")]
     fn add_output_label(&self) -> Option<&'static str> {
-        let room = self.splits.last().is_none_or(|&lowest| lowest > 0);
-        (self.splits.len() + 1 < MAX_BANDS && room).then_some("another band")
+        let room = self.bands.last().is_none_or(|row| row.high > 0);
+        (self.bands.len() + 1 < MAX_BANDS && room).then_some("another band")
     }
 
-    #[cfg(feature = "ui")]
     fn add_output(&mut self) {
-        match self.splits.last() {
-            // An octave below the last split, which is where a hand lands more
-            // often than anywhere else a default could pick.
-            Some(&lowest) if lowest > 0 => self.splits.push(lowest.saturating_sub(12)),
-            Some(_) => {}
-            None => self.splits.push(60),
+        if self.bands.len() + 1 >= MAX_BANDS {
+            return;
+        }
+        let high = match self.bands.last() {
+            Some(row) if row.high > 0 => row.high.saturating_sub(12),
+            Some(_) => return,
+            None => 60,
+        };
+        if let Some(id) = next_row(&mut self.next_row_id) {
+            self.bands.push(SplitBand { id, high });
         }
     }
 
@@ -201,13 +259,16 @@ impl Node for KeySplit {
     /// that keeps the merged band keeps whatever was wired to it. The last
     /// band merges into nothing and stays, since there is no split left to
     /// remove.
-    #[cfg(feature = "ui")]
     fn remove_output(&mut self, port: u8) -> u8 {
-        let index = usize::from(port).saturating_sub(1);
-        if index >= self.splits.len() {
+        let index = usize::from(port);
+        if self.bands.is_empty() || index > self.bands.len() {
             return 0;
         }
-        self.splits.remove(index);
+        if index == 0 {
+            self.first_band = self.bands.remove(0).id;
+        } else {
+            self.bands.remove(index - 1);
+        }
         1
     }
 }
@@ -215,15 +276,7 @@ impl Node for KeySplit {
 #[cfg(feature = "ui")]
 impl KeySplit {
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, KeySplit)> {
-        vec![(
-            "MIDI Split",
-            KeySplit {
-                // Two bands parting at middle C, which is where a left hand and
-                // a right hand part on a keyboard that is not being split by a
-                // score.
-                splits: vec![60],
-            },
-        )]
+        vec![("MIDI Split", KeySplit::new([60]))]
     }
 }
 
@@ -236,9 +289,7 @@ mod tests {
     /// that plays twice as loud, and neither says so anywhere on screen.
     #[test]
     fn the_bands_meet_and_do_not_overlap() {
-        let node = KeySplit {
-            splits: vec![64, 32],
-        };
+        let node = KeySplit::new(vec![64, 32]);
         assert_eq!(node.band(0), Some((65, 127)));
         assert_eq!(node.band(1), Some((33, 64)));
         assert_eq!(node.band(2), Some((0, 32)));
@@ -252,12 +303,20 @@ mod tests {
         }
     }
 
+    /// A directly constructed band outside the keyboard cannot wrap its mask onto playable keys.
+    #[test]
+    fn keys_outside_the_keyboard_cannot_wrap_a_shift() {
+        let node = KeySplit::new([140, 130]);
+        assert_eq!(node.note_mute(1), u128::MAX);
+        assert_eq!(node.note_mute(2), 0);
+    }
+
     /// A node with one band is a wire, and says so by muting nothing — the
     /// compiler then hands the socket the buffer that came in rather than
     /// spending a copy on a filter that drops nothing.
     #[test]
     fn a_single_band_passes_the_whole_keyboard() {
-        let node = KeySplit { splits: Vec::new() };
+        let node = KeySplit::new(Vec::new());
         assert_eq!(node.band(0), Some((0, 127)));
         assert_eq!(node.note_mute(0), 0);
         assert_eq!(node.output_ports().len(), 1);
@@ -272,13 +331,14 @@ mod tests {
     #[cfg(feature = "ui")]
     #[test]
     fn the_bands_come_off_down_to_the_one_that_stays() {
-        let mut node = KeySplit {
-            splits: vec![64, 32],
-        };
+        let mut node = KeySplit::new(vec![64, 32]);
         assert_eq!(node.remove_output(2), 1, "the bottom band merges upwards");
-        assert_eq!(node.splits, vec![64]);
+        assert_eq!(
+            node.bands.iter().map(|b| b.high).collect::<Vec<_>>(),
+            vec![64]
+        );
         assert_eq!(node.remove_output(0), 1, "and the top one downwards");
-        assert!(node.splits.is_empty());
+        assert!(node.bands.is_empty());
         assert_eq!(node.remove_output(0), 0, "the last band stays");
         assert_eq!(node.note_mute(0), 0);
     }
@@ -287,9 +347,7 @@ mod tests {
     /// output is silent rather than carrying keys another output also has.
     #[test]
     fn a_band_that_no_key_falls_in_carries_nothing() {
-        let node = KeySplit {
-            splits: vec![32, 64],
-        };
+        let node = KeySplit::new(vec![32, 64]);
         assert_eq!(node.band(1), Some((65, 32)));
         assert_eq!(node.note_mute(1), u128::MAX);
     }

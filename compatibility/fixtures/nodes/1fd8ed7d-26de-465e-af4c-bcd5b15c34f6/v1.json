@@ -1,0 +1,11 @@
+{
+  "type_uuid": "1fd8ed7d-26de-465e-af4c-bcd5b15c34f6",
+  "data_version": 1,
+  "data": {
+    "channels": 2,
+    "threshold": 0.5,
+    "invert": false,
+    "fade_in_ms": 3.0,
+    "fade_out_ms": 7.0
+  }
+}

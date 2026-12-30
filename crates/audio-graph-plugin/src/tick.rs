@@ -108,6 +108,9 @@ pub fn run(shared: &Arc<Shared>, context: &Arc<WrapperHostContext>, state: &Tick
 
     // Whatever the editor asked for and could not do itself: every button in
     // the editor arrives here, on whichever thread it was pressed from.
+    if shared.try_main().is_none() {
+        return;
+    }
     shared.run_posted();
 
     let busy = {

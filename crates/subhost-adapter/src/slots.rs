@@ -6,7 +6,6 @@
 //! swapped without destroying the DAW's automation.
 
 use plugin_host::{ParamId, ParamInfo};
-use serde::{Deserialize, Serialize};
 
 /// Arbitration before event deduplication; within the preferred source, the last lane wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +25,8 @@ pub enum TargetPriority {
 /// `instance` is what makes two copies of the same plugin two different
 /// targets. Without it, a binding made against the second copy would also
 /// resolve against the first and both would move together.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
-    /// Which graph node's plugin this drives. Defaulted so a saved state from
-    /// before multiple instances existed, which had exactly one sub-plugin,
-    /// loads as a binding against instance 0 — which is what it was.
-    #[serde(default)]
     pub instance: u32,
     /// Sub-plugin identifier string (e.g. VST3 class ID or CLAP plugin ID).
     pub plugin_id: String,
@@ -43,7 +38,7 @@ pub struct Binding {
 }
 
 /// A published parameter slot, including user label and sub-plugin binding.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Slot {
     /// User-assigned display name for the slot. Hosts are not expected to
     /// honour a rename.
@@ -59,8 +54,8 @@ pub struct SlotTable {
     /// Fixed for a given wrapper because VST3 cannot add parameters at
     /// runtime, but the number itself is that wrapper's business. Held
     /// separately from `slots.len()` because
-    /// [`load_state`][Self::load_state] takes a table of whatever length the
-    /// project was saved with and has to resize it back to this.
+    /// [`configure`][Self::configure] takes a table of whatever length the
+    /// caller supplied and has to resize it back to this.
     count: usize,
     slots: Vec<Slot>,
     /// Cached resolved targets for currently loaded sub-plugins, recomputed
@@ -200,17 +195,8 @@ impl SlotTable {
             .collect()
     }
 
-    pub fn to_state(&self) -> Vec<Slot> {
-        self.slots.clone()
-    }
-
-    /// Restores slot definitions from state, resizing to the configured slot
-    /// count.
-    ///
-    /// A saved table from a different build may be shorter or longer; it is
-    /// resized rather than rejected, because refusing to load would cost the
-    /// user their whole project.
-    pub fn load_state(&mut self, slots: Vec<Slot>) {
+    /// Projects supplied slot definitions into the configured runtime lane count.
+    pub fn configure(&mut self, slots: Vec<Slot>) {
         self.slots = slots;
         self.slots.resize(self.count, Slot::default());
         self.resolved = vec![None; self.count];
@@ -339,11 +325,11 @@ mod tests {
     #[test]
     fn state_from_a_different_slot_count_is_resized_not_rejected() {
         let mut table = SlotTable::new(SLOTS);
-        table.load_state(vec![Slot::default(); 4]);
+        table.configure(vec![Slot::default(); 4]);
         assert_eq!(table.slots().len(), SLOTS);
 
         let mut table = SlotTable::new(SLOTS);
-        table.load_state(vec![Slot::default(); SLOTS + 16]);
+        table.configure(vec![Slot::default(); SLOTS + 16]);
         assert_eq!(table.slots().len(), SLOTS);
     }
 }

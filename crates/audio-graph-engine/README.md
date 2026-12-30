@@ -67,9 +67,11 @@ node controls, and `node_style`. A canvas applies `node_style` before scaling
 for zoom so the controls fit `NODE_WIDTH`; the crate does not create a window.
 Live socket values are supplied by the embedding editor through `NodeUi`.
 
-The saved `Graph` preserves unknown nodes and connections. Compilation excludes
-unreadable nodes and their connected routes without deleting their saved data.
-The embedding product decides how to present the compatibility warning.
+Each node owns a fixed type UUID, a data version, and a strict payload codec.
+The product owns the document envelope and hosted-plugin payload. Unsupported
+node data is reported to that product instead of becoming an executable node.
+Graph links retain stable port keys; compilation resolves them to local indices
+without changing the saved graph. Missing native ports remain recoverable links.
 
 ## Invariants
 
@@ -132,6 +134,14 @@ passes a short-lived `ScheduleView` to each sub-plugin call. The caller only
 adapts host buffers and binds the sub-plugin processors.
 
 ### Some state has to survive a program swap
+
+Each placement has a persistent `NodeInstanceId` and a local `NodeId` for the
+active document. A delay ring follows the combination of `DelayLineId` and
+its writer for as long as that pairing stays in consecutive publications.
+Moving a writer away and back breaks continuity even if the audio thread
+skips the intermediate program. A read with no writer has no ring and returns
+zero. A writer with no input advances the shared ring with zeros so every
+tap can finish its tail. The sample loop uses compact indices.
 
 Recompiling happens on every drag of every control. State that represents where
 a running process *is* — LFO phases, delay ring contents, latch registers, the

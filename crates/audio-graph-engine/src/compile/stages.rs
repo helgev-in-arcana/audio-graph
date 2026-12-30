@@ -19,14 +19,15 @@
 //! is what lets a sidechain be drawn on the canvas rather than wired behind
 //! it.
 
-use crate::compile::{Line, NO_WRITER};
-use crate::graph::{Graph, NodeId};
+use super::resolve::ResolvedGraph as Graph;
+use crate::compile::Line;
+use crate::graph::NodeId;
 use crate::ir::Chunking;
 use crate::nodes::NodeKind;
 use crate::port::PortType;
 
 /// How a program's nodes divide into stages.
-pub(crate) struct Plan {
+pub(super) struct Plan {
     /// What each stage runs at, in the order they run.
     pub stages: Vec<Chunking>,
     /// Which stage each entry of `order` belongs to.
@@ -57,7 +58,7 @@ type Component = Option<usize>;
 /// that pair by construction: an edge crossing it would have been a boundary
 /// and put them on different levels. So sorting by the pair gives an order
 /// every edge points forwards along, whichever way the second half is read.
-pub(crate) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
+pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
     let n = order.len();
     let at = |id: NodeId| order.iter().position(|&node| node == id);
 
@@ -146,9 +147,9 @@ fn components(
     // unwritten read is silence whenever it is asked.
     let mut regions: Vec<Vec<bool>> = Vec::new();
     for line in lines {
-        if !matches!(line.ty, PortType::Audio { .. }) || line.writer == NO_WRITER {
+        let (PortType::Audio { .. }, Some(writer)) = (line.ty, line.writer) else {
             continue;
-        }
+        };
         let mut ends: Vec<usize> = order
             .iter()
             .enumerate()
@@ -161,7 +162,7 @@ fn components(
         if ends.is_empty() {
             continue;
         }
-        ends.extend(at(line.writer));
+        ends.extend(at(writer));
 
         let downstream = spread(&ends, forward, n);
         let upstream = spread(&ends, backward, n);

@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/nice-plug"]
 members = [
     "crates/audio-graph-settings",
     "crates/plugin-host-api",
     "crates/plugin-module",
+    "crates/plugin-test-support",
     "crates/host-window",
     "crates/vst3-host",
     "crates/vst3-host-view",
@@ -20,13 +22,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 plugin-host-api = { path = "crates/plugin-host-api" }
 plugin-module = { path = "crates/plugin-module" }
+plugin-test-support = { path = "crates/plugin-test-support" }
+clap-test-plugin = { path = "crates/clap-test-plugin" }
+vst3-test-plugin = { path = "crates/vst3-test-plugin" }
 vst3-host = { path = "crates/vst3-host" }
 vst3-host-view = { path = "crates/vst3-host-view" }
 host-window = { path = "crates/host-window" }
@@ -40,7 +45,11 @@ vst3 = "0.3.0"
 clap-sys = "0.5.0"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = { version = "1.28", features = ["v4"] }
 # Test-only: reads a developer's `.env` for the plugins installed on their
 # machine. See `.env.example`.
 dotenvy = "0.15"
+
+[patch.crates-io]
+nice-plug = { path = "vendor/nice-plug" }

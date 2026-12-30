@@ -14,7 +14,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -118,6 +118,8 @@ pub mod ask {
     pub const FAIL_SAVE: f64 = 13.0;
     pub const REPORT_TRANSPORT: f64 = 14.0;
 }
+
+const OVERSIZED_MODE: f64 = 3.0;
 
 /// Bit positions in [`PARAM_ACTIVE_PORTS`].
 pub const OUTPUT_PORT_BIT: u32 = 8;
@@ -293,6 +295,10 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 
 /// Counts `init`/`deinit` invocations to verify balanced lifecycle initialization.
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
+static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
+static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
+static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
+static REJECT_ACTIVATION: AtomicBool = AtomicBool::new(false);
 
 /// How many times `clap_entry.init` has been called without a matching
 /// `deinit`.
@@ -300,7 +306,20 @@ pub fn entry_depth() -> u32 {
     ENTRY_DEPTH.load(Ordering::Acquire)
 }
 
-unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
+unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
+    // Each test loads its own module copy, so layout faults stay local to that native module.
+    let name = if path.is_null() {
+        &[][..]
+    } else {
+        unsafe { CStr::from_ptr(path) }.to_bytes()
+    };
+    OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
+    OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
+    SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
+    REJECT_ACTIVATION.store(
+        name.ends_with(b".reject-activation.clap"),
+        Ordering::Release,
+    );
     ENTRY_DEPTH.fetch_add(1, Ordering::AcqRel);
     true
 }
@@ -370,7 +389,14 @@ unsafe extern "C" fn factory_create(
         metadata_read: 0,
         pending_gui: false,
         fail_save: false,
-        params: Params::default(),
+        params: Params {
+            mode: if OVERSIZED_AT_LOAD.load(Ordering::Acquire) {
+                OVERSIZED_MODE
+            } else {
+                0.0
+            },
+            ..Params::default()
+        },
         held: [false; 128],
         host,
         active: false,
@@ -430,9 +456,8 @@ unsafe extern "C" fn plugin_activate(
     let Some(instance) = (unsafe { Instance::from_host(plugin) }) else {
         return false;
     };
-    // A plugin is entitled to refuse a configuration, and a test needs a way to
-    // make it: an impossible rate is the trigger.
-    if sample_rate <= 0.0 || !instance.initialised {
+    // A child can reject activation after its ports have passed discovery.
+    if sample_rate <= 0.0 || !instance.initialised || REJECT_ACTIVATION.load(Ordering::Acquire) {
         return false;
     }
     instance.active = true;
@@ -1239,9 +1264,24 @@ static EXT_AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports {
     get: Some(audio_ports_get),
 };
 
-unsafe extern "C" fn audio_ports_count(_plugin: *const clap_plugin, _is_input: bool) -> u32 {
-    // Two ports in each direction: main stereo pair and auxiliary stereo pair.
-    2
+unsafe extern "C" fn audio_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+    if is_input
+        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| {
+            !i.active
+                && (i.params.mode == OVERSIZED_MODE
+                    || (i.wide_metadata && OVERSIZED_ON_RESCAN.load(Ordering::Acquire)))
+        })
+    {
+        // The final ordinal is one greater than a stored u16 bus identifier can represent.
+        u32::from(u16::MAX) + 2
+    } else if is_input
+        && SINGLE_INPUT_UNTIL_RESCAN.load(Ordering::Acquire)
+        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.wide_metadata)
+    {
+        1
+    } else {
+        2
+    }
 }
 
 unsafe extern "C" fn audio_ports_get(
@@ -1257,6 +1297,7 @@ unsafe extern "C" fn audio_ports_get(
         (true, 0) | (false, 0) => "Main",
         (true, 1) => "Sidechain",
         (false, 1) => "Aux Out",
+        (true, index) if index < unsafe { audio_ports_count(plugin, true) } => "Aux",
         _ => return false,
     };
     let out = unsafe { &mut *info };

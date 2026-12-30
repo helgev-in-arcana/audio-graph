@@ -7,6 +7,7 @@
 //! Adding plugins, removing nodes, and replacing the document are deferred so
 //! the main thread can update the graph and its native children together.
 
+use audio_graph_engine::{DelayLineView, PortKey};
 use std::path::PathBuf;
 
 use audio_graph_engine::{
@@ -124,8 +125,8 @@ impl PluginTab {
 /// happen inside a draw callback.
 pub enum GraphAction {
     Edit(GraphEdit),
-    OpenSubEditor(usize),
-    CloseSubEditor(usize),
+    OpenSubEditor(NodeId),
+    CloseSubEditor(NodeId),
     /// Pin or unpin a module in the add-node menu. The canvas cannot do it
     /// itself because the answer outlives the frame: it is written to the
     /// config and it reorders the list the menu is reading.
@@ -137,6 +138,9 @@ pub enum GraphAction {
 
 /// What the canvas needs to know about the world outside the graph.
 pub struct GraphContext<'a> {
+    pub epoch: u64,
+    pub plugin_names: &'a [(NodeId, String)],
+    pub instances_by_node: &'a [(NodeId, subhost_adapter::InstanceId)],
     /// What can be loaded, scanned from the plugin directories.
     pub plugins: &'a [PluginEntry],
     /// Indexed by instance number, so a plugin node can look itself up.
@@ -172,6 +176,8 @@ const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.4..=2.0;
 
 /// Canvas state that belongs to the view rather than to the patch.
 pub struct GraphEditor {
+    delay_lines: Vec<DelayLineView>,
+    epoch: Option<u64>,
     pan: Vec2,
     /// Canvas scale. Applied to positions *and* to the style the nodes are
     /// drawn with, so a zoomed-out node is a smaller node rather than the same
@@ -184,10 +190,10 @@ pub struct GraphEditor {
     dragging: Option<(NodeId, Vec2)>,
     /// An output port the user has picked up but not yet dropped, and which
     /// of the node's outputs it was.
-    linking: Option<(NodeId, u8)>,
-    /// The instance a plugin node is learning a parameter socket for, and its
-    /// last touch when learning was armed. See [`NodeUi::learning`].
-    learning: Option<(usize, u32)>,
+    linking: Option<(NodeId, PortKey)>,
+    /// Learning is tied to both the document node and its runtime occupant.
+    /// See [`NodeUi::learning`].
+    learning: Option<(NodeId, u64, u32)>,
     /// Where a right-click asked for a new node, in graph coordinates.
     add_at: Option<Pos2>,
     /// Where to draw the add-node menu, in screen coordinates. The place the
@@ -207,6 +213,8 @@ pub struct GraphEditor {
 impl Default for GraphEditor {
     fn default() -> GraphEditor {
         GraphEditor {
+            delay_lines: Vec::new(),
+            epoch: None,
             pan: Vec2::ZERO,
             zoom: 1.0,
             dragging: None,
@@ -224,6 +232,15 @@ impl Default for GraphEditor {
 impl GraphEditor {
     /// Draw the canvas. Returns whether the graph was modified.
     pub fn ui(&mut self, ui: &mut egui::Ui, graph: &mut Graph, ctx: &GraphContext<'_>) -> bool {
+        if self.epoch != Some(ctx.epoch) {
+            self.epoch = Some(ctx.epoch);
+            self.dragging = None;
+            self.linking = None;
+            self.learning = None;
+            self.add_at = None;
+            self.add_screen = None;
+            self.actions.clear();
+        }
         let mut changed = false;
 
         self.toolbar(ui, graph, ctx);
@@ -284,9 +301,10 @@ impl GraphEditor {
         let origin = canvas.min + self.pan;
         let mut ports: Vec<Placed> = Vec::with_capacity(graph.nodes.len());
         let mut to_remove: Option<NodeId> = None;
-        let mut to_connect: Option<(NodeId, u8, NodeId, u8)> = None;
-        let mut to_disconnect: Option<(NodeId, u8)> = None;
+        let mut to_connect: Option<(NodeId, PortKey, NodeId, PortKey)> = None;
+        let mut to_disconnect: Option<(NodeId, PortKey)> = None;
 
+        DelayLineView::refresh(&mut self.delay_lines, graph);
         for index in 0..graph.nodes.len() {
             let id = graph.nodes[index].id;
             let pos =
@@ -320,23 +338,36 @@ impl GraphEditor {
         // Drawing the links, now that every node has been placed.
         let mut shapes: Vec<egui::Shape> = Vec::with_capacity(graph.links.len() + 1);
         for link in &graph.links {
-            let from = ports.iter().find(|p| p.id == link.from);
-            let to = ports.iter().find(|p| p.id == link.to);
+            let from = ports.iter().find(|p| p.id == link.from.node);
+            let to = ports.iter().find(|p| p.id == link.to.node);
             if let (Some(from), Some(to)) = (from, to)
-                && let Some(&source) = from.outputs.get(link.from_port as usize)
-                && let Some(&target) = to.inputs.get(link.to_port as usize)
+                && let Some(&source) = from
+                    .outputs
+                    .iter()
+                    .find(|(key, _)| *key == link.from.port)
+                    .map(|(_, position)| position)
+                && let Some(&target) = to
+                    .inputs
+                    .iter()
+                    .find(|(key, _)| *key == link.to.port)
+                    .map(|(_, position)| position)
             {
                 let colour = from
                     .output_colours
-                    .get(link.from_port as usize)
-                    .copied()
+                    .iter()
+                    .find(|(key, _)| *key == link.from.port)
+                    .map(|(_, colour)| *colour)
                     .unwrap_or_else(|| ui.visuals().weak_text_color());
                 shapes.push(link_shape(source, target, colour.gamma_multiply(0.85)));
             }
         }
         if let Some((from, from_port)) = self.linking
             && let Some(node) = ports.iter().find(|p| p.id == from)
-            && let Some(&source) = node.outputs.get(from_port as usize)
+            && let Some(&source) = node
+                .outputs
+                .iter()
+                .find(|(key, _)| *key == from_port)
+                .map(|(_, position)| position)
             && let Some(pointer) = ui.ctx().pointer_latest_pos()
         {
             shapes.push(link_shape(
@@ -470,12 +501,6 @@ impl GraphEditor {
 
         let inputs = graph.nodes[index].kind.input_ports();
         let outputs = graph.nodes[index].kind.output_ports();
-        // Not `title()`: a plugin node is named for what is loaded in it,
-        // and only the wrapper knows what that is.
-        let title = graph.nodes[index]
-            .kind
-            .ui_title(&node_ui(ctx, self.learning, &[]));
-
         let zoom = self.zoom;
         let width = NODE_WIDTH * zoom;
         let body = Rect::from_min_size(pos, Vec2::new(width, 0.0));
@@ -485,7 +510,7 @@ impl GraphEditor {
                 // same id namespace: two nodes of a kind then share one combo
                 // box's open/closed state and one button's click, and the
                 // second one drawn wins. Node id makes each node its own world.
-                .id_salt(("graph-node", id))
+                .id_salt(("graph-node", ctx.epoch, id))
                 // The Ui's background covers its measured frame and sits behind
                 // its controls, so empty space moves the node without taking
                 // clicks or value drags away from those controls.
@@ -530,26 +555,29 @@ impl GraphEditor {
         // control has nothing left to say, and greying it out where it sits
         // says so better than a line of prose under the node.
         let connected: Vec<bool> = (0..inputs.len())
-            .map(|i| graph.source_of(id, i as u8).is_some())
+            .map(|i| graph.source_of(id, inputs[i].key).is_some())
             .collect();
         // And what each of them is carrying: the value at the other end of the
         // link, which is exactly what the node reads in place of its own.
         let arriving: Vec<Option<f64>> = (0..inputs.len())
             .map(|i| {
-                let from = graph.source_of(id, i as u8)?;
+                let from = graph.source_of(id, inputs[i].key)?;
                 ctx.sockets
                     .iter()
-                    .find(|&&(socket, _)| socket == from)
+                    .find(|&&(socket, _)| socket == (from.node, from.port))
                     .map(|&(_, value)| value)
             })
             .collect();
+
+        let context = || node_ui(ctx, id, self.learning, &arriving, &self.delay_lines);
+        let title = graph.nodes[index].kind.ui_title(&context());
 
         // What the node's own controls asked the wrapper for, and which socket
         // the user asked to take away. Both are carried out after the closure
         // has given the graph back.
         let mut actions: Vec<NodeAction> = Vec::new();
-        let mut dropped: Option<u8> = None;
-        let mut dropped_output: Option<u8> = None;
+        let mut dropped: Option<PortKey> = None;
+        let mut dropped_output: Option<PortKey> = None;
 
         let response = frame.show(&mut child, |ui| {
             ui.set_width(width - 2.0 * margin);
@@ -583,7 +611,7 @@ impl GraphEditor {
                         outcome.changed = true;
                     }
                 }
-                let mut cx = node_ui(ctx, self.learning, &arriving);
+                let mut cx = context();
                 outcome.changed |= graph.nodes[index].kind.title_controls(ui, &mut cx);
                 actions.append(&mut cx.actions);
             };
@@ -643,7 +671,7 @@ impl GraphEditor {
                         outcome.changed = true;
                     }
                 }
-                let mut cx = node_ui(ctx, self.learning, &arriving);
+                let mut cx = context();
                 let changed = graph.nodes[index].kind.controls(ui, &mut cx);
                 actions.append(&mut cx.actions);
                 changed
@@ -674,12 +702,15 @@ impl GraphEditor {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(port.name.as_ref());
                             if remove_button(ui, port.remove, "remove this output") {
-                                dropped_output = Some(i as u8);
+                                dropped_output = Some(port.key);
                             }
-                            let mut cx = node_ui(ctx, self.learning, &arriving);
-                            outcome.changed |=
-                                graph.nodes[index].kind.output_control(ui, i as u8, &mut cx);
-                            actions.append(&mut cx.actions);
+                            if let Ok(port_index) = u8::try_from(i) {
+                                let mut cx = context();
+                                outcome.changed |= graph.nodes[index]
+                                    .kind
+                                    .output_control(ui, port_index, &mut cx);
+                                actions.append(&mut cx.actions);
+                            }
                         });
                     })
                     .response
@@ -709,7 +740,7 @@ impl GraphEditor {
                     })
                     .inner;
                 if clicked {
-                    graph.nodes[index].kind.add_output();
+                    graph.add_output(id);
                     outcome.changed = true;
                 }
             }
@@ -737,7 +768,7 @@ impl GraphEditor {
                             // you may want gone, and taking it away is exactly
                             // what cuts the link.
                             if remove_button(ui, port.remove, "remove this input") {
-                                dropped = Some(i as u8);
+                                dropped = Some(port.key);
                             }
                             let rest =
                                 egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -746,11 +777,13 @@ impl GraphEditor {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(port.name.as_ref());
-                                    let mut cx = node_ui(ctx, self.learning, &arriving);
-                                    outcome.changed |= graph.nodes[index]
-                                        .kind
-                                        .input_control(ui, i as u8, wired, &mut cx);
-                                    actions.append(&mut cx.actions);
+                                    if let Ok(port_index) = u8::try_from(i) {
+                                        let mut cx = context();
+                                        outcome.changed |= graph.nodes[index]
+                                            .kind
+                                            .input_control(ui, port_index, wired, &mut cx);
+                                        actions.append(&mut cx.actions);
+                                    }
                                 },
                             );
                         });
@@ -765,28 +798,16 @@ impl GraphEditor {
             if let Some(label) = add_label
                 && ui.small_button("+").on_hover_text(label).clicked()
             {
-                graph.nodes[index].kind.add_input();
+                graph.add_input(id);
                 outcome.changed = true;
             }
         });
 
-        // A socket the user took away. The node has already shrunk itself; all
-        // that is left is the graph's half — cutting what was plugged in, and
-        // sliding every later socket's link down so it still means the socket
-        // it meant before.
         if let Some(port) = dropped {
-            let count = graph.nodes[index].kind.remove_input(port);
-            if count > 0 {
-                graph.drop_inputs(id, port, count);
-                outcome.changed = true;
-            }
+            outcome.changed |= graph.remove_input(id, port);
         }
         if let Some(port) = dropped_output {
-            let count = graph.nodes[index].kind.remove_output(port);
-            if count > 0 {
-                graph.drop_outputs(id, port, count);
-                outcome.changed = true;
-            }
+            outcome.changed |= graph.remove_output(id, port);
         }
         for action in actions {
             self.actions.push(match action {
@@ -794,9 +815,16 @@ impl GraphEditor {
                 NodeAction::CloseSubEditor(instance) => GraphAction::CloseSubEditor(instance),
                 // Learning is the canvas's own state, not something the
                 // wrapper has to do.
-                NodeAction::Learn(instance) => {
-                    let since = ctx.touched.get(instance).map_or(0, |touch| touch.edit);
-                    self.learning = Some((instance, since));
+                NodeAction::Learn(node) => {
+                    if let Some((_, instance)) =
+                        ctx.instances_by_node.iter().find(|(id, _)| *id == node)
+                    {
+                        let since = ctx
+                            .touched
+                            .get(instance.index as usize)
+                            .map_or(0, |touch| touch.edit);
+                        self.learning = Some((node, instance.generation, since));
+                    }
                     continue;
                 }
                 NodeAction::StopLearning => {
@@ -846,16 +874,22 @@ impl GraphEditor {
                 .copied()
                 .unwrap_or(rect.min.y + (PORT_TOP + i as f32 * PORT_SPACING) * zoom);
             let centre = Pos2::new(rect.min.x, y);
-            let connected = graph.source_of(id, i as u8).is_some();
+            let connected = graph.source_of(id, inputs[i].key).is_some();
             let socket = Socket {
                 colour: socket_colour(port),
                 connected,
                 name: &format!("{} ({})", port.name, port.ty.label()),
             };
-            if self.port(ui, &painter, (id, i as u8), centre, socket) {
-                outcome.clicked_input = Some(i as u8);
+            if self.port(
+                ui,
+                &painter,
+                (ctx.epoch, id, false, port.key),
+                centre,
+                socket,
+            ) {
+                outcome.clicked_input = Some(port.key);
             }
-            outcome.input_ports.push(centre);
+            outcome.input_ports.push((port.key, centre));
         }
         for (i, port) in outputs.iter().enumerate() {
             let y = output_rows
@@ -866,22 +900,21 @@ impl GraphEditor {
             let connected = graph
                 .links
                 .iter()
-                .any(|l| l.from == id && l.from_port == i as u8);
+                .any(|l| l.from.node == id && l.from.port == port.key);
             let colour = socket_colour(port);
             let socket = Socket {
                 colour,
                 connected,
                 name: &format!("{} ({})", port.name, port.ty.label()),
             };
-            // Output keys start past the inputs so the two never collide.
-            let key = (id, 128 + i as u8);
+            let key = (ctx.epoch, id, true, port.key);
             if self.port(ui, &painter, key, centre, socket) {
-                outcome.clicked_output = Some(i as u8);
+                outcome.clicked_output = Some(port.key);
             }
             // The link takes the colour of the socket it leaves, so a cable can
             // be followed across a crowded canvas without tracing it.
-            outcome.output_ports.push(centre);
-            outcome.output_colours.push(colour);
+            outcome.output_ports.push((port.key, centre));
+            outcome.output_colours.push((port.key, colour));
         }
 
         outcome
@@ -892,10 +925,9 @@ impl GraphEditor {
         &self,
         ui: &mut egui::Ui,
         painter: &egui::Painter,
-        // The node and which of its ports this is — 0 for the output. Keyed on
-        // identity rather than on position, because a port's position changes
+        // Keyed on identity rather than on position, because a port's position changes
         // every frame of a drag and two of them can land on the same pixel.
-        which: (NodeId, u8),
+        which: (u64, NodeId, bool, PortKey),
         centre: Pos2,
         socket: Socket<'_>,
     ) -> bool {
@@ -973,10 +1005,18 @@ impl GraphEditor {
                                     ("Audio delay", PortType::STEREO),
                                     ("Param delay", PortType::Param),
                                 ] {
-                                    if ui.button(label).clicked() {
-                                        graph.add_delay(ty, [at.x, at.y]);
-                                        added = true;
-                                        close = true;
+                                    if ui
+                                        .add_enabled(
+                                            graph.remaining_node_ids() >= 2,
+                                            egui::Button::new(label),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Adding a delay requires space for two nodes.",
+                                        )
+                                        .clicked()
+                                    {
+                                        added = graph.try_add_delay(ty, [at.x, at.y]).is_some();
+                                        close = added;
                                     }
                                 }
                             });
@@ -1003,10 +1043,19 @@ impl GraphEditor {
                                         if *g != group {
                                             continue;
                                         }
-                                        if ui.button(*label).clicked() {
-                                            graph.add(kind.clone(), [at.x, at.y]);
-                                            added = true;
-                                            close = true;
+                                        if ui
+                                            .add_enabled(
+                                                graph.remaining_node_ids() > 0,
+                                                egui::Button::new(*label),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "No more nodes can be added to this document.",
+                                            )
+                                            .clicked()
+                                        {
+                                            added =
+                                                graph.try_add(kind.clone(), [at.x, at.y]).is_some();
+                                            close = added;
                                         }
                                     }
                                 });
@@ -1015,7 +1064,7 @@ impl GraphEditor {
 
                         let ui = &mut cols[1];
                         ui.strong("Plugin");
-                        match ctx.free_instance {
+                        match ctx.free_instance.filter(|_| graph.remaining_node_ids() > 0) {
                             Some(_) => {
                                 ui.horizontal(|ui| {
                                     ui.label("filter");
@@ -1081,7 +1130,11 @@ impl GraphEditor {
                                 });
                             }
                             None => {
-                                ui.weak("no free instance — the wrapper is full");
+                                ui.weak(if graph.remaining_node_ids() == 0 {
+                                    "This document has reached its node limit."
+                                } else {
+                                    "no free instance — the wrapper is full"
+                                });
                                 // Nothing to list, but the menu keeps its shape.
                                 ui.allocate_space(egui::vec2(0.0, LIST_HEIGHT));
                             }
@@ -1257,10 +1310,24 @@ fn plugin_row(ui: &mut egui::Ui, entry: &PluginEntry) -> RowHit {
 /// separate asks.
 fn node_ui<'a>(
     ctx: &'a GraphContext<'a>,
-    learning: Option<(usize, u32)>,
+    node: NodeId,
+    learning: Option<(NodeId, u64, u32)>,
     inputs: &'a [Option<f64>],
+    delay_lines: &'a [DelayLineView],
 ) -> NodeUi<'a> {
     NodeUi {
+        node,
+        delay_lines,
+        plugin_name: ctx
+            .plugin_names
+            .iter()
+            .find(|(id, _)| *id == node)
+            .map(|(_, name)| name.as_str()),
+        instance: ctx
+            .instances_by_node
+            .iter()
+            .find(|(id, _)| *id == node)
+            .map(|(_, instance)| *instance),
         inputs,
         touched: ctx.touched,
         learning,
@@ -1288,10 +1355,10 @@ struct Socket<'a> {
 /// Where one node's sockets ended up on screen, for the links to find.
 struct Placed {
     id: NodeId,
-    outputs: Vec<Pos2>,
+    outputs: Vec<(PortKey, Pos2)>,
     /// One per output, so a link can take the colour of the socket it leaves.
-    output_colours: Vec<Color32>,
-    inputs: Vec<Pos2>,
+    output_colours: Vec<(PortKey, Color32)>,
+    inputs: Vec<(PortKey, Pos2)>,
 }
 
 /// What one node's frame reported back.
@@ -1299,11 +1366,11 @@ struct Placed {
 struct NodeOutcome {
     changed: bool,
     remove: bool,
-    clicked_input: Option<u8>,
-    clicked_output: Option<u8>,
-    output_ports: Vec<Pos2>,
-    output_colours: Vec<Color32>,
-    input_ports: Vec<Pos2>,
+    clicked_input: Option<PortKey>,
+    clicked_output: Option<PortKey>,
+    output_ports: Vec<(PortKey, Pos2)>,
+    output_colours: Vec<(PortKey, Color32)>,
+    input_ports: Vec<(PortKey, Pos2)>,
 }
 
 /// `base` with every size in it multiplied by `zoom`.
@@ -1374,6 +1441,8 @@ mod tests {
         instances: Vec<InstanceView>,
         touched: Vec<audio_graph_engine::Touch>,
         shapes: Vec<egui::Shape>,
+        epoch: u64,
+        instances_by_node: Vec<(NodeId, subhost_adapter::InstanceId)>,
     }
 
     impl Canvas {
@@ -1386,6 +1455,8 @@ mod tests {
                 instances: Vec::new(),
                 touched: Vec::new(),
                 shapes: Vec::new(),
+                epoch: 0,
+                instances_by_node: Vec::new(),
             }
         }
 
@@ -1402,8 +1473,13 @@ mod tests {
             let editor = &mut self.editor;
             let graph = &mut self.graph;
             let (instances, touched) = (&self.instances, &self.touched);
+            let instances_by_node = &self.instances_by_node;
+            let epoch = self.epoch;
             let output = self.ctx.run_ui(input, |ui| {
                 let context = GraphContext {
+                    epoch,
+                    plugin_names: &[],
+                    instances_by_node,
                     plugins: &[],
                     instances,
                     touched,
@@ -1450,18 +1526,20 @@ mod tests {
             canvas
         }
 
+        fn node_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+            self.shapes.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == self.ctx.style_of(self.ctx.theme()).visuals.panel_fill
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+        }
+
         fn node_rect(&self) -> Rect {
-            self.shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    egui::Shape::Rect(shape)
-                        if shape.fill == self.ctx.style_of(self.ctx.theme()).visuals.panel_fill
-                            && shape.rect.width() < 400.0 =>
-                    {
-                        Some(shape.rect)
-                    }
-                    _ => None,
-                })
+            self.node_rects()
                 .max_by(|a, b| a.area().total_cmp(&b.area()))
                 .expect("node frame")
         }
@@ -1596,6 +1674,107 @@ mod tests {
         assert_eq!(canvas.editor.pan, Vec2::ZERO);
     }
 
+    /// A new delay leaves both node frames and the reader's input sockets clear.
+    #[test]
+    fn new_delay_nodes_do_not_overlap() {
+        for ty in [PortType::STEREO, PortType::Param] {
+            for zoom in [0.4, 1.0, 1.6] {
+                let mut canvas = Canvas::new();
+                canvas.editor.zoom = zoom;
+                canvas.graph = Graph::new();
+                canvas.graph.add_delay(ty, [40.0, 40.0]);
+                canvas.frame(Vec::new());
+                let frames: Vec<_> = canvas.node_rects().collect();
+                let [write, read] = frames.as_slice() else {
+                    panic!("expected two delay frames, got {frames:?}");
+                };
+                assert!(
+                    write.right() < read.left() - PORT_RADIUS * zoom,
+                    "{frames:?}"
+                );
+            }
+        }
+    }
+
+    /// Only a committed maximum can shorten the manual delay, even across multiple frames.
+    #[test]
+    fn typing_a_delay_maximum_applies_the_whole_number_or_cancels() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        for time in [0.25, 1.5] {
+            for finish in [Key::Enter, Key::Tab, Key::Escape] {
+                let mut canvas = Canvas::new();
+                canvas.graph = Graph::new();
+                let (_, read) = canvas.graph.add_delay(PortType::STEREO, [40.0, 40.0]);
+                let NodeKind::DelayRead(tap) = &mut canvas.graph.node_mut(read).unwrap().kind
+                else {
+                    unreachable!()
+                };
+                tap.time = time;
+                tap.max_time = 2.0;
+                let times = |canvas: &Canvas| match &canvas.graph.node(read).unwrap().kind {
+                    NodeKind::DelayRead(tap) => (tap.max_time, tap.time),
+                    _ => unreachable!(),
+                };
+                for _ in 0..3 {
+                    canvas.frame(vec![]);
+                }
+                let field = canvas.text_rect("2.00").center();
+                canvas.button(field, PointerButton::Primary, true);
+                canvas.button(field, PointerButton::Primary, false);
+                canvas.frame(vec![]);
+                canvas.frame(key(Key::A, Modifiers::COMMAND));
+                for digit in ["0", ".", "5"] {
+                    canvas.frame(vec![Event::Text(digit.into())]);
+                    assert_eq!(times(&canvas), (2.0, time));
+                }
+                canvas.frame(key(finish, Modifiers::NONE));
+                canvas.frame(vec![]);
+                if finish == Key::Escape {
+                    assert_eq!(times(&canvas), (2.0, time));
+                } else {
+                    assert_eq!(times(&canvas), (0.5, time.min(0.5)), "{finish:?}");
+                }
+            }
+        }
+    }
+
+    /// Dragging the maximum adjusts the manual delay before the pointer is released.
+    #[test]
+    fn dragging_a_delay_maximum_is_live() {
+        let mut canvas = Canvas::new();
+        canvas.graph = Graph::new();
+        let (_, read) = canvas.graph.add_delay(PortType::STEREO, [40.0, 40.0]);
+        let NodeKind::DelayRead(tap) = &mut canvas.graph.node_mut(read).unwrap().kind else {
+            unreachable!()
+        };
+        tap.time = 2.0;
+        tap.max_time = 2.0;
+        for _ in 0..3 {
+            canvas.frame(vec![]);
+        }
+        let field = canvas.text_rect("2.00").center();
+        canvas.button(field, egui::PointerButton::Primary, true);
+        canvas.frame(vec![egui::Event::PointerMoved(
+            field - Vec2::new(50.0, 0.0),
+        )]);
+        let NodeKind::DelayRead(tap) = &canvas.graph.node(read).unwrap().kind else {
+            unreachable!()
+        };
+        assert!(tap.max_time < 2.0);
+        assert_eq!(tap.time, tap.max_time);
+    }
+
     /// Buttons and ports retain their clicks above the node's drag surface.
     #[test]
     fn node_buttons_and_ports_keep_their_clicks() {
@@ -1612,7 +1791,10 @@ mod tests {
         );
         canvas.button(port, egui::PointerButton::Primary, true);
         canvas.button(port, egui::PointerButton::Primary, false);
-        assert_eq!(canvas.editor.linking, Some((canvas.graph.nodes[0].id, 0)));
+        assert_eq!(
+            canvas.editor.linking,
+            Some((canvas.graph.nodes[0].id, PortKey::Fixed(0)))
+        );
         assert_eq!(canvas.graph.nodes[0].pos, before);
         assert_eq!(canvas.editor.pan, Vec2::ZERO);
     }
@@ -1672,18 +1854,59 @@ mod tests {
     fn a_key_split_draws_however_its_bands_are_ordered() {
         let mut canvas = Canvas::new();
         canvas.graph.add(
-            NodeKind::KeySplit(audio_graph_engine::KeySplit {
-                splits: vec![32, 64, 96],
-            }),
+            NodeKind::KeySplit(audio_graph_engine::KeySplit::new(vec![32, 64, 96])),
             [40.0, 40.0],
         );
         // And with one band, which is the other end of the same node: every
         // row is a held remove button and a control with nothing under it.
         canvas.graph.add(
-            NodeKind::KeySplit(audio_graph_engine::KeySplit { splits: Vec::new() }),
+            NodeKind::KeySplit(audio_graph_engine::KeySplit::new(Vec::new())),
             [320.0, 40.0],
         );
         canvas.frame(Vec::new());
+    }
+
+    /// Opening the editor must preserve valid settings at either end of their controls.
+    #[test]
+    fn idle_frames_preserve_accepted_settings_at_widget_bounds() {
+        use audio_graph_engine::{Beats, Rate, Ratio, catalogue};
+
+        let mut examples = Vec::new();
+        for (_, _, mut kind) in catalogue() {
+            match &mut kind {
+                NodeKind::AudioIn(n) => n.bus = 1,
+                NodeKind::SlotIn(n) => n.slot = 31,
+                NodeKind::Lfo(n) => {
+                    n.rate = Rate::Hz(40.0);
+                    n.phase = 1.0;
+                    n.depth = 1.0;
+                    n.offset = -1.0;
+                }
+                NodeKind::KeySplit(n) => *n = audio_graph_engine::KeySplit::new([126, 0]),
+                NodeKind::AudioTremolo(n) => {
+                    n.keys.share = Ratio::new(16, 0);
+                    n.keys.rows[0].step = Beats::new(64, 4);
+                    n.fade_in_ms = 1000.0;
+                }
+                NodeKind::EnvelopeFollower(n) => n.release = 4.0,
+                NodeKind::Gate(n) => n.fade_out_ms = 1000.0,
+                _ => {}
+            }
+            examples.push(kind);
+        }
+
+        let mut rewritten = Vec::new();
+        for kind in examples {
+            kind.validate_settings().unwrap();
+            let mut canvas = Canvas::new();
+            canvas.graph = Graph::new();
+            let id = canvas.graph.add(kind.clone(), [40.0, 40.0]);
+            canvas.frame(Vec::new());
+            if canvas.graph.node(id).unwrap().kind != kind {
+                rewritten.push(kind.title());
+            }
+        }
+        assert!(rewritten.is_empty(), "idle drawing changed {rewritten:?}");
     }
 
     /// The zoom is clamped, and the clamp is not a place the pan can get stuck:
@@ -1711,7 +1934,6 @@ mod tests {
         canvas.graph = Graph::new();
         let node = canvas.graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
                 ports: PluginPorts::default(),
             }),
             [40.0, 40.0],
@@ -1732,22 +1954,80 @@ mod tests {
             _ => unreachable!(),
         };
 
+        canvas.instances_by_node = vec![(
+            node,
+            subhost_adapter::InstanceId {
+                index: 0,
+                generation: 1,
+            },
+        )];
+        canvas.frame(Vec::new());
         // Touched before learning was armed.
-        canvas.touched = vec![Touch { edit: 5, param: 9 }];
-        canvas.editor.learning = Some((0, 5));
+        canvas.touched = vec![Touch {
+            generation: 1,
+            edit: 5,
+            param: 9,
+        }];
+        canvas.editor.learning = Some((node, 1, 5));
         canvas.frame(Vec::new());
         assert!(params(&canvas).is_empty(), "an old touch is not a new one");
-        assert_eq!(canvas.editor.learning, Some((0, 5)), "still waiting");
+        assert_eq!(canvas.editor.learning, Some((node, 1, 5)), "still waiting");
 
-        canvas.touched = vec![Touch { edit: 6, param: 3 }];
+        canvas.touched = vec![Touch {
+            generation: 1,
+            edit: 6,
+            param: 3,
+        }];
         canvas.frame(Vec::new());
         assert_eq!(params(&canvas), vec![(3, "Cutoff".to_owned())]);
         assert_eq!(canvas.editor.learning, None, "one socket per arming");
 
         // Learning the same parameter again adds nothing.
-        canvas.editor.learning = Some((0, 6));
-        canvas.touched = vec![Touch { edit: 7, param: 3 }];
+        canvas.editor.learning = Some((node, 1, 6));
+        canvas.touched = vec![Touch {
+            generation: 1,
+            edit: 7,
+            param: 3,
+        }];
         canvas.frame(Vec::new());
         assert_eq!(params(&canvas).len(), 1);
+    }
+    /// A replacement document cannot inherit a drag even when its local IDs match.
+    #[test]
+    fn document_replacement_clears_endpoint_interactions() {
+        let mut canvas = Canvas::new();
+        canvas.frame(Vec::new());
+        canvas.editor.linking = Some((0, PortKey::Fixed(0)));
+        canvas.editor.dragging = Some((0, Vec2::ZERO));
+        canvas.epoch += 1;
+        canvas.frame(Vec::new());
+        assert!(canvas.editor.linking.is_none());
+        assert!(canvas.editor.dragging.is_none());
+    }
+
+    /// Exhausted document counters disable insertion while the canvas remains usable.
+    #[test]
+    fn the_add_menu_refuses_exhausted_node_identities() {
+        for remaining in [0, 1] {
+            let mut canvas = Canvas::new();
+            canvas.graph =
+                Graph::from_parts(Vec::new(), Vec::new(), NodeId::MAX - remaining).unwrap();
+            canvas.frame(Vec::new());
+            canvas.editor.add_at = Some(Pos2::new(80.0, 80.0));
+            canvas.editor.add_screen = Some(Pos2::new(80.0, 80.0));
+            for _ in 0..3 {
+                canvas.frame(Vec::new());
+            }
+            let delay = canvas.text_rect("Audio delay").center();
+            canvas.button(delay, egui::PointerButton::Primary, true);
+            canvas.button(delay, egui::PointerButton::Primary, false);
+            assert!(canvas.graph.nodes.is_empty());
+            assert_eq!(canvas.graph.remaining_node_ids(), remaining);
+            let ordinary = canvas.text_rect("Audio In").center();
+            canvas.button(ordinary, egui::PointerButton::Primary, true);
+            canvas.button(ordinary, egui::PointerButton::Primary, false);
+            assert_eq!(canvas.graph.nodes.len(), remaining as usize);
+            assert_eq!(canvas.graph.remaining_node_ids(), 0);
+        }
     }
 }

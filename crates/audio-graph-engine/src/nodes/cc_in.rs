@@ -5,7 +5,7 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Reads a controller off a note stream as a parameter signal.
 ///
@@ -26,16 +26,20 @@ use crate::port::{Port, PortType};
 /// it holds the last value rather than falling back to `initial`. `initial` is
 /// only what the controller reads as before it has ever been moved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CcIn {
     /// Controller number, `0..128`.
+    #[serde(rename = "cc")]
     pub cc: u8,
     /// MIDI channel, or `None` for any.
     ///
     /// Any is the default because a controller keyboard sends on whichever
     /// channel it is set to, and a patch that has not thought about channels
     /// should still work.
+    #[serde(rename = "channel", deserialize_with = "Option::deserialize")]
     pub channel: Option<u8>,
     /// What the value reads as until the controller is first moved.
+    #[serde(rename = "initial")]
     pub initial: f64,
 }
 
@@ -50,17 +54,30 @@ impl Default for CcIn {
     }
 }
 
+crate::nodes::persistence::impl_codec!(CcIn, |node: &CcIn| {
+    super::persistence::midi_values("channel", node.channel, 15)?;
+    super::persistence::midi_values("controller", [node.cc], 127)?;
+    super::persistence::finite([node.initial])
+});
+
+impl CcIn {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x99dabfe04b4f44b88da42d47087ec60f);
+
+    pub const DATA_VERSION: u32 = 1;
+}
+
 impl Node for CcIn {
     fn title(&self) -> String {
         "CC In".into()
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
@@ -98,7 +115,7 @@ impl Node for CcIn {
         ui.horizontal(|ui| {
             ui.label("CC");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.cc).range(0..=127))
+                .add(super::widgets::bounded_drag(&mut self.cc, 0..=127))
                 .on_hover_text(match self.cc {
                     1 => "modulation wheel",
                     2 => "breath",
@@ -121,7 +138,7 @@ impl Node for CcIn {
             }
             if let Some(channel) = &mut self.channel {
                 changed |= ui
-                    .add(egui::DragValue::new(channel).range(0..=15))
+                    .add(super::widgets::bounded_drag(channel, 0..=15))
                     .changed();
             }
         });

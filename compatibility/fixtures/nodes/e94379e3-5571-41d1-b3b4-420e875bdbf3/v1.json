@@ -1,0 +1,11 @@
+{
+  "type_uuid": "e94379e3-5571-41d1-b3b4-420e875bdbf3",
+  "data_version": 1,
+  "data": {
+    "in_lo": -1.0,
+    "in_hi": 1.0,
+    "out_lo": 0.0,
+    "out_hi": 1.0,
+    "clamp": true
+  }
+}

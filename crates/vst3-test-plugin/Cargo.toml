@@ -6,7 +6,8 @@ license.workspace = true
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+# Cargo needs a Rust library target to build the fixture as a dev-dependency.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 vst3.workspace = true

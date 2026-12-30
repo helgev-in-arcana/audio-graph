@@ -2,7 +2,7 @@
 //!
 //! Only compiled with the `ui` feature, which only the wrapper turns on. The CLI
 //! and the adapter link the same crate without egui in the tree at all —
-//! `cargo tree -p host-cli` is the check.
+//! `cargo tree -p host-cli -e normal` is the check.
 //!
 //! The feature exists so that a node's controls can sit in the node's own file
 //! rather than in a second `match` in the editor crate. Putting the canvas on
@@ -14,14 +14,9 @@
 //! learns any of that; it is handed a `Ui` the right size and a [`NodeUi`] of
 //! facts about the world outside the graph.
 
+pub use crate::graph::NODE_WIDTH;
 use crate::nodes::{Beats, Rate, Ratio};
-
-/// Standard width of a node's body in canvas units.
-///
-/// Here rather than in the editor because a node's controls are laid out against
-/// it — a combo box wider than the node it sits in is the kind of thing that
-/// only shows up once somebody adds a node.
-pub const NODE_WIDTH: f32 = 232.0;
+use crate::{DelayLineId, Graph, NodeKind, PortType};
 
 pub fn node_style(base: &egui::Style) -> egui::Style {
     let mut style = base.clone();
@@ -51,17 +46,19 @@ pub struct InstanceView {
 /// recorded and carried out afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeAction {
-    OpenSubEditor(usize),
-    CloseSubEditor(usize),
-    /// Arm learning on an instance: the next parameter moved in its window
+    OpenSubEditor(crate::NodeId),
+    CloseSubEditor(crate::NodeId),
+    /// Arm learning on a node: the next parameter moved in its window
     /// gets a socket. See [`NodeUi::learning`].
-    Learn(usize),
+    Learn(crate::NodeId),
     StopLearning,
 }
 
 /// The last parameter moved in one sub-plugin's own window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Touch {
+    /// A reused runtime slot must not supply an earlier occupant's edit.
+    pub generation: u64,
     /// Which edit this was, counted across every instance; 0 for an instance
     /// nobody has touched. Compared for change, never for order.
     pub edit: u32,
@@ -75,6 +72,10 @@ pub struct Touch {
 /// that is a node's business, and leaving it out is what keeps this crate from
 /// needing to know what a plugin format is.
 pub struct NodeUi<'a> {
+    pub node: crate::NodeId,
+    pub delay_lines: &'a [DelayLineView],
+    pub plugin_name: Option<&'a str>,
+    pub instance: Option<subhost_adapter::InstanceId>,
     /// How many slots the wrapper has, so a slot picker cannot point past the
     /// table.
     pub slot_count: usize,
@@ -102,10 +103,9 @@ pub struct NodeUi<'a> {
     pub instances: &'a [InstanceView],
     /// The last parameter moved in each instance's own window, by instance.
     pub touched: &'a [Touch],
-    /// The instance whose next touched parameter becomes a socket, and the
-    /// [`Touch::edit`] it had when learning was armed — a touch still carrying
-    /// that number happened before the user asked.
-    pub learning: Option<(usize, u32)>,
+    /// The node, runtime occupant generation, and edit seen when learning was armed.
+    /// Replacing a child must not apply an edit belonging to its previous occupant.
+    pub learning: Option<(crate::NodeId, u64, u32)>,
     /// List of requested actions queued for execution by the host wrapper.
     pub actions: Vec<NodeAction>,
 }
@@ -141,6 +141,28 @@ pub(crate) mod decimals {
 /// Colour for a warning that is not an error: a control that still works, but
 /// not the way the patch implies.
 pub(crate) const CAUTION: egui::Color32 = egui::Color32::from_rgb(200, 140, 60);
+
+/// Keyboard steps can follow the widget's own clamp. Enforce bounds at every write,
+/// leaving the displayed live signal and saved settings untouched on idle frames.
+pub(super) fn bounded_drag<T: egui::emath::Numeric>(
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+) -> egui::DragValue<'_> {
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let drag = egui::DragValue::from_get_set(move |edit| {
+        if let Some(number) = edit.filter(|number| number.is_finite()) {
+            *value = T::from_f64(number.clamp(lo, hi));
+        }
+        value.to_f64()
+    })
+    .range(range)
+    .clamp_existing_to_range(false);
+    if T::INTEGRAL {
+        drag.max_decimals(0).speed(0.25)
+    } else {
+        drag
+    }
+}
 
 /// A control that is only in effect while its socket is empty.
 ///
@@ -203,24 +225,90 @@ pub(crate) fn fallback(
     }
 }
 
-/// Which delay line a half belongs to.
-///
-/// One-based on screen for the same reason a slot is: the two halves are paired
-/// by this number and nothing else, so it has to be readable at a glance.
-pub(crate) fn line_control(ui: &mut egui::Ui, line: &mut u32) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("line");
-        let mut shown = *line + 1;
-        if ui
-            .add(egui::DragValue::new(&mut shown).range(1..=16))
-            .changed()
-        {
-            *line = shown.max(1) - 1;
-            changed = true;
+/// All endpoints in one frame use the same display numbers, even while the user
+/// moves an endpoint to a different line.
+pub struct DelayLineView {
+    id: DelayLineId,
+    ty: PortType,
+    has_writer: bool,
+    conflict: bool,
+}
+
+impl DelayLineView {
+    pub fn refresh(lines: &mut Vec<Self>, graph: &Graph) {
+        lines.clear();
+        for node in &graph.nodes {
+            let (id, ty, writes) = match &node.kind {
+                NodeKind::DelayWrite(w) => (w.line, w.ty, true),
+                NodeKind::DelayRead(r) => (r.line, r.ty, false),
+                _ => continue,
+            };
+            if let Some(line) = lines.iter_mut().find(|l| l.id == id) {
+                line.conflict |= line.ty != ty || (writes && line.has_writer);
+                line.has_writer |= writes;
+            } else {
+                lines.push(Self {
+                    id,
+                    ty,
+                    has_writer: writes,
+                    conflict: false,
+                });
+            }
         }
-    });
-    changed
+    }
+
+    fn accepts(&self, ty: PortType, writes: bool) -> bool {
+        !self.conflict && self.ty == ty && !(writes && self.has_writer)
+    }
+
+    fn label(&self, index: usize) -> String {
+        let number = index + 1;
+        if self.conflict {
+            format!("{number} (conflict)")
+        } else if !self.has_writer {
+            format!("{number} (no writer)")
+        } else {
+            number.to_string()
+        }
+    }
+}
+
+impl NodeUi<'_> {
+    pub(crate) fn line_label(&self, id: DelayLineId) -> String {
+        self.delay_lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.id == id)
+            .map_or_else(|| "?".into(), |(index, line)| line.label(index))
+    }
+}
+
+pub(crate) fn line_control(
+    ui: &mut egui::Ui,
+    cx: &NodeUi<'_>,
+    line: &mut DelayLineId,
+    ty: PortType,
+    writes: bool,
+) -> bool {
+    let original = *line;
+    egui::ComboBox::from_label("line")
+        .selected_text(cx.line_label(original))
+        .show_ui(ui, |ui| {
+            for (index, option) in cx.delay_lines.iter().enumerate() {
+                if option.id == original || option.accepts(ty, writes) {
+                    ui.push_id(option.id, |ui| {
+                        ui.selectable_value(line, option.id, option.label(index))
+                            .on_hover_text(option.id.to_string());
+                    });
+                }
+            }
+            if ui.selectable_label(false, "New line").clicked() {
+                *line = DelayLineId::new();
+            }
+        })
+        .response
+        .on_hover_text(original.to_string());
+    *line != original
 }
 
 /// Renders wrapper slot selector and displays current binding name and live value.
@@ -231,12 +319,9 @@ pub(crate) fn slot_picker(ui: &mut egui::Ui, slot: &mut usize, cx: &NodeUi<'_>) 
         // One-based on screen, zero-based in the data: the DAW's automation
         // lanes are called "Slot 1".."Slot 32", and disagreeing with them is how
         // a user binds the wrong control.
-        let mut shown = *slot + 1;
-        if ui
-            .add(egui::DragValue::new(&mut shown).range(1..=slots))
-            .changed()
-        {
-            *slot = shown.clamp(1, slots) - 1;
+        let mut shown = slot.saturating_add(1);
+        if ui.add(bounded_drag(&mut shown, 1..=slots)).changed() {
+            *slot = shown - 1;
             changed = true;
         }
         ui.label(format!(
@@ -273,14 +358,7 @@ pub(crate) fn key_control(ui: &mut egui::Ui, label: &str, key: &mut u8) -> bool 
         if !label.is_empty() {
             ui.label(label);
         }
-        let mut value = i32::from(*key);
-        if ui
-            .add(egui::DragValue::new(&mut value).range(0..=127))
-            .changed()
-        {
-            *key = value.clamp(0, 127) as u8;
-            changed = true;
-        }
+        changed |= ui.add(bounded_drag(key, 0..=127)).changed();
         key_name_label(ui, *key);
     });
     changed
@@ -341,12 +419,7 @@ pub(crate) fn rate_control(ui: &mut egui::Ui, rate: &mut Rate) -> bool {
         match rate {
             Rate::Hz(hz) => {
                 changed |= ui
-                    .add(
-                        egui::DragValue::new(hz)
-                            .speed(0.05)
-                            .range(0.0..=40.0)
-                            .suffix(" Hz"),
-                    )
+                    .add(bounded_drag(hz, Rate::HZ).speed(0.05).suffix(" Hz"))
                     .changed();
             }
             Rate::Beats(beats) => {
@@ -385,11 +458,7 @@ fn beats_parts(
     beats: &mut Beats,
 ) -> (bool, egui::Rect) {
     let mut changed = ui
-        .add(
-            egui::DragValue::new(&mut beats.num)
-                .speed(0.1)
-                .range(1..=Beats::MAX_NUM),
-        )
+        .add(bounded_drag(&mut beats.num, 1..=Beats::MAX_NUM).speed(0.1))
         .on_hover_text("beats")
         .changed();
     ui.label("/");
@@ -428,20 +497,12 @@ fn beats_parts(
 pub(crate) fn ratio_control(ui: &mut egui::Ui, ratio: &mut Ratio) -> bool {
     let first_floor = u32::from(ratio.second == 0);
     let mut changed = ui
-        .add(
-            egui::DragValue::new(&mut ratio.first)
-                .speed(0.1)
-                .range(first_floor..=Ratio::MAX),
-        )
+        .add(bounded_drag(&mut ratio.first, first_floor..=Ratio::MAX).speed(0.1))
         .changed();
     ui.label(":");
     let second_floor = u32::from(ratio.first == 0);
     changed |= ui
-        .add(
-            egui::DragValue::new(&mut ratio.second)
-                .speed(0.1)
-                .range(second_floor..=Ratio::MAX),
-        )
+        .add(bounded_drag(&mut ratio.second, second_floor..=Ratio::MAX).speed(0.1))
         .changed();
     changed
 }
@@ -486,6 +547,120 @@ pub(crate) fn shorten(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host save during an arrow step or text edit can never observe an out-of-range value.
+    #[test]
+    fn bounded_edits_apply_before_focus_is_lost() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut value = 1.99;
+        let mut frame = |events: Vec<Event>, focus: bool| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let field = ui.add(bounded_drag(&mut value, 0.01..=2.0).speed(0.01));
+                    if focus {
+                        field.request_focus();
+                    }
+                },
+            )
+            .drop_without_applying_deltas();
+            value
+        };
+        let keystroke = |key: Key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        let key = |key| keystroke(key, Modifiers::NONE);
+        frame(vec![], true);
+        frame(vec![], false);
+        assert_eq!(frame(key(Key::ArrowUp), false), 2.0);
+        assert_eq!(frame(key(Key::ArrowUp), false), 2.0);
+        assert_eq!(frame(key(Key::Escape), false), 2.0);
+        frame(vec![], true);
+        frame(keystroke(Key::A, Modifiers::COMMAND), false);
+        assert_eq!(frame(vec![Event::Text("-3".into())], false), 0.01);
+        assert_eq!(frame(key(Key::ArrowDown), false), 0.01);
+        assert_eq!(frame(key(Key::Enter), false), 0.01);
+        assert_eq!(frame(vec![], false), 0.01);
+    }
+
+    /// Dragging to either side of a field keeps the model inside the range while the pointer is down.
+    #[test]
+    fn drag_limits_do_not_wait_for_pointer_release() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut value = 0.5;
+        let mut frame = |events: Vec<Event>| {
+            let mut center = egui::Pos2::ZERO;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    center = ui
+                        .add(bounded_drag(&mut value, 0.0..=1.0).speed(0.01))
+                        .rect
+                        .center();
+                },
+            )
+            .drop_without_applying_deltas();
+            (center, value)
+        };
+        let at = frame(vec![]).0;
+        frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let end = at + egui::vec2(200.0, 0.0);
+        assert_eq!(frame(vec![Event::PointerMoved(end)]).1, 1.0);
+        let start = at - egui::vec2(200.0, 0.0);
+        assert_eq!(frame(vec![Event::PointerMoved(start)]).1, 0.0);
+    }
+
+    /// Only compatible taps may share a line, and a second writer needs an empty destination.
+    #[test]
+    fn delay_picker_follows_lines_instead_of_display_numbers() {
+        let mut graph = Graph::new();
+        let (writer, read) = graph.add_delay(PortType::STEREO, [0.0; 2]);
+        let (other, _) = graph.add_delay(PortType::Param, [0.0; 2]);
+        graph.add(graph.node(read).unwrap().kind.clone(), [0.0; 2]);
+        let mut lines = Vec::new();
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines.len(), 2);
+        let audio = lines[0].id;
+        assert_ne!(audio, lines[1].id);
+        assert!(lines[0].accepts(PortType::STEREO, false));
+        assert!(!lines[0].accepts(PortType::STEREO, true));
+        assert!(!lines[0].accepts(PortType::Audio { channels: 1 }, false));
+        assert!(!lines[0].accepts(PortType::Param, false));
+        graph.remove(writer);
+        graph.nodes.rotate_left(1);
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines[1].id, audio);
+        assert_eq!(lines[1].label(1), "2 (no writer)");
+        assert!(lines[1].accepts(PortType::STEREO, true));
+        graph.add(graph.node(other).unwrap().kind.clone(), [0.0; 2]);
+        DelayLineView::refresh(&mut lines, &graph);
+        assert_eq!(lines[0].label(0), "1 (conflict)");
+        assert!(!lines[0].accepts(PortType::Param, false));
+    }
 
     /// Whether any rectangle the frame painted can be seen.
     fn paints_a_box(connected: bool, live: Option<f64>, hovered: bool) -> bool {

@@ -66,7 +66,6 @@ change requests are propagated only when the reported latency actually changes.
 From the repository root:
 
 ```sh
-cargo build --workspace --locked
 cargo test -p vst3-host --locked
 ```
 

@@ -5,17 +5,31 @@ use crate::ir::{Op, Operand};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Gates a MIDI note stream based on whether a parameter control value meets a threshold.
 ///
 /// When closed, note-on events are blocked while note-off and other MIDI events
 /// are allowed through to avoid stuck notes. Unconnected control inputs default to zero (closed).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteGate {
     /// Notes pass at this value and above — or below it, with `invert`.
+    #[serde(rename = "threshold")]
     pub threshold: f64,
+    #[serde(rename = "invert")]
     pub invert: bool,
+}
+
+crate::nodes::persistence::impl_codec!(NoteGate, |node: &NoteGate| {
+    super::persistence::finite([node.threshold])
+});
+
+impl NoteGate {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0xd76dbd3ed98b420daff8e3c539d6032a);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for NoteGate {
@@ -24,11 +38,14 @@ impl Node for NoteGate {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note), Port::param("control")]
+        vec![
+            Port::new(PortKey::Fixed(0), "notes", PortType::Note),
+            Port::param(PortKey::Fixed(1), "control"),
+        ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::new("out", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "out", PortType::Note)]
     }
 
     fn note_passthrough(&self, port: u8) -> Option<u8> {

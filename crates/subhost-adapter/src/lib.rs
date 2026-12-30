@@ -14,7 +14,7 @@
 //! Upward: nothing here knows what AudioGraph is. The wrapper above decides how
 //! many slots to publish, how many lanes a row carries and what its saved
 //! document looks like, and hands those in ([`SubHostConfig`],
-//! [`SlotSchedule`], [`SubHostState`]); a different wrapper — a chain, a rack,
+//! [`SlotSchedule`], slot configuration); a different wrapper — a chain, a rack,
 //! a bare pair of plugins — makes different choices and gets the same crate.
 //! [`AudioInstances`] is where that line is drawn.
 //!
@@ -26,19 +26,18 @@ mod host;
 mod instances;
 mod schedule;
 mod slots;
-mod state;
 
 pub use context::{InstanceId, SubHostContext};
 pub use events::{InstanceEvent, InstanceEventSink};
 pub use host::{
-    BoundInstances, SubHost, SubHostConfig, SubHostProcessor, SubHostProcessors, SubPluginRef,
+    BoundInstances, Replacement, SubHost, SubHostConfig, SubHostProcessor, SubHostProcessors,
+    SubPluginRef,
 };
 pub use instances::{AudioChunk, AudioInstances, InstanceIo, NoInstances, ParamTarget};
 pub use schedule::{
     DEFAULT_RESOLUTION, MIN_RESOLUTION, RESOLUTION_CHOICES, ScheduleView, SlotSchedule,
 };
 pub use slots::{Binding, ResolvedTarget, Slot, SlotTable, TargetPriority};
-pub use state::{InstanceState, SubHostState, base64_decode, base64_encode};
 
 /// Latency reported by the wrapper to the host DAW.
 ///

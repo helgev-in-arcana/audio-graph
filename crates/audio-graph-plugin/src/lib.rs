@@ -5,7 +5,9 @@
 //! wrapper declares both up front: an effect with a stereo input, and an instrument
 //! without one. Implementation is shared; only the bus layout and descriptor differ.
 
+mod children;
 mod config;
+mod document;
 mod editor;
 mod graph_ui;
 mod host_context;
@@ -24,12 +26,17 @@ use std::sync::Arc;
 use nice_plug::prelude::*;
 
 pub use config::{LANES, MAX_INSTANCES, SLOT_COUNT, SUB_HOST};
+pub use document::Document;
 pub use host_context::WrapperHostContext;
 pub use notification::ErrorSource;
 pub use params::{SlotParam, WrapperParams};
 pub use plugin::{Wrapper, WrapperKind};
 pub use shared::{GraphEdit, MainState, Shared};
-pub use state::{STATE_VERSION, WrapperState};
+pub use state::{
+    FailureStage, GraphState, NodeDecision, NodePreset, NodeRecord, PluginData, PluginIdentity,
+    PluginReference, Recovery, RecoveryNode, STATE_VERSION, SavedBinding, SavedEndpoint, SavedLink,
+    SavedSlot, Settings, WrapperState, base64_decode, base64_encode, write_new_file,
+};
 pub use touched::Touched;
 
 /// The effect form: audio in, audio out.
@@ -141,11 +148,19 @@ macro_rules! wrapper_class {
         }
 
         impl Vst3Plugin for $ty {
+            fn state_change_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                Some(self.0.wrapper_params().state.state_change_flag())
+            }
+
             const VST3_CLASS_ID: [u8; 16] = $vst3_id;
             const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = $vst3_categories;
         }
 
         impl ClapPlugin for $ty {
+            fn state_change_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                Some(self.0.wrapper_params().state.state_change_flag())
+            }
+
             const CLAP_ID: &'static str = $clap_id;
             const CLAP_DESCRIPTION: Option<&'static str> =
                 Some("Hosts another plugin and drives its parameters");

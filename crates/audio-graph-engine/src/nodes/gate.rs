@@ -5,7 +5,7 @@ use crate::ir::{AudioOp, MixIn, Op, Operand};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Gain level in decibels when the gate is closed (-100 dB represents mute).
 const CLOSED_DB: f64 = -100.0;
@@ -18,11 +18,8 @@ const OPEN_DB: f64 = 0.0;
 /// is a click whatever the material — and short enough that a gate used
 /// rhythmically still sounds like it opens on the beat: 5 ms is under a
 /// hundredth of a sixteenth note at 120 bpm.
+#[cfg(feature = "ui")]
 const FADE_MS: f64 = 5.0;
-
-fn default_fade_ms() -> f64 {
-    FADE_MS
-}
 
 /// Gates an audio signal based on whether a parameter control value meets a threshold.
 ///
@@ -32,21 +29,41 @@ fn default_fade_ms() -> f64 {
 /// The switch itself is a parameter, so it happens at a row boundary; what
 /// the fade times buy is the shape of the crossing, not its timing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gate {
+    #[serde(rename = "channels")]
     pub channels: u16,
     /// The gate opens at this value and above — or below it, with `invert`.
+    #[serde(rename = "threshold")]
     pub threshold: f64,
+    #[serde(rename = "invert")]
     pub invert: bool,
     /// Milliseconds the gain takes to open, and to close. Zero switches hard,
     /// which costs nothing and clicks on anything loud.
-    ///
-    /// A patch saved before the fades existed is read back with them, rather
-    /// than with zeroes: a hard switch is the behaviour nobody asked for.
-    #[serde(default = "default_fade_ms")]
+    #[serde(rename = "fade_in_ms")]
     pub fade_in_ms: f64,
-    #[serde(default = "default_fade_ms")]
+    #[serde(rename = "fade_out_ms")]
     pub fade_out_ms: f64,
 }
+
+crate::nodes::persistence::impl_codec!(
+    Gate,
+    |node: &Gate| {
+        super::persistence::audio_channels(node.channels)?;
+        super::persistence::finite([node.threshold])?;
+        super::persistence::bounded("fade in (ms)", node.fade_in_ms, super::persistence::FADE_MS)?;
+        super::persistence::bounded(
+            "fade out (ms)",
+            node.fade_out_ms,
+            super::persistence::FADE_MS,
+        )
+    },
+    |node: &mut Gate| {
+        use super::persistence::{FADE_MS, clamp};
+        node.fade_in_ms = clamp(node.fade_in_ms, FADE_MS);
+        node.fade_out_ms = clamp(node.fade_out_ms, FADE_MS);
+    }
+);
 
 impl Gate {
     /// Whether the gain has any distance to travel in time, and so whether the
@@ -54,6 +71,13 @@ impl Gate {
     fn fades(&self) -> bool {
         self.fade_in_ms > 0.0 || self.fade_out_ms > 0.0
     }
+}
+
+impl Gate {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x1fd8ed7d26de465eaf4cbcd5b15c34f6);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Gate {
@@ -64,17 +88,19 @@ impl Node for Gate {
     fn input_ports(&self) -> Vec<Port> {
         vec![
             Port::new(
+                PortKey::Fixed(0),
                 "in",
                 PortType::Audio {
                     channels: self.channels,
                 },
             ),
-            Port::param("control"),
+            Port::param(PortKey::Fixed(1), "control"),
         ]
     }
 
     fn output_ports(&self) -> Vec<Port> {
         vec![Port::new(
+            PortKey::Fixed(0),
             "out",
             PortType::Audio {
                 channels: self.channels,
@@ -173,7 +199,9 @@ impl Node for Gate {
             ui.horizontal(|ui| {
                 ui.label(label);
                 changed |= ui
-                    .add(egui::DragValue::new(value).speed(0.1).range(0.0..=1000.0))
+                    .add(
+                        super::widgets::bounded_drag(value, super::persistence::FADE_MS).speed(0.1),
+                    )
                     .on_hover_text("zero switches hard, which clicks on anything loud")
                     .changed();
             });

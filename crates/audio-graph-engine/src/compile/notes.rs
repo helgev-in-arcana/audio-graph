@@ -15,8 +15,9 @@
 //! parameter pass needs buffers — down to one deferred field rather than a
 //! second traversal.
 
+use super::resolve::ResolvedGraph as Graph;
 use crate::compile::stages::Plan;
-use crate::graph::{Graph, NodeId};
+use crate::graph::NodeId;
 use crate::ir::{
     ALL_CHANNELS, ALL_CONTROLLERS, CustomNote, KernelKind, MAX_MERGE_INPUTS, MAX_NOTE_BUFS,
     MAX_NOTE_EMITS, MAX_TREMOLOS, NoteBuf, NoteKernel, NoteOp, NoteParamBinding, NoteStream,
@@ -58,7 +59,7 @@ struct PendingCustom {
 }
 
 /// The note half of a program, before lane numbers are known.
-pub(crate) struct Notes {
+pub(super) struct Notes {
     pub ops: Vec<NoteOp>,
     pub custom_notes: Vec<CustomNote>,
     pub bufs: u16,
@@ -81,18 +82,18 @@ pub(crate) struct Notes {
 }
 
 pub(crate) struct NoteCx<'a> {
-    graph: &'a Graph,
+    graph: &'a Graph<'a>,
     notes: &'a mut Notes,
     node: NodeId,
     port: u8,
 }
 
 impl NoteCx<'_> {
-    pub(crate) fn input(&self, port: u8) -> Option<NoteBuf> {
+    pub fn input(&self, port: u8) -> Option<NoteBuf> {
         self.notes.source_of(self.graph, self.node, port)
     }
 
-    pub(crate) fn emit_custom<K: NoteKernel>(
+    pub fn emit_custom<K: NoteKernel>(
         &mut self,
         input: NoteBuf,
         parameters: &[(u8, f64)],
@@ -111,7 +112,7 @@ impl NoteCx<'_> {
             self.notes,
             NoteStream {
                 node: self.node,
-                port: self.port,
+                port: self.graph.output_key(self.node, self.port),
                 source: Some(input),
                 kind: NoteStreamKind::Custom(KernelKind::of::<K>()),
             },
@@ -152,7 +153,7 @@ impl Notes {
     /// `None` when nothing is connected, which is the answer that makes an
     /// unwired instrument silent rather than making it play whatever the DAW
     /// happened to send.
-    pub(crate) fn source_of(&self, graph: &Graph, node: NodeId, port: u8) -> Option<NoteBuf> {
+    pub fn source_of(&self, graph: &Graph, node: NodeId, port: u8) -> Option<NoteBuf> {
         let (from, from_port) = graph.source_of(node, port)?;
         self.outputs
             .iter()
@@ -162,7 +163,7 @@ impl Notes {
 }
 
 /// Walk the order and lay out the note half.
-pub(crate) fn compile_notes(
+pub(super) fn compile_notes(
     graph: &Graph,
     order: &[NodeId],
     plan: &Plan,
@@ -204,7 +205,7 @@ pub(crate) fn compile_notes(
 /// hole: for a generator that means the node had no value wired and there is
 /// nothing to send, and for a gate it would mean a program the engine should
 /// not have been handed.
-pub(crate) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
+pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
     for pending in &notes.pending_custom {
         notes.custom_notes[pending.custom].parameters[pending.input].lane = lanes
             .iter()
@@ -283,7 +284,7 @@ fn route(
             notes,
             NoteStream {
                 node: id,
-                port: 0,
+                port: graph.output_key(id, 0),
                 source: None,
                 kind: NoteStreamKind::Input(bus),
             },
@@ -293,7 +294,8 @@ fn route(
         return Ok(());
     }
 
-    for port in 0..kind.output_ports().len() as u8 {
+    for port in 0..kind.output_ports().len() {
+        let port = u8::try_from(port).expect("resolved port count");
         // A socket nobody reads gets no buffer. A key switch offers one output
         // per destination and a patch usually leaves some of them empty;
         // filling those would spend the pool on streams no plugin will ever be
@@ -327,7 +329,7 @@ fn route(
                 notes,
                 NoteStream {
                     node: id,
-                    port,
+                    port: graph.output_key(id, port),
                     source: Some(a),
                     kind: NoteStreamKind::Tremolo,
                 },
@@ -364,7 +366,7 @@ fn route(
                         notes,
                         NoteStream {
                             node: id,
-                            port,
+                            port: graph.output_key(id, port),
                             source: None,
                             kind: NoteStreamKind::Merge { count: count as u8 },
                         },
@@ -389,7 +391,7 @@ fn route(
                 notes,
                 NoteStream {
                     node: id,
-                    port,
+                    port: graph.output_key(id, port),
                     source: a,
                     kind: NoteStreamKind::Emit { channel, cc },
                 },
@@ -434,7 +436,7 @@ fn route(
                 notes,
                 NoteStream {
                     node: id,
-                    port,
+                    port: graph.output_key(id, port),
                     source: Some(a),
                     kind: NoteStreamKind::Filter {
                         gated,
@@ -504,8 +506,10 @@ fn alloc_state(notes: &mut Notes) -> Result<u16, CompileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Graph;
     use crate::ir::{Chunking, Stateful};
-    use crate::nodes::{Beats, Constant, MidiDelay, Plugin, PluginPorts};
+    use crate::nodes::{Beats, Constant, MidiDelay, Plugin};
+    use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
     fn delay_graph(wired: bool, read: bool) -> (Graph, NodeId, NodeId) {
         let mut graph = Graph::new();
@@ -520,20 +524,16 @@ mod tests {
         );
         let sink = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    accepts_notes: true,
-                    ..PluginPorts::default()
-                },
+                ports: support_ports(Vec::new(), Vec::new(), Vec::new(), true, Vec::new(), 0),
             }),
             [0.0, 0.0],
         );
         graph.node_mut(delay).unwrap().always_on = true;
         if wired {
-            graph.connect(source, 0, delay, 0);
+            graph.connect_at(source, 0, delay, 0);
         }
         if read {
-            graph.connect(delay, 0, sink, 0);
+            graph.connect_at(delay, 0, sink, 0);
         }
         (graph, source, delay)
     }
@@ -543,7 +543,7 @@ mod tests {
     fn an_unused_custom_note_output_has_no_runtime() {
         for (wired, read) in [(false, true), (true, false)] {
             let (graph, _, _) = delay_graph(wired, read);
-            let program = crate::compile(&graph, 0).unwrap();
+            let program = compile(&graph, 0).unwrap();
             assert!(program.custom_notes.is_empty());
             assert!(
                 !program
@@ -558,18 +558,18 @@ mod tests {
     #[test]
     fn custom_note_parameters_bind_after_the_parameter_pass() {
         let (mut graph, _, delay) = delay_graph(true, true);
-        let fallback = crate::compile(&graph, 0).unwrap();
+        let fallback = compile(&graph, 0).unwrap();
         assert_eq!(fallback.custom_notes[0].parameters[0].lane, None);
         assert_eq!(fallback.custom_notes[0].parameters[0].fallback, 0.25);
 
         let time = graph.add(NodeKind::Constant(Constant { value: 0.125 }), [0.0, 0.0]);
-        graph.connect(time, 0, delay, 1);
-        let program = crate::compile(&graph, 0).unwrap();
+        graph.connect_at(time, 0, delay, 1);
+        let program = compile(&graph, 0).unwrap();
         let lane = program.custom_notes[0].parameters[0].lane.unwrap();
         let register = program
             .output_registers
             .iter()
-            .find(|(socket, _)| *socket == (time, 0))
+            .find(|(socket, _)| *socket == (time, crate::PortKey::Fixed(0)))
             .unwrap()
             .1;
         assert!(program.outputs.contains(&(lane, register)));
@@ -597,9 +597,17 @@ mod tests {
             stages: vec![Chunking::WholeBlock],
             of: vec![0],
         };
-        let mut notes = compile_notes(&graph, &[source], &plan).unwrap();
+        let resolved = super::super::resolve::ResolvedGraph::new(
+            &graph,
+            crate::CompileEnv {
+                slot_count: 0,
+                instances: &[],
+            },
+        )
+        .unwrap();
+        let mut notes = compile_notes(&resolved, &[source], &plan).unwrap();
         let mut cx = NoteCx {
-            graph: &graph,
+            graph: &resolved,
             notes: &mut notes,
             node,
             port: 0,

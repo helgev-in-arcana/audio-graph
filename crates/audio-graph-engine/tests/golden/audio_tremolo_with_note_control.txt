@@ -95,7 +95,9 @@ Program {
     note_streams: [
         NoteStream {
             node: 1,
-            port: 0,
+            port: Fixed(
+                0,
+            ),
             source: None,
             kind: Input(
                 0,
@@ -135,5 +137,6 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [],
 }

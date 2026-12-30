@@ -107,22 +107,25 @@ checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
 
 [[package]]
 name = "audio-graph-engine"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "egui",
  "plugin-host",
  "serde",
  "serde_json",
  "subhost-adapter",
+ "uuid",
 ]
 
 [[package]]
 name = "audio-graph-plugin"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "audio-graph-engine",
  "audio-graph-settings",
  "baseview",
+ "clap-sys",
+ "clap-test-plugin",
  "dotenvy",
  "egui",
  "log",
@@ -131,16 +134,19 @@ dependencies = [
  "nice-plug-egui",
  "parking_lot",
  "plugin-host",
+ "plugin-module",
  "plugin-scan",
+ "plugin-test-support",
  "raw-window-handle",
  "serde",
  "serde_json",
  "subhost-adapter",
+ "vst3-test-plugin",
 ]
 
 [[package]]
 name = "audio-graph-settings"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "log",
  "plugin-host",
@@ -345,13 +351,15 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "clap-host"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clap-sys",
+ "clap-test-plugin",
  "host-window",
  "log",
  "plugin-host-api",
  "plugin-module",
+ "plugin-test-support",
 ]
 
 [[package]]
@@ -362,7 +370,7 @@ checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
 
 [[package]]
 name = "clap-test-plugin"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clap-sys",
  "libc",
@@ -909,20 +917,23 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "host-cli"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "audio-graph-engine",
+ "audio-graph-plugin",
  "audio-graph-settings",
+ "clap-test-plugin",
  "libc",
  "plugin-host",
  "plugin-scan",
+ "plugin-test-support",
  "serde_json",
  "subhost-adapter",
 ]
 
 [[package]]
 name = "host-window"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "libc",
  "log",
@@ -1226,8 +1237,6 @@ dependencies = [
 [[package]]
 name = "nice-plug"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f47be74bed3e8aa17bb055d4ff89af1fb016aa0d2756cd9b6c029a3743676a5"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -1736,7 +1745,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-host"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clap-host",
  "clap-test-plugin",
@@ -1744,6 +1753,7 @@ dependencies = [
  "host-window",
  "log",
  "plugin-host-api",
+ "plugin-test-support",
  "serde",
  "serde_json",
  "vst3-host",
@@ -1752,11 +1762,11 @@ dependencies = [
 
 [[package]]
 name = "plugin-host-api"
-version = "0.1.6"
+version = "0.2.0"
 
 [[package]]
 name = "plugin-module"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "libc",
  "plugin-host-api",
@@ -1765,16 +1775,21 @@ dependencies = [
 
 [[package]]
 name = "plugin-scan"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "clap-host",
  "clap-test-plugin",
  "log",
  "plugin-host",
  "plugin-module",
+ "plugin-test-support",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "plugin-test-support"
+version = "0.2.0"
 
 [[package]]
 name = "polling"
@@ -2123,10 +2138,12 @@ dependencies = [
 
 [[package]]
 name = "subhost-adapter"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
+ "clap-test-plugin",
  "log",
  "plugin-host",
+ "plugin-test-support",
  "serde",
  "serde_json",
 ]
@@ -2408,6 +2425,11 @@ name = "uuid"
 version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
+dependencies = [
+ "getrandom",
+ "js-sys",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "valuable"
@@ -2459,22 +2481,24 @@ dependencies = [
 
 [[package]]
 name = "vst3-host"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "dotenvy",
  "libloading 0.9.0",
  "log",
  "plugin-host-api",
  "plugin-module",
+ "plugin-test-support",
  "serde",
  "serde_json",
  "vst3",
+ "vst3-test-plugin",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vst3-host-view"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "host-window",
  "libc",
@@ -2486,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "vst3-test-plugin"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "vst3",
 ]
@@ -2933,10 +2957,11 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nice-plug-xtask",
+ "uuid",
 ]
 
 [[package]]

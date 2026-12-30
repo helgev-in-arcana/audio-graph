@@ -93,7 +93,7 @@ AudioGraph 自身のライセンスは [LICENSE-MIT](LICENSE-MIT) および
 | midi-consts | 0.1.0 | MIT OR Apache-2.0 |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | nice-log | 0.3.1 | ISC |
-| nice-plug | 0.4.2 | ISC |
+| nice-plug | 0.4.2（変更通知を追加した同梱版） | ISC |
 | nice-plug-core | 0.4.2 | ISC |
 | nice-plug-derive | 0.1.2 | ISC |
 | nice-plug-egui | 0.6.0 | ISC |
@@ -3982,11 +3982,13 @@ THE SOFTWARE.
 適用先:
 
 - nice-log 0.3.1 (LICENSE)
+- nice-plug 0.4.2 (LICENSE)
 
 ```
 ISC License
 
 Copyright (c) 2023 Robbert van der Helm
+Copyright (c) 2022-2024 Robbert van der Helm
 
 Permission to use, copy, modify, and/or distribute this software for any
 purpose with or without fee is hereby granted, provided that the above

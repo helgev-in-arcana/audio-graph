@@ -1,3 +1,6 @@
+use audio_graph_engine::NodeId;
+use std::collections::BTreeMap;
+
 /// Independent error conditions in the current document, each retaining only its latest message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSource {
@@ -7,13 +10,15 @@ pub enum ErrorSource {
     /// Notes the engine lost to its fixed limits. See [`note_loss_message`].
     Notes,
     /// A document written by a newer release, or holding nodes this one could
-    /// not read. See [`compatibility_message`].
+    /// not read.
     Compatibility,
 }
 
 #[derive(Default)]
 pub(crate) struct Notifications {
     messages: [Option<String>; 5],
+    // Children can recover independently while a document save error is still active.
+    unavailable: BTreeMap<NodeId, String>,
 }
 
 impl Notifications {
@@ -26,14 +31,38 @@ impl Notifications {
 
     pub fn clear(&mut self, source: ErrorSource) {
         self.messages[source as usize] = None;
+        if source == ErrorSource::State {
+            self.unavailable.clear();
+        }
     }
 
-    pub fn message(&self, source: ErrorSource) -> Option<&str> {
-        self.messages[source as usize].as_deref()
+    pub fn child_unavailable(&mut self, node: NodeId, reason: String) {
+        self.unavailable.insert(node, reason);
+    }
+
+    pub fn clear_child(&mut self, node: NodeId) {
+        self.unavailable.remove(&node);
+    }
+
+    pub fn message(&self, source: ErrorSource) -> Option<String> {
+        let mut message = self.messages[source as usize].clone();
+        if source == ErrorSource::State {
+            for reason in self.unavailable.values() {
+                if let Some(text) = &mut message {
+                    text.push_str("; ");
+                }
+                message.get_or_insert_default().push_str(reason);
+            }
+        }
+        message
     }
 
     pub fn messages(&self) -> impl Iterator<Item = &str> {
-        self.messages.iter().filter_map(Option::as_deref)
+        self.messages
+            .iter()
+            .flatten()
+            .chain(self.unavailable.values())
+            .map(String::as_str)
     }
 }
 
@@ -57,28 +86,6 @@ pub(crate) fn note_loss_message(dropped: u64, stolen: u64) -> Option<String> {
         ));
     }
     (!parts.is_empty()).then(|| format!("{}.", parts.join("; ")))
-}
-
-/// What to tell the user about a document this build may not fully
-/// understand, or `None` when it understands all of it.
-///
-/// A warning rather than a refusal: the document is open and playing, and
-/// what is at stake is only what the next save writes — a field this build
-/// has no place for is not written back.
-pub(crate) fn compatibility_message(newer: Option<&str>, unreadable: usize) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(newer) = newer {
-        parts.push(format!(
-            "Saved by AudioGraph {newer}, newer than this {}. Settings this version does not know may be lost if the project is saved",
-            crate::state::THIS_RELEASE
-        ));
-    }
-    if unreadable > 0 {
-        parts.push(format!(
-            "{unreadable} node(s) could not be read; they are kept as saved and do not run"
-        ));
-    }
-    (!parts.is_empty()).then(|| format!("{}.", parts.join(". ")))
 }
 
 #[cfg(test)]

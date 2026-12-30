@@ -1,0 +1,186 @@
+{
+  "version": 2,
+  "written_by": "0.2.0",
+  "settings": {
+    "sub_block": 32,
+    "param_resolution": 32
+  },
+  "slots": [
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    },
+    {
+      "name": null,
+      "binding": null
+    }
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": "a33a5cbd-c0b9-42d3-9bc9-c76bce2c4ff6",
+        "pos": [
+          60,
+          80
+        ],
+        "always_on": false,
+        "type_uuid": "70a58625-7a69-4a10-a3c4-43e42a66961f",
+        "data_version": 1,
+        "data": {
+          "bus": 0,
+          "channels": 2
+        }
+      },
+      {
+        "id": "9f6f70f5-9201-474c-a3b1-590324a1d2fe",
+        "pos": [
+          360,
+          80
+        ],
+        "always_on": false,
+        "type_uuid": "187ebac1-4ae5-4189-8946-94493f77c92a",
+        "data_version": 1,
+        "data": {
+          "bus": 0,
+          "channels": 2
+        }
+      }
+    ],
+    "links": [
+      {
+        "from": {
+          "node": "a33a5cbd-c0b9-42d3-9bc9-c76bce2c4ff6",
+          "port": {
+            "fixed": 0
+          }
+        },
+        "to": {
+          "node": "9f6f70f5-9201-474c-a3b1-590324a1d2fe",
+          "port": {
+            "fixed": 0
+          }
+        }
+      }
+    ]
+  }
+}

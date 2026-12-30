@@ -1,13 +1,15 @@
+mod support;
 use audio_graph_engine::{
     AudioIn, AudioOut, Engine, Granularity, Graph, MAX_AUDIO_LANES, MAX_GRAPH_PARAMS, NodeKind,
-    PortType, ProgramPublisher, compile,
+    PortType, ProgramPublisher,
 };
 use subhost_adapter::{NoInstances, SlotSchedule};
+use support::{ConnectByIndex, compile, ports as support_ports};
 
 /// An unrelated filter edit cannot reset held notes on a branch whose buffers moved.
 #[test]
 fn note_state_follows_stream_identity_across_coalesced_publications() {
-    use audio_graph_engine::{Follow, NoteFilter, NoteFollow, ParamPort, Plugin, PluginPorts};
+    use audio_graph_engine::{Follow, NoteFilter, NoteFollow, Plugin};
     use plugin_host::{Event, NoteEvent};
     let mut graph = Graph::new();
     let input = graph.add(NodeKind::NoteIn, [0.0; 2]);
@@ -23,16 +25,14 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
     ];
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: (0..2)
-                    .map(|id| ParamPort {
-                        id,
-                        name: String::new(),
-                    })
-                    .collect(),
-                ..Default::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                (0..2).map(|id| (id, String::new())).collect(),
+                0,
+            ),
         }),
         [0.0; 2],
     );
@@ -41,9 +41,9 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
             NodeKind::NoteFollow(NoteFollow { what: Follow::Gate }),
             [0.0; 2],
         );
-        graph.connect(input, 0, filter, 0);
-        graph.connect(filter, 0, follow, 0);
-        graph.connect(follow, 0, sink, port as u8);
+        graph.connect_at(input, 0, filter, 0);
+        graph.connect_at(filter, 0, follow, 0);
+        graph.connect_at(follow, 0, sink, port as u8);
     }
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();
@@ -97,11 +97,11 @@ fn note_state_follows_stream_identity_across_coalesced_publications() {
         assert_eq!(run(&mut engine, &mut schedule, &[]), expected);
     }
     let replacement_input = graph.add(NodeKind::NoteIn, [0.0; 2]);
-    graph.connect(replacement_input, 0, filters[1], 0);
+    graph.connect_at(replacement_input, 0, filters[1], 0);
     publisher.publish(compile(&graph, 0).unwrap(), 48_000.0);
     engine.adopt(&publisher);
     assert_eq!(run(&mut engine, &mut schedule, &[]), [1.0, 0.0]);
-    graph.connect(input, 0, filters[1], 0);
+    graph.connect_at(input, 0, filters[1], 0);
     publisher.publish(compile(&graph, 0).unwrap(), 48_000.0);
     engine.adopt(&publisher);
     run(&mut engine, &mut schedule, &[on]);
@@ -160,8 +160,8 @@ fn repeated_publications_keep_the_delay_audible() {
         [0.0, 0.0],
     );
     let (write, read) = graph.add_delay(PortType::STEREO, [0.0, 0.0]);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();
@@ -218,6 +218,81 @@ fn repeated_publications_keep_the_delay_audible() {
     }
 }
 
+/// Two taps losing their writers in succession must both go silent at the swap.
+#[test]
+fn deleting_writers_cannot_move_audio_between_orphaned_taps() {
+    const FRAMES: u32 = 128;
+    const RATE: f64 = 48_000.0;
+    let mut graph = Graph::new();
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
+        }),
+        [0.0; 2],
+    );
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [0.0; 2],
+    );
+    let mix = graph.add(
+        NodeKind::Mix(audio_graph_engine::Mix::new(2, [0.0, 0.0])),
+        [0.0; 2],
+    );
+    let (write_a, read_a) = graph.add_delay(PortType::STEREO, [0.0; 2]);
+    let (write_b, read_b) = graph.add_delay(PortType::STEREO, [0.0; 2]);
+    for tap in [read_a, read_b] {
+        let NodeKind::DelayRead(read) = &mut graph.node_mut(tap).unwrap().kind else {
+            unreachable!()
+        };
+        read.time = 2.0 * f64::from(FRAMES) / RATE;
+        read.max_time = 0.01;
+    }
+    assert!(graph.connect_at(input, 0, write_b, 0));
+    assert!(graph.connect_at(read_a, 0, mix, 0));
+    assert!(graph.connect_at(read_b, 0, mix, 2));
+    assert!(graph.connect_at(mix, 0, output, 0));
+
+    let publisher = ProgramPublisher::default();
+    let mut engine = Engine::new();
+    engine.prepare(FRAMES, &[2]);
+    let mut schedule = SlotSchedule::new(MAX_GRAPH_PARAMS + MAX_AUDIO_LANES, FRAMES, 32).unwrap();
+    let mut block = |graph: &Graph, expected: f32| {
+        // The second publication must also keep any pending ring from the first.
+        for _ in 0..2 {
+            publisher.publish(compile(graph, 0).unwrap(), RATE);
+        }
+        assert!(engine.adopt(&publisher));
+        let mut out = [0.0; 2 * FRAMES as usize];
+        assert!(engine.run_block(
+            &mut schedule,
+            &[],
+            &[],
+            FRAMES,
+            Granularity::default(),
+            RATE,
+            120.0,
+            &[0.75; 2 * FRAMES as usize],
+            &mut out,
+            &mut NoInstances,
+        ));
+        assert!(
+            out.iter().all(|&sample| sample == expected),
+            "expected {expected}, got {out:?}"
+        );
+    };
+    block(&graph, 0.0);
+    graph.remove(write_a);
+    block(&graph, 0.0);
+    block(&graph, 0.75);
+    graph.remove(write_b);
+    block(&graph, 0.0);
+    block(&graph, 0.0);
+}
+
 /// Deleting one audio delay line leaves every other line, and what it holds, intact.
 ///
 /// Removing a line renumbers the ones after it. The survivors keep their rings
@@ -246,14 +321,7 @@ fn deleting_a_delay_line_keeps_the_others_audible() {
         }),
         [0.0, 0.0],
     );
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, 0.0],
-        }),
-        [0.0, 0.0],
-    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0, 0.0])), [0.0, 0.0]);
     // Two lines with rings of different lengths, so a length left behind at
     // the old index cannot pass for the right one.
     let mut lines = Vec::new();
@@ -264,11 +332,11 @@ fn deleting_a_delay_line_keeps_the_others_audible() {
         };
         delay.time = DELAY as f64 / RATE;
         delay.max_time = max_time;
-        graph.connect(input, 0, write, 0);
-        graph.connect(read, 0, mix, port);
+        graph.connect_at(input, 0, write, 0);
+        graph.connect_at(read, 0, mix, port);
         lines.push((write, read));
     }
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(mix, 0, output, 0);
 
     let publisher = ProgramPublisher::default();
     let mut engine = Engine::new();

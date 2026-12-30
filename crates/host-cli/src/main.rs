@@ -10,6 +10,7 @@
 
 mod fault;
 mod host;
+mod patch_state;
 mod render;
 mod wav;
 
@@ -334,9 +335,8 @@ fn cmd_buses(args: &[String]) -> Result<(), String> {
 
     // The same thing again, as the graph will show it.
     println!("\nas a plugin node:");
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
-    let node =
-        audio_graph_engine::NodeKind::Plugin(audio_graph_engine::Plugin { instance: 0, ports });
+    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
+    let node = audio_graph_engine::NodeKind::Plugin(audio_graph_engine::Plugin { ports });
     for port in node.input_ports() {
         println!("  in  {} ({})", port.name, port.ty.label());
     }
@@ -1458,74 +1458,78 @@ fn walk(
 /// parameter sockets. Driving a *slot* instead would be the wrapper arguing with
 /// the host over who owns the automation lane.
 fn inject_graph(state: &str, rate: f64) -> Result<String, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    // The binding the wrapper saved says which parameter to wobble; the
-    // reference says which plugin it belongs to.
+    use audio_graph_engine::{Graph, Lfo, NodeKind, Plugin as PluginNode, Rate, Waveform};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
     let binding = value["slots"]
         .as_array()
-        .and_then(|slots| slots.iter().find_map(|s| s["binding"].as_object()))
-        .ok_or("no slot is bound; set AUDIO_GRAPH_SUB_BIND to a parameter id")?
+        .and_then(|slots| {
+            slots
+                .iter()
+                .map(|slot| &slot["binding"])
+                .find(|binding| binding.is_object())
+        })
+        .ok_or("no slot is bound; set AUDIO_GRAPH_SUB_BIND to a parameter id")?;
+    let node_id = binding["node_id"]
+        .as_str()
+        .ok_or("binding has no node UUID")?;
+    let reference = value["graph"]["nodes"]
+        .as_array()
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node["id"].as_str() == Some(node_id))
+        })
+        .ok_or("binding target is missing")?["data"]["reference"]
         .clone();
-    let param_id = binding["param_id"]
+    if binding["identity"]["format"] != reference["format"]
+        || binding["identity"]["plugin_id"] != reference["plugin_id"]
+    {
+        return Err("the binding belongs to a different plugin".into());
+    }
+    let path = reference["path_hint"]
+        .as_str()
+        .ok_or("plugin has no path")?;
+    let (_, mut ports) = patch_state::describe(path)?;
+    let param = binding["param_id"]
         .as_u64()
-        .ok_or("the saved binding has no parameter id")?;
-    let param_name = binding["param_name"]
-        .as_str()
-        .unwrap_or("bound")
-        .to_string();
-    // The wrapper saves its sub-plugins as a list; `sub_plugin` is the older
-    // single one, still read so an old project loads. Looking only at the old
-    // field left this reading `null` for every state the wrapper has written
-    // since.
-    let reference = match value["sub_plugins"].as_array().and_then(|xs| xs.first()) {
-        Some(entry) => entry["reference"].clone(),
-        None => value["sub_plugin"].clone(),
-    };
-    let path_hint = reference["path_hint"]
-        .as_str()
-        .ok_or("the saved sub-plugin has no path")?
-        .to_string();
-
-    // Ports discovered from the plugin itself, so the node has the sockets it
-    // really has.
-    let ports = {
-        use std::sync::Arc;
-        let (_, plugin) = render::load(Path::new(&path_hint), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-        let mut ports = audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0);
-        ports.params = vec![audio_graph_engine::ParamPort {
-            id: param_id as u32,
-            name: param_name,
-        }];
-        serde_json::to_value(&ports).map_err(|e| e.to_string())?
-    };
-    // The parameter socket sits after the audio inputs and the notes port.
-    let param_port = ports["audio_in"].as_array().map_or(0, |a| a.len())
-        + usize::from(ports["accepts_notes"].as_bool().unwrap_or(false));
-
-    value["sub_plugins"] = serde_json::json!([{ "instance": 0, "reference": reference }]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],  "kind": { "AudioIn": { "bus": 0, "channels": 2 } } },
-            { "id": 1, "pos": [260.0, 40.0], "kind": { "Plugin": { "instance": 0, "ports": ports } } },
-            { "id": 2, "pos": [480.0, 40.0], "kind": { "AudioOut": { "bus": 0, "channels": 2 } } },
-            { "id": 3, "pos": [40.0, 240.0], "kind": { "Lfo": {
-                "waveform": "Saw", "rate": { "Hz": rate },
-                "phase": 0.0, "depth": 0.5, "offset": 0.5 } } }
-        ],
-        "links": [
-            { "from": 0, "from_port": 0, "to": 1, "to_port": 0 },
-            { "from": 1, "from_port": 0, "to": 2, "to_port": 0 },
-            { "from": 3, "from_port": 0, "to": 1, "to_port": param_port }
-        ],
-        "next_id": 4
-    });
-    // The finest rate on offer, so a fast LFO is not the thing being measured.
-    value["sub_block"] = serde_json::json!(16);
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or("invalid parameter ID")?;
+    let name = binding["param_name"].as_str().unwrap_or("bound");
+    let param_port = ports.input_count() + usize::from(ports.accepts_notes);
+    if !ports.add_param(param, name) {
+        return Err("the parameter socket could not be added".into());
+    }
+    let mut graph = Graph::new();
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
+        }),
+        [40.0, 40.0],
+    );
+    let child = graph.add(NodeKind::Plugin(PluginNode { ports }), [260.0, 40.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [480.0, 40.0],
+    );
+    let lfo = graph.add(
+        NodeKind::Lfo(Lfo {
+            waveform: Waveform::Saw,
+            rate: Rate::Hz(rate),
+            phase: 0.0,
+            depth: 0.5,
+            offset: 0.5,
+        }),
+        [40.0, 240.0],
+    );
+    patch_state::connect_to_bus(&mut graph, input, 0, child, 0);
+    patch_state::connect_at(&mut graph, child, 0, output, 0);
+    patch_state::connect_at(&mut graph, lfo, 0, child, param_port);
+    patch_state::replace_graph(&mut value, &graph, &[(child, reference)])?;
+    value["settings"]["sub_block"] = serde_json::json!(16);
     Ok(value.to_string())
 }
 
@@ -1619,46 +1623,43 @@ fn cmd_chain(args: &[String]) -> Result<(), String> {
 
 /// Build a two-plugin series patch inside the wrapper's saved state.
 fn inject_chain(state: &str, first: &str, second: &str) -> Result<String, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let reference = |path: &str| -> Result<serde_json::Value, String> {
-        let class = render::choose_class(Path::new(path), None)?;
-        Ok(serde_json::json!({
-            "format": class.format.tag(),
-            "plugin_id": class.id,
-            "path_hint": path,
-            "display_name": class.name,
-        }))
-    };
-
-    value["sub_plugins"] = serde_json::json!([
-        { "instance": 0, "reference": reference(first)? },
-        { "instance": 1, "reference": reference(second)? },
-    ]);
-    // Clear legacy single sub-plugin fields so `sub_plugins` is used exclusively.
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    // Default stereo input and output ports for both plugin instances.
-    let ports = serde_json::json!({
-        "audio_in": [2], "audio_out": [2],
-        "accepts_notes": false, "params": [], "latency": 0
-    });
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],  "kind": { "AudioIn": { "bus": 0, "channels": 2 } } },
-            { "id": 1, "pos": [220.0, 40.0], "kind": { "Plugin": { "instance": 0, "ports": ports } } },
-            { "id": 2, "pos": [400.0, 40.0], "kind": { "Plugin": { "instance": 1, "ports": ports } } },
-            { "id": 3, "pos": [580.0, 40.0], "kind": { "AudioOut": { "bus": 0, "channels": 2 } } }
-        ],
-        "links": [
-            { "from": 0, "from_port": 0, "to": 1, "to_port": 0 },
-            { "from": 1, "from_port": 0, "to": 2, "to_port": 0 },
-            { "from": 2, "from_port": 0, "to": 3, "to_port": 0 }
-        ],
-        "next_id": 4
-    });
+    use audio_graph_engine::{Graph, NodeKind, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (first_ref, first_ports) = patch_state::describe(first)?;
+    let (second_ref, second_ports) = patch_state::describe(second)?;
+    let mut graph = Graph::new();
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
+        }),
+        [40.0, 40.0],
+    );
+    let first_node = graph.add(
+        NodeKind::Plugin(PluginNode { ports: first_ports }),
+        [220.0, 40.0],
+    );
+    let second_node = graph.add(
+        NodeKind::Plugin(PluginNode {
+            ports: second_ports,
+        }),
+        [400.0, 40.0],
+    );
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [580.0, 40.0],
+    );
+    patch_state::connect_to_bus(&mut graph, input, 0, first_node, 0);
+    patch_state::connect_to_bus(&mut graph, first_node, 0, second_node, 0);
+    patch_state::connect_at(&mut graph, second_node, 0, output, 0);
+    patch_state::replace_graph(
+        &mut value,
+        &graph,
+        &[(first_node, first_ref), (second_node, second_ref)],
+    )?;
     Ok(value.to_string())
 }
 
@@ -1797,7 +1798,7 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
 
     let (class, loaded) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
-    let mut ports = PluginPorts::from_layout(&loaded.io_layout(), 0);
+    let mut ports = PluginPorts::from_layout(&loaded.io_layout(), 0)?;
     drop(loaded);
     // Notes in, sound out. A synth with an audio input of its own would put
     // that socket first, ahead of the notes.
@@ -1826,18 +1827,11 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
     let run = |graph: Graph| -> Result<wav::Audio, String> {
         let mut value: serde_json::Value = serde_json::from_str(&baseline_json)
             .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-        value["sub_plugins"] = serde_json::json!([{
-            "instance": 0,
-            "reference": {
-                "format": class.format.tag(),
-                "plugin_id": class.id,
-                "path_hint": synth,
-                "display_name": class.name,
-            }
-        }]);
-        value["sub_plugin"] = serde_json::Value::Null;
-        value["sub_state"] = serde_json::Value::Null;
-        value["graph"] = serde_json::to_value(graph).map_err(|e| e.to_string())?;
+        patch_state::replace_single_plugin(
+            &mut value,
+            &graph,
+            patch_state::reference(&class, synth),
+        )?;
         let state = edit_wrapper_state(&baseline, &value.to_string())?;
         Ok(render::render_with_state(
             Path::new(wrapper),
@@ -1851,7 +1845,6 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
     };
     let synth_node = || {
         NodeKind::Plugin(PluginNode {
-            instance: 0,
             ports: ports.clone(),
         })
     };
@@ -1896,9 +1889,9 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
     );
     let player = graph.add(synth_node(), [440.0, 40.0]);
     let out = graph.add(out_node(), [660.0, 40.0]);
-    graph.connect(notes, 0, tremolo, 0);
-    graph.connect(tremolo, 0, player, 0);
-    graph.connect(player, 0, out, 0);
+    patch_state::connect_at(&mut graph, notes, 0, tremolo, 0);
+    patch_state::connect_at(&mut graph, tremolo, 0, player, 0);
+    patch_state::connect_at(&mut graph, player, 0, out, 0);
     let midi = measure(&run(graph)?);
     show("notes -> MIDI Tremolo -> synth", &midi);
 
@@ -1919,11 +1912,11 @@ fn cmd_tremolo(args: &[String]) -> Result<(), String> {
         [660.0, 40.0],
     );
     let out = graph.add(out_node(), [880.0, 40.0]);
-    graph.connect(notes, 0, mute, 0);
-    graph.connect(mute, 0, player, 0);
-    graph.connect(player, 0, cut, 0);
-    graph.connect(notes, 0, cut, 1);
-    graph.connect(cut, 0, out, 0);
+    patch_state::connect_at(&mut graph, notes, 0, mute, 0);
+    patch_state::connect_at(&mut graph, mute, 0, player, 0);
+    patch_state::connect_at(&mut graph, player, 0, cut, 0);
+    patch_state::connect_at(&mut graph, notes, 0, cut, 1);
+    patch_state::connect_at(&mut graph, cut, 0, out, 0);
     let audio = measure(&run(graph)?);
     show("notes -> synth -> Audio Tremolo", &audio);
 
@@ -1971,7 +1964,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
     let (class, loaded) = render::load(Path::new(plugin), class_id, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
     let layout = loaded.io_layout();
-    let ports = PluginPorts::from_layout(&layout, 0);
+    let ports = PluginPorts::from_layout(&layout, 0)?;
     drop(loaded);
 
     let outputs = ports.audio_out.len();
@@ -1987,7 +1980,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
         "{}: {} output sockets ({reachable} within the graph's reach), {} audio in, notes {}",
         short(plugin),
         outputs,
-        ports.audio_in.len(),
+        ports.input_count(),
         ports.accepts_notes
     );
 
@@ -2028,20 +2021,11 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
     let run = |socket: usize| -> Result<render::RenderOutcome, String> {
         let mut value: serde_json::Value = serde_json::from_str(&baseline_json)
             .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-        value["sub_plugins"] = serde_json::json!([
-            {
-                "instance": 0,
-                "reference": {
-                    "format": class.format.tag(),
-                    "plugin_id": class.id,
-                    "path_hint": plugin,
-                    "display_name": class.name,
-                }
-            }
-        ]);
-        value["sub_plugin"] = serde_json::Value::Null;
-        value["sub_state"] = serde_json::Value::Null;
-
+        let mut selected_ports = ports.clone();
+        selected_ports.outputs.clear();
+        if !selected_ports.show_output(socket.try_into().map_err(|_| "output bus is too large")?) {
+            return Err(format!("output bus {socket} is unavailable"));
+        }
         let mut graph = Graph::new();
         let source = graph.add(
             if ports.accepts_notes {
@@ -2056,8 +2040,7 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
         );
         let node = graph.add(
             NodeKind::Plugin(audio_graph_engine::Plugin {
-                instance: 0,
-                ports: ports.clone(),
+                ports: selected_ports,
             }),
             [300.0, 60.0],
         );
@@ -2071,13 +2054,23 @@ fn cmd_outbus(args: &[String]) -> Result<(), String> {
         // Input sockets are the audio buses first and the notes port after
         // them, which is what makes an instrument's notes port socket 0.
         let sink = if ports.accepts_notes {
-            ports.audio_in.len() as u8
+            ports.input_count() as u8
         } else {
             0
         };
-        graph.connect(source, 0, node, sink);
-        graph.connect(node, socket as u8, out, 0);
-        value["graph"] = serde_json::to_value(&graph).map_err(|e| e.to_string())?;
+        let connected = if ports.accepts_notes {
+            patch_state::connect_at(&mut graph, source, 0, node, sink as usize)
+        } else {
+            patch_state::connect_to_bus(&mut graph, source, 0, node, 0)
+        };
+        if !connected || !patch_state::connect_at(&mut graph, node, 0, out, 0) {
+            return Err("the selected plugin buses cannot be connected".into());
+        }
+        patch_state::replace_graph(
+            &mut value,
+            &graph,
+            &[(node, patch_state::reference(&class, plugin))],
+        )?;
 
         let state = edit_wrapper_state(&baseline, &value.to_string())?;
         render::render_with_state(
@@ -2217,47 +2210,30 @@ fn cmd_pedal(args: &[String]) -> Result<(), String> {
 
 /// MIDI In and a held constant into a `Param → CC`, then into the instrument.
 fn inject_pedal(state: &str, synth: &str, held: f64) -> Result<String, String> {
-    use std::sync::Arc;
-
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let (class, plugin) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    let layout = plugin.io_layout();
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
-    let notes_port = ports.audio_in.len() as u32;
-    drop(plugin);
-
-    value["sub_plugins"] = serde_json::json!([{
-        "instance": 0,
-        "reference": {
-            "format": class.format.tag(),
-            "plugin_id": class.id,
-            "path_hint": synth,
-            "display_name": class.name,
-        },
-    }]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],   "kind": "NoteIn" },
-            { "id": 1, "pos": [40.0, 200.0],  "kind": { "Constant": { "value": held } } },
-            { "id": 2, "pos": [220.0, 120.0], "kind": { "ParamToCc": { "channel": 0, "cc": 64 } } },
-            { "id": 3, "pos": [420.0, 40.0],  "kind": { "Plugin": { "instance": 0, "ports": ports } } },
-            { "id": 4, "pos": [620.0, 40.0],  "kind": { "AudioOut": { "bus": 0, "channels": 2 } } }
-        ],
-        "links": [
-            // Port 0 of the node is the value, port 1 the stream it joins.
-            { "from": 1, "from_port": 0, "to": 2, "to_port": 0 },
-            { "from": 0, "from_port": 0, "to": 2, "to_port": 1 },
-            { "from": 2, "from_port": 0, "to": 3, "to_port": notes_port },
-            { "from": 3, "from_port": 0, "to": 4, "to_port": 0 }
-        ],
-        "next_id": 5
-    });
+    use audio_graph_engine::{Constant, Graph, NodeKind, ParamToCc, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (reference, ports) = patch_state::describe(synth)?;
+    let note_port = ports.input_count();
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [40.0, 40.0]);
+    let held = graph.add(NodeKind::Constant(Constant { value: held }), [40.0, 200.0]);
+    let cc = graph.add(
+        NodeKind::ParamToCc(ParamToCc { channel: 0, cc: 64 }),
+        [220.0, 120.0],
+    );
+    let child = graph.add(NodeKind::Plugin(PluginNode { ports }), [420.0, 40.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [620.0, 40.0],
+    );
+    patch_state::connect_at(&mut graph, held, 0, cc, 0);
+    patch_state::connect_at(&mut graph, notes, 0, cc, 1);
+    patch_state::connect_at(&mut graph, cc, 0, child, note_port);
+    patch_state::connect_at(&mut graph, child, 0, output, 0);
+    patch_state::replace_graph(&mut value, &graph, &[(child, reference)])?;
     Ok(value.to_string())
 }
 
@@ -2335,51 +2311,39 @@ fn cmd_wheel(args: &[String]) -> Result<(), String> {
 /// MIDI In into a `CC In`, whose value drives one of the instrument's
 /// parameters.
 fn inject_wheel(state: &str, synth: &str, param: u32) -> Result<String, String> {
-    use std::sync::Arc;
-
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let (class, plugin) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    let layout = plugin.io_layout();
-    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
-    ports.params = vec![audio_graph_engine::ParamPort {
-        id: param,
-        name: "wheel".into(),
-    }];
-    // The parameter socket sits after the audio inputs and the notes port.
-    let notes_port = ports.audio_in.len() as u32;
-    let param_port = notes_port + 1;
-    drop(plugin);
-
-    value["sub_plugins"] = serde_json::json!([{
-        "instance": 0,
-        "reference": {
-            "format": class.format.tag(),
-            "plugin_id": class.id,
-            "path_hint": synth,
-            "display_name": class.name,
-        },
-    }]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],   "kind": "NoteIn" },
-            { "id": 1, "pos": [220.0, 200.0], "kind": { "CcIn": { "cc": 1, "channel": null, "initial": 0.0 } } },
-            { "id": 2, "pos": [420.0, 40.0],  "kind": { "Plugin": { "instance": 0, "ports": ports } } },
-            { "id": 3, "pos": [620.0, 40.0],  "kind": { "AudioOut": { "bus": 0, "channels": 2 } } }
-        ],
-        "links": [
-            { "from": 0, "from_port": 0, "to": 1, "to_port": 0 },
-            { "from": 0, "from_port": 0, "to": 2, "to_port": notes_port },
-            { "from": 1, "from_port": 0, "to": 2, "to_port": param_port },
-            { "from": 2, "from_port": 0, "to": 3, "to_port": 0 }
-        ],
-        "next_id": 4
-    });
+    use audio_graph_engine::{CcIn, Graph, NodeKind, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (reference, mut ports) = patch_state::describe(synth)?;
+    if !ports.accepts_notes {
+        return Err("the selected plugin does not accept notes".into());
+    }
+    if !ports.add_param(param, "wheel") {
+        return Err("the parameter socket could not be added".into());
+    }
+    let note_port = ports.input_count();
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [40.0, 40.0]);
+    let cc = graph.add(
+        NodeKind::CcIn(CcIn {
+            cc: 1,
+            channel: None,
+            initial: 0.0,
+        }),
+        [220.0, 200.0],
+    );
+    let child = graph.add(NodeKind::Plugin(PluginNode { ports }), [420.0, 40.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [620.0, 40.0],
+    );
+    patch_state::connect_at(&mut graph, notes, 0, cc, 0);
+    patch_state::connect_at(&mut graph, notes, 0, child, note_port);
+    patch_state::connect_at(&mut graph, cc, 0, child, note_port + 1);
+    patch_state::connect_at(&mut graph, child, 0, output, 0);
+    patch_state::replace_graph(&mut value, &graph, &[(child, reference)])?;
     Ok(value.to_string())
 }
 
@@ -2466,48 +2430,25 @@ fn cmd_ends(args: &[String]) -> Result<(), String> {
 
 /// MIDI In into an instrument, or into nothing at all.
 fn inject_ends(state: &str, synth: &str, wired: bool) -> Result<String, String> {
-    use std::sync::Arc;
-
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let (class, plugin) = render::load(Path::new(synth), None, Arc::new(host::CliHost::new()))
-        .map_err(|e| e.to_string())?;
-    let layout = plugin.io_layout();
-    let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
-    let notes_port = ports.audio_in.len() as u32;
-    drop(plugin);
-
-    value["sub_plugins"] = serde_json::json!([{
-        "instance": 0,
-        "reference": {
-            "format": class.format.tag(),
-            "plugin_id": class.id,
-            "path_hint": synth,
-            "display_name": class.name,
-        },
-    }]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    let mut links = vec![serde_json::json!({
-        "from": 1, "from_port": 0, "to": 2, "to_port": 0
-    })];
+    use audio_graph_engine::{Graph, NodeKind, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (reference, ports) = patch_state::describe(synth)?;
+    let note_port = ports.input_count();
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [40.0, 40.0]);
+    let child = graph.add(NodeKind::Plugin(PluginNode { ports }), [240.0, 40.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [440.0, 40.0],
+    );
     if wired {
-        links.push(serde_json::json!({
-            "from": 0, "from_port": 0, "to": 1, "to_port": notes_port
-        }));
+        patch_state::connect_at(&mut graph, notes, 0, child, note_port);
     }
-
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],  "kind": "NoteIn" },
-            { "id": 1, "pos": [240.0, 40.0], "kind": { "Plugin": { "instance": 0, "ports": ports } } },
-            { "id": 2, "pos": [440.0, 40.0], "kind": { "AudioOut": { "bus": 0, "channels": 2 } } }
-        ],
-        "links": links,
-        "next_id": 3
-    });
+    patch_state::connect_at(&mut graph, child, 0, output, 0);
+    patch_state::replace_graph(&mut value, &graph, &[(child, reference)])?;
     Ok(value.to_string())
 }
 
@@ -2518,67 +2459,64 @@ fn inject_instrument(
     second: &str,
     wired: Option<u32>,
 ) -> Result<String, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let reference = |path: &str| -> Result<serde_json::Value, String> {
-        let class = render::choose_class(Path::new(path), None)?;
-        Ok(serde_json::json!({
-            "format": class.format.tag(),
-            "plugin_id": class.id,
-            "path_hint": path,
-            "display_name": class.name,
-        }))
-    };
-
-    value["sub_plugins"] = serde_json::json!([
-        { "instance": 0, "reference": reference(synth)? },
-        { "instance": 1, "reference": reference(synth)? },
-        { "instance": 2, "reference": reference(first)? },
-        { "instance": 3, "reference": reference(second)? },
-    ]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    // Discovered port descriptors for instruments and effects.
-    let instrument = serde_json::json!({
-        "audio_in": [], "audio_out": [2],
-        "accepts_notes": true, "params": [], "latency": 0
-    });
-    let effect = serde_json::json!({
-        "audio_in": [2], "audio_out": [2],
-        "accepts_notes": false, "params": [], "latency": 0
-    });
-
-    let mut links = vec![
-        serde_json::json!({ "from": 1, "from_port": 0, "to": 3, "to_port": 0 }),
-        // A mix's sockets go signal, gain, signal, gain: the second audio
-        // input is port 2.
-        serde_json::json!({ "from": 2, "from_port": 0, "to": 3, "to_port": 2 }),
-        serde_json::json!({ "from": 3, "from_port": 0, "to": 4, "to_port": 0 }),
-        serde_json::json!({ "from": 4, "from_port": 0, "to": 5, "to_port": 0 }),
-        serde_json::json!({ "from": 5, "from_port": 0, "to": 6, "to_port": 0 }),
-    ];
-    // Node 1 holds instance 0 and node 2 holds instance 1.
+    use audio_graph_engine::{Graph, NodeKind, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (synth_ref, synth_ports) = patch_state::describe(synth)?;
+    let note_port = synth_ports.input_count();
+    let (first_ref, first_ports) = patch_state::describe(first)?;
+    let (second_ref, second_ports) = patch_state::describe(second)?;
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [40.0, 40.0]);
+    let a = graph.add(
+        NodeKind::Plugin(PluginNode {
+            ports: synth_ports.clone(),
+        }),
+        [220.0, 40.0],
+    );
+    let b = graph.add(
+        NodeKind::Plugin(PluginNode { ports: synth_ports }),
+        [220.0, 200.0],
+    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0, 0.0])), [400.0, 40.0]);
+    let first_node = graph.add(
+        NodeKind::Plugin(PluginNode { ports: first_ports }),
+        [580.0, 40.0],
+    );
+    let second_node = graph.add(
+        NodeKind::Plugin(PluginNode {
+            ports: second_ports,
+        }),
+        [760.0, 40.0],
+    );
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [940.0, 40.0],
+    );
+    patch_state::connect_at(&mut graph, a, 0, mix, 0);
+    patch_state::connect_at(&mut graph, b, 0, mix, 2);
+    patch_state::connect_to_bus(&mut graph, mix, 0, first_node, 0);
+    patch_state::connect_to_bus(&mut graph, first_node, 0, second_node, 0);
+    patch_state::connect_at(&mut graph, second_node, 0, output, 0);
     if let Some(instance) = wired {
-        links.push(serde_json::json!({
-            "from": 0, "from_port": 0, "to": instance + 1, "to_port": 0
-        }));
+        let child = [a, b]
+            .get(instance as usize)
+            .copied()
+            .ok_or("invalid instrument instance")?;
+        patch_state::connect_at(&mut graph, notes, 0, child, note_port);
     }
-
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],   "kind": "NoteIn" },
-            { "id": 1, "pos": [220.0, 40.0],  "kind": { "Plugin": { "instance": 0, "ports": instrument } } },
-            { "id": 2, "pos": [220.0, 200.0], "kind": { "Plugin": { "instance": 1, "ports": instrument } } },
-            { "id": 3, "pos": [400.0, 40.0],  "kind": { "Mix": { "channels": 2, "inputs": 2 } } },
-            { "id": 4, "pos": [580.0, 40.0],  "kind": { "Plugin": { "instance": 2, "ports": effect } } },
-            { "id": 5, "pos": [760.0, 40.0],  "kind": { "Plugin": { "instance": 3, "ports": effect } } },
-            { "id": 6, "pos": [940.0, 40.0],  "kind": { "AudioOut": { "bus": 0, "channels": 2 } } }
+    patch_state::replace_graph(
+        &mut value,
+        &graph,
+        &[
+            (a, synth_ref.clone()),
+            (b, synth_ref),
+            (first_node, first_ref),
+            (second_node, second_ref),
         ],
-        "links": links,
-        "next_id": 7
-    });
+    )?;
     Ok(value.to_string())
 }
 
@@ -3001,9 +2939,6 @@ fn cmd_follow(args: &[String]) -> Result<(), String> {
 fn inject_follow(state: &str) -> Result<String, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-    value["sub_plugins"] = serde_json::json!([]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
 
     let mut graph = audio_graph_engine::Graph::new();
     let input = graph.add(
@@ -3034,11 +2969,7 @@ fn inject_follow(state: &str) -> Result<String, String> {
         [440.0, 200.0],
     );
     let mix = graph.add(
-        audio_graph_engine::NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 1,
-            gains: vec![0.0],
-        }),
+        audio_graph_engine::NodeKind::Mix(Mix::new(2, [0.0])),
         [640.0, 40.0],
     );
     let output = graph.add(
@@ -3048,13 +2979,13 @@ fn inject_follow(state: &str) -> Result<String, String> {
         }),
         [840.0, 40.0],
     );
-    graph.connect(input, 0, follower, 0);
-    graph.connect(follower, 0, map, 0);
-    graph.connect(input, 0, mix, 0);
-    graph.connect(map, 0, mix, 1);
-    graph.connect(mix, 0, output, 0);
+    patch_state::connect_at(&mut graph, input, 0, follower, 0);
+    patch_state::connect_at(&mut graph, follower, 0, map, 0);
+    patch_state::connect_at(&mut graph, input, 0, mix, 0);
+    patch_state::connect_at(&mut graph, map, 0, mix, 1);
+    patch_state::connect_at(&mut graph, mix, 0, output, 0);
 
-    value["graph"] = serde_json::to_value(&graph).map_err(|e| e.to_string())?;
+    patch_state::replace_graph(&mut value, &graph, &[])?;
     Ok(value.to_string())
 }
 
@@ -3068,10 +2999,6 @@ fn inject_follow(state: &str) -> Result<String, String> {
 fn inject_delay(state: &str, time: f64) -> Result<String, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    value["sub_plugins"] = serde_json::json!([]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
 
     let mut graph = audio_graph_engine::Graph::new();
     let input = graph.add(
@@ -3089,14 +3016,10 @@ fn inject_delay(state: &str, time: f64) -> Result<String, String> {
         [600.0, 40.0],
     );
     let mix = graph.add(
-        audio_graph_engine::NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            // The dry signal at unity (0 dB), the loop below it, so the repeats fade
-            // rather than running for ever. Checking that they fade *by this
-            // much* is what puts the mix's gains under test too.
-            gains: vec![0.0, audio_graph_engine::linear_to_db(FEEDBACK)],
-        }),
+        audio_graph_engine::NodeKind::Mix(Mix::new(
+            2,
+            [0.0, audio_graph_engine::linear_to_db(FEEDBACK)],
+        )),
         [320.0, 40.0],
     );
     let (write, read) = graph.add_delay(audio_graph_engine::PortType::STEREO, [320.0, 240.0]);
@@ -3107,12 +3030,12 @@ fn inject_delay(state: &str, time: f64) -> Result<String, String> {
         *t = time;
         *max_time = time * 2.0;
     }
-    graph.connect(input, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
-    graph.connect(mix, 0, write, 0);
+    patch_state::connect_at(&mut graph, input, 0, mix, 0);
+    patch_state::connect_at(&mut graph, read, 0, mix, 2);
+    patch_state::connect_at(&mut graph, mix, 0, output, 0);
+    patch_state::connect_at(&mut graph, mix, 0, write, 0);
 
-    value["graph"] = serde_json::to_value(&graph).map_err(|e| e.to_string())?;
+    patch_state::replace_graph(&mut value, &graph, &[])?;
     Ok(value.to_string())
 }
 
@@ -3120,112 +3043,74 @@ fn inject_sidechain(
     state: &str,
     comp: &str,
     synth: &str,
-    // Optional parameter preset applied via slot 0.
     switch: Option<(u32, f64)>,
     keyed: bool,
 ) -> Result<String, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(state).map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-
-    let describe = |path: &str| -> Result<(serde_json::Value, String, Vec<u16>, bool), String> {
-        use std::sync::Arc;
-        let (class, plugin) = render::load(Path::new(path), None, Arc::new(host::CliHost::new()))
-            .map_err(|e| e.to_string())?;
-        let layout = plugin.io_layout();
-        let ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
-        Ok((
-            serde_json::json!({
-                "format": class.format.tag(),
-                "plugin_id": class.id,
-                "path_hint": path,
-                "display_name": class.name,
-            }),
-            class.id,
-            ports.audio_in.clone(),
-            ports.accepts_notes,
-        ))
-    };
-
-    // Discover ports from the plugin instance layout to wire the auxiliary bus.
-    let (comp_ref, _, comp_in, _) = describe(comp)?;
-    let (synth_ref, _, synth_in, synth_notes) = describe(synth)?;
-    if comp_in.len() < 2 {
-        return Err(format!(
-            "{} declares no aux input bus, so it has no sidechain to wire",
-            short(comp)
-        ));
+    use audio_graph_engine::{Constant, Graph, NodeKind, Plugin as PluginNode};
+    let mut value: serde_json::Value = serde_json::from_str(state).map_err(|e| e.to_string())?;
+    let (comp_ref, mut comp_ports) = patch_state::describe(comp)?;
+    let (synth_ref, synth_ports) = patch_state::describe(synth)?;
+    if !comp_ports
+        .audio_in
+        .iter()
+        .any(|row| row.bus == 1 && row.available && row.channels > 0)
+    {
+        return Err(format!("{} declares no aux input bus", short(comp)));
     }
-    println!(
-        "{}: main {} ch, sidechain {} ch",
-        short(comp),
-        comp_in[0],
-        comp_in[1]
+    let parameter = comp_ports.input_count() + usize::from(comp_ports.accepts_notes);
+    if let Some((param, _)) = switch
+        && !comp_ports.add_param(param, "SC Active")
+    {
+        return Err("the sidechain parameter socket could not be added".into());
+    }
+    let synth_notes = synth_ports.accepts_notes;
+    let synth_notes_port = synth_ports.input_count();
+    let mut graph = Graph::new();
+    let input = graph.add(
+        NodeKind::AudioIn(AudioIn {
+            bus: 0,
+            channels: 2,
+        }),
+        [40.0, 40.0],
     );
-
-    value["sub_plugins"] = serde_json::json!([
-        { "instance": 0, "reference": comp_ref },
-        { "instance": 1, "reference": synth_ref },
-    ]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-
-    // Nothing is bound to a slot: the graph drives the compressor's
-    // sidechain-enable switch through a parameter socket of its own, which is
-    // the only route from the graph to a parameter now.
-    value["slots"] = serde_json::Value::Array(
-        (0..32)
-            .map(|_| serde_json::json!({ "name": null, "binding": null }))
-            .collect(),
+    let compressor = graph.add(
+        NodeKind::Plugin(PluginNode { ports: comp_ports }),
+        [400.0, 40.0],
     );
-
-    let comp_params = match switch {
-        Some((switch, _)) => serde_json::json!([{ "id": switch, "name": "SC Active" }]),
-        None => serde_json::json!([]),
-    };
-    let comp_ports = serde_json::json!({
-        "audio_in": comp_in, "audio_out": [2],
-        "accepts_notes": false, "params": comp_params, "latency": 0
-    });
-    let synth_ports = serde_json::json!({
-        "audio_in": synth_in, "audio_out": [2],
-        "accepts_notes": synth_notes, "params": [], "latency": 0
-    });
-    // The synth's notes port sits after its audio inputs.
-    let synth_notes_port = synth_in.len() as u32;
-
-    let mut links = vec![
-        serde_json::json!({ "from": 0, "from_port": 0, "to": 1, "to_port": 0 }),
-        serde_json::json!({ "from": 1, "from_port": 0, "to": 4, "to_port": 0 }),
-    ];
+    let instrument = graph.add(
+        NodeKind::Plugin(PluginNode { ports: synth_ports }),
+        [220.0, 220.0],
+    );
+    let notes = graph.add(NodeKind::NoteIn, [40.0, 220.0]);
+    let output = graph.add(
+        NodeKind::AudioOut(AudioOut {
+            bus: 0,
+            channels: 2,
+        }),
+        [600.0, 40.0],
+    );
+    let control = graph.add(
+        NodeKind::Constant(Constant {
+            value: switch.map_or(1.0, |(_, value)| value),
+        }),
+        [40.0, 400.0],
+    );
+    patch_state::connect_to_bus(&mut graph, input, 0, compressor, 0);
+    patch_state::connect_at(&mut graph, compressor, 0, output, 0);
     if switch.is_some() {
-        // The switch's socket sits after the compressor's audio inputs; it
-        // takes no notes, so there is nothing else in between.
-        links.push(serde_json::json!({
-            "from": 5, "from_port": 0, "to": 1, "to_port": comp_in.len() as u32
-        }));
+        patch_state::connect_at(&mut graph, control, 0, compressor, parameter);
     }
     if synth_notes {
-        links.push(serde_json::json!({
-            "from": 3, "from_port": 0, "to": 2, "to_port": synth_notes_port
-        }));
+        patch_state::connect_at(&mut graph, notes, 0, instrument, synth_notes_port);
     }
     if keyed {
-        // Port 1 of the compressor is its sidechain — see `plugin_input_ports`.
-        links.push(serde_json::json!({ "from": 2, "from_port": 0, "to": 1, "to_port": 1 }));
+        patch_state::connect_to_bus(&mut graph, instrument, 0, compressor, 1);
     }
-
-    value["graph"] = serde_json::json!({
-        "nodes": [
-            { "id": 0, "pos": [40.0, 40.0],   "kind": { "AudioIn": { "bus": 0, "channels": 2 } } },
-            { "id": 1, "pos": [400.0, 40.0],  "kind": { "Plugin": { "instance": 0, "ports": comp_ports } } },
-            { "id": 2, "pos": [220.0, 220.0], "kind": { "Plugin": { "instance": 1, "ports": synth_ports } } },
-            { "id": 3, "pos": [40.0, 220.0],  "kind": "NoteIn" },
-            { "id": 4, "pos": [600.0, 40.0],  "kind": { "AudioOut": { "bus": 0, "channels": 2 } } },
-            { "id": 5, "pos": [40.0, 400.0],  "kind": { "Constant": { "value": switch.map_or(1.0, |(_, v)| v) } } }
-        ],
-        "links": links,
-        "next_id": 6
-    });
+    patch_state::replace_graph(
+        &mut value,
+        &graph,
+        &[(compressor, comp_ref), (instrument, synth_ref)],
+    )?;
     Ok(value.to_string())
 }
 
@@ -3454,7 +3339,7 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
 
     let mut value: serde_json::Value = serde_json::from_str(&read_wrapper_state(&baseline)?)
         .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
-    value["graph"] = serde_json::to_value(live_patch()).map_err(|e| e.to_string())?;
+    patch_state::replace_graph(&mut value, &live_patch(), &[])?;
     let state = edit_wrapper_state(&baseline, &value.to_string())?;
 
     let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
@@ -3544,14 +3429,7 @@ fn live_patch() -> audio_graph_engine::Graph {
         }),
         [40.0, 40.0],
     );
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, -6.0],
-        }),
-        [800.0, 40.0],
-    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0, -6.0])), [800.0, 40.0]);
     let output = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -3568,10 +3446,7 @@ fn live_patch() -> audio_graph_engine::Graph {
         [560.0, 200.0],
     );
     let switch = graph.add(
-        NodeKind::Switch(Switch {
-            values: vec![-12.0, 0.0],
-            thresholds: vec![0.5],
-        }),
+        NodeKind::Switch(Switch::new(-12.0, [(0.0, 0.5)])),
         [560.0, 320.0],
     );
     let fast = graph.add(lfo(0.5, 0.5, 0.5), [40.0, 200.0]);
@@ -3579,17 +3454,17 @@ fn live_patch() -> audio_graph_engine::Graph {
     let short = graph.add(lfo(0.2, 0.05, 0.1), [40.0, 460.0]);
     let gain = graph.add(lfo(0.3, 20.0, -20.0), [300.0, 320.0]);
 
-    graph.connect(input, 0, mix, 0);
-    graph.connect(fast, 0, math, 0);
-    graph.connect(slow, 0, math, 1);
-    graph.connect(math, 0, mix, 1);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(slow, 0, switch, 0);
-    graph.connect(gain, 0, switch, 1);
-    graph.connect(switch, 0, mix, 3);
-    graph.connect(short, 0, read, 0);
-    graph.connect(mix, 0, output, 0);
-    graph.connect(mix, 0, write, 0);
+    patch_state::connect_at(&mut graph, input, 0, mix, 0);
+    patch_state::connect_at(&mut graph, fast, 0, math, 0);
+    patch_state::connect_at(&mut graph, slow, 0, math, 1);
+    patch_state::connect_at(&mut graph, math, 0, mix, 1);
+    patch_state::connect_at(&mut graph, read, 0, mix, 2);
+    patch_state::connect_at(&mut graph, slow, 0, switch, 0);
+    patch_state::connect_at(&mut graph, gain, 0, switch, 1);
+    patch_state::connect_at(&mut graph, switch, 0, mix, 3);
+    patch_state::connect_at(&mut graph, short, 0, read, 0);
+    patch_state::connect_at(&mut graph, mix, 0, output, 0);
+    patch_state::connect_at(&mut graph, mix, 0, write, 0);
     graph
 }
 
@@ -3603,40 +3478,21 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
     let (class, loaded) = render::load(Path::new(plugin), None, Arc::new(host::CliHost::new()))
         .map_err(|e| e.to_string())?;
     let layout = loaded.io_layout();
-    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0);
+    let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0)?;
     // One parameter socket, as if the user had pressed "+ param" once.
     if let Some(first) = loaded.params().first() {
-        ports.params.push(audio_graph_engine::ParamPort {
-            id: first.id.0,
-            name: first.name.clone(),
-        });
+        ports.add_param(first.id.0, first.name.clone());
     }
     println!(
         "{}: {} audio in, {} audio out, notes {}, {} parameters",
         short(plugin),
-        ports.audio_in.len(),
+        ports.input_count(),
         ports.audio_out.len(),
         ports.accepts_notes,
         loaded.params().len()
     );
     drop(loaded);
 
-    value["sub_plugins"] = serde_json::json!([
-        {
-            "instance": 0,
-            "reference": {
-                "format": class.format.tag(),
-                "plugin_id": class.id,
-                "path_hint": plugin,
-                "display_name": class.name,
-            }
-        }
-    ]);
-    value["sub_plugin"] = serde_json::Value::Null;
-    value["sub_state"] = serde_json::Value::Null;
-    // Every kind of socket at once: audio, an aux input, a param and (if the
-    // plugin takes them) notes. The canvas colours sockets by type, and a patch
-    // with only one type in it is a patch that cannot show whether it works.
     let mut graph = audio_graph_engine::Graph::new();
     let input = graph.add(
         audio_graph_engine::NodeKind::AudioIn(AudioIn {
@@ -3654,17 +3510,15 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
     );
     let node = graph.add(
         audio_graph_engine::NodeKind::Plugin(audio_graph_engine::Plugin {
-            instance: 0,
             ports: ports.clone(),
         }),
         [300.0, 60.0],
     );
     let mix = graph.add(
-        audio_graph_engine::NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, audio_graph_engine::linear_to_db(0.5)],
-        }),
+        audio_graph_engine::NodeKind::Mix(Mix::new(
+            2,
+            [0.0, audio_graph_engine::linear_to_db(0.5)],
+        )),
         [560.0, 60.0],
     );
     let output = graph.add(
@@ -3680,18 +3534,22 @@ fn inject_one_plugin(state: &str, plugin: &str) -> Result<String, String> {
         [40.0, 400.0],
     );
 
-    graph.connect(input, 0, node, 0);
-    if ports.audio_in.len() > 1 {
-        graph.connect(sidechain, 0, node, 1);
+    patch_state::connect_to_bus(&mut graph, input, 0, node, 0);
+    if ports.input_count() > 1 {
+        patch_state::connect_to_bus(&mut graph, sidechain, 0, node, 1);
     }
-    graph.connect(node, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
-    graph.connect(mix, 0, write, 0);
+    patch_state::connect_at(&mut graph, node, 0, mix, 0);
+    patch_state::connect_at(&mut graph, read, 0, mix, 2);
+    patch_state::connect_at(&mut graph, mix, 0, output, 0);
+    patch_state::connect_at(&mut graph, mix, 0, write, 0);
     // A slot driving the delay time, so a param link is on screen too.
-    graph.connect(slot, 0, read, 0);
+    patch_state::connect_at(&mut graph, slot, 0, read, 0);
 
-    value["graph"] = serde_json::to_value(&graph).map_err(|e| e.to_string())?;
+    patch_state::replace_graph(
+        &mut value,
+        &graph,
+        &[(node, patch_state::reference(&class, plugin))],
+    )?;
     Ok(value.to_string())
 }
 

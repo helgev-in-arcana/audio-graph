@@ -17,6 +17,8 @@ serde_json.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+vst3-test-plugin.workspace = true
+plugin-test-support.workspace = true
 plugin-host-api.workspace = true
 libloading = "0.9"
 dotenvy.workspace = true

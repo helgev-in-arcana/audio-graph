@@ -1,15 +1,15 @@
 use super::*;
-use crate::compile::compile;
 use crate::graph::{Graph, NodeId};
 use crate::ir::MathOp;
 use crate::nodes::{
     AudioIn, AudioOut, CcIn, Constant, DelayRead, DelayWrite, EnvelopeFollower, Gate, KeyParam,
     KeyParamMode, KeySplit, KeySwitch, KeySwitchMode, Lfo, Math, Mix, NodeKind, NoteFilter,
-    NoteFollow, NoteGate, NoteMute, ParamPort, ParamToCc, Plugin, PluginPorts, RangeMap, Rate,
-    SlotIn, Switch, linear_to_db,
+    NoteFollow, NoteGate, NoteMute, ParamToCc, Plugin, RangeMap, Rate, SlotIn, Switch,
+    linear_to_db,
 };
 use crate::notes::MAX_LIVE_NOTES;
 use crate::port::PortType;
+use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
 const SLOTS: usize = 32;
 
@@ -17,14 +17,14 @@ const SLOTS: usize = 32;
 fn param_sink(graph: &mut Graph) -> NodeId {
     graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 0,
-                    name: "p".into(),
-                }],
-                ..PluginPorts::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                vec![(0, "p".into())],
+                0,
+            ),
         }),
         [0.0, 0.0],
     )
@@ -87,7 +87,7 @@ fn a_lane_the_graph_does_not_drive_keeps_the_daws_value() {
     let mut graph = Graph::new();
     let c = graph.add(NodeKind::Constant(Constant { value: 0.25 }), [0.0, 0.0]);
     let out = param_sink(&mut graph);
-    graph.connect(c, 0, out, 0);
+    graph.connect_at(c, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -110,8 +110,8 @@ fn the_daws_automation_can_be_read_shaped_and_written_back() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(input, 0, half, 0);
-    graph.connect(half, 0, out, 0);
+    graph.connect_at(input, 0, half, 0);
+    graph.connect_at(half, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -140,9 +140,9 @@ fn a_sockets_value_is_readable_through_its_register() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(input, 0, half, 0);
-    graph.connect(b, 0, half, 1);
-    graph.connect(half, 0, out, 0);
+    graph.connect_at(input, 0, half, 0);
+    graph.connect_at(b, 0, half, 1);
+    graph.connect_at(half, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -150,7 +150,7 @@ fn a_sockets_value_is_readable_through_its_register() {
     let carried = |engine: &Engine, node: NodeId| {
         let &(_, reg) = map
             .iter()
-            .find(|&&(socket, _)| socket == (node, 0))
+            .find(|&&(socket, _)| socket == (node, crate::PortKey::Fixed(0)))
             .unwrap();
         engine.registers()[reg as usize]
     };
@@ -169,16 +169,10 @@ fn a_sockets_value_is_readable_through_its_register() {
 fn a_switch_picks_by_threshold() {
     let mut graph = Graph::new();
     let control = graph.add(NodeKind::SlotIn(SlotIn { slot: 1 }), [0.0, 0.0]);
-    let switch = graph.add(
-        NodeKind::Switch(Switch {
-            values: vec![0.2, 0.9],
-            thresholds: vec![0.6],
-        }),
-        [0.0, 0.0],
-    );
+    let switch = graph.add(NodeKind::Switch(Switch::new(0.2, [(0.9, 0.6)])), [0.0, 0.0]);
     let out = param_sink(&mut graph);
-    graph.connect(control, 0, switch, 0);
-    graph.connect(switch, 0, out, 0);
+    graph.connect_at(control, 0, switch, 0);
+    graph.connect_at(switch, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -200,15 +194,12 @@ fn a_switch_climbs_a_ladder_of_thresholds() {
     let mut graph = Graph::new();
     let control = graph.add(NodeKind::SlotIn(SlotIn { slot: 1 }), [0.0, 0.0]);
     let switch = graph.add(
-        NodeKind::Switch(Switch {
-            values: vec![0.1, 0.4, 0.7],
-            thresholds: vec![0.3, 0.8],
-        }),
+        NodeKind::Switch(Switch::new(0.1, [(0.4, 0.3), (0.7, 0.8)])),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(control, 0, switch, 0);
-    graph.connect(switch, 0, out, 0);
+    graph.connect_at(control, 0, switch, 0);
+    graph.connect_at(switch, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -229,18 +220,12 @@ fn a_switch_can_pick_between_two_signals() {
     let control = graph.add(NodeKind::SlotIn(SlotIn { slot: 1 }), [0.0, 0.0]);
     let a = graph.add(NodeKind::SlotIn(SlotIn { slot: 2 }), [0.0, 0.0]);
     let b = graph.add(NodeKind::SlotIn(SlotIn { slot: 3 }), [0.0, 0.0]);
-    let switch = graph.add(
-        NodeKind::Switch(Switch {
-            values: vec![0.0, 1.0],
-            thresholds: vec![0.5],
-        }),
-        [0.0, 0.0],
-    );
+    let switch = graph.add(NodeKind::Switch(Switch::new(0.0, [(1.0, 0.5)])), [0.0, 0.0]);
     let out = param_sink(&mut graph);
-    graph.connect(control, 0, switch, 0);
-    graph.connect(a, 0, switch, 1);
-    graph.connect(b, 0, switch, 2);
-    graph.connect(switch, 0, out, 0);
+    graph.connect_at(control, 0, switch, 0);
+    graph.connect_at(a, 0, switch, 1);
+    graph.connect_at(b, 0, switch, 2);
+    graph.connect_at(switch, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -273,7 +258,7 @@ fn an_lfo_sweeps_and_comes_back() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(lfo, 0, out, 0);
+    graph.connect_at(lfo, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -307,7 +292,7 @@ fn tempo_sync_follows_the_host() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(lfo, 0, out, 0);
+    graph.connect_at(lfo, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -371,16 +356,17 @@ fn the_end_of_a_block_is_where_the_next_one_starts_and_nothing_moves_to_find_it(
         };
         let saw = graph.add(lfo(Waveform::Saw, 300.0), [0.0, 0.0]);
         let random = graph.add(lfo(Waveform::Random, 2000.0), [0.0, 0.0]);
+        let line = crate::DelayLineId::new();
         let write = graph.add(
             NodeKind::DelayWrite(DelayWrite {
-                line: 0,
+                line,
                 ty: PortType::Param,
             }),
             [0.0, 0.0],
         );
         let read = graph.add(
             NodeKind::DelayRead(DelayRead {
-                line: 0,
+                line,
                 ty: PortType::Param,
                 max_time: 1.0,
                 time: 2.0 * f64::from(RESOLUTION) / RATE,
@@ -395,10 +381,10 @@ fn the_end_of_a_block_is_where_the_next_one_starts_and_nothing_moves_to_find_it(
             [0.0, 0.0],
         );
         let out = param_sink(&mut graph);
-        graph.connect(saw, 0, write, 0);
-        graph.connect(read, 0, sum, 0);
-        graph.connect(random, 0, sum, 1);
-        graph.connect(sum, 0, out, 0);
+        graph.connect_at(saw, 0, write, 0);
+        graph.connect_at(read, 0, sum, 0);
+        graph.connect_at(random, 0, sum, 1);
+        graph.connect_at(sum, 0, out, 0);
         graph
     };
 
@@ -466,9 +452,10 @@ fn the_end_of_a_block_is_where_the_next_one_starts_and_nothing_moves_to_find_it(
 fn feedback_graph(time: f64) -> (Graph, NodeId) {
     let mut graph = Graph::new();
     let seed = graph.add(NodeKind::SlotIn(SlotIn { slot: 1 }), [0.0, 0.0]);
+    let line = crate::DelayLineId::new();
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::Param,
             max_time: 1.0,
             time,
@@ -492,18 +479,18 @@ fn feedback_graph(time: f64) -> (Graph, NodeId) {
     );
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::Param,
         }),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
 
-    graph.connect(seed, 0, mixed, 0);
-    graph.connect(read, 0, mixed, 1);
-    graph.connect(mixed, 0, decayed, 0);
-    graph.connect(decayed, 0, write, 0);
-    graph.connect(decayed, 0, out, 0);
+    graph.connect_at(seed, 0, mixed, 0);
+    graph.connect_at(read, 0, mixed, 1);
+    graph.connect_at(mixed, 0, decayed, 0);
+    graph.connect_at(decayed, 0, write, 0);
+    graph.connect_at(decayed, 0, out, 0);
     (graph, write)
 }
 
@@ -560,6 +547,123 @@ fn recompiling_does_not_empty_a_delay_line() {
     );
 }
 
+/// An unplugged parameter writer drains its last value and then writes zero every row.
+#[test]
+fn disconnecting_a_parameter_writer_preserves_only_the_tail() {
+    let mut graph = Graph::new();
+    let source = graph.add(NodeKind::Constant(Constant { value: 0.75 }), [0.0; 2]);
+    let (write, read) = graph.add_delay(PortType::Param, [0.0; 2]);
+    let NodeKind::DelayRead(tap) = &mut graph.node_mut(read).unwrap().kind else {
+        unreachable!()
+    };
+    tap.time = seconds(32.0);
+    let sink = param_sink(&mut graph);
+    assert!(graph.connect_at(source, 0, write, 0));
+    assert!(graph.connect_at(read, 0, sink, 0));
+
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    engine.prepare(128, &[]);
+    let mut schedule = SlotSchedule::new(SLOTS + 1, 128, 32).unwrap();
+    let mut block = |graph: &Graph| {
+        publisher.publish(compile(graph, SLOTS).unwrap(), RATE);
+        assert!(engine.adopt(&publisher));
+        assert!(engine.run_block(
+            &mut schedule,
+            &[],
+            &[],
+            128,
+            Granularity::default(),
+            RATE,
+            120.0,
+            &[],
+            &mut [],
+            &mut subhost_adapter::NoInstances,
+        ));
+        std::array::from_fn(|row| schedule.row(row)[SINK])
+    };
+    assert_eq!(block(&graph), [0.0, 0.75, 0.75, 0.75]);
+    graph.disconnect_at(write, 0);
+    assert_eq!(block(&graph), [0.75, 0.0, 0.0, 0.0]);
+    assert_eq!(block(&graph), [0.0; 4]);
+    assert!(graph.connect_at(source, 0, write, 0));
+    assert_eq!(block(&graph), [0.0, 0.75, 0.75, 0.75]);
+}
+
+/// Removing several writers cannot leak a previous row into a silent tap or erase a live line.
+#[test]
+fn writerless_parameter_lines_do_not_exchange_history() {
+    let mut graph = Graph::new();
+    let mut writers = Vec::new();
+    let mut ports = crate::PluginPorts::default();
+    for id in 0..3 {
+        assert!(ports.add_param(id, "observe"));
+    }
+    let sink = graph.add(NodeKind::Plugin(Plugin { ports }), [0.0; 2]);
+    for (index, value) in [0.0, 0.75, 0.25].into_iter().enumerate() {
+        let (write, read) = graph.add_delay(PortType::Param, [0.0; 2]);
+        let NodeKind::DelayRead(tap) = &mut graph.node_mut(read).unwrap().kind else {
+            unreachable!()
+        };
+        tap.time = seconds(32.0);
+        tap.max_time = if index == 2 { 0.02 } else { 0.01 };
+        writers.push(write);
+        let input = graph.add(NodeKind::Constant(Constant { value }), [0.0; 2]);
+        assert!(graph.connect_at(input, 0, write, 0));
+        assert!(graph.connect_at(read, 0, sink, index as u8));
+    }
+    let mut engine = Engine::new();
+    let mut run = |graph: &Graph| {
+        load(&mut engine, graph);
+        let mut lanes = [0.0; SLOTS + 3];
+        engine.run(&ctx(32), &mut lanes);
+        [lanes[SLOTS], lanes[SLOTS + 1], lanes[SLOTS + 2]]
+    };
+    assert_eq!(run(&graph), [0.0; 3]);
+    graph.remove(writers[0]);
+    assert_eq!(run(&graph), [0.0, 0.75, 0.25]);
+    graph.remove(writers[1]);
+    assert_eq!(run(&graph), [0.0, 0.0, 0.25]);
+    assert_eq!(run(&graph), [0.0, 0.0, 0.25]);
+}
+
+/// Moving a writer to a new line or replacing it on the same line starts with empty state.
+#[test]
+fn both_line_and_writer_must_match_to_keep_delay_state() {
+    let (mut graph, writer) = feedback_graph(seconds(32.0));
+    let mut engine = Engine::new();
+    let mut evaluate = |graph: &Graph| {
+        load(&mut engine, graph);
+        let mut slots = lanes();
+        slots[1] = 1.0;
+        engine.run(&ctx(32), &mut slots);
+        slots[SINK]
+    };
+    assert_eq!(evaluate(&graph), 0.5);
+    assert_eq!(evaluate(&graph), 0.75);
+    let new_line = crate::DelayLineId::new();
+    for node in &mut graph.nodes {
+        match &mut node.kind {
+            NodeKind::DelayRead(read) => read.line = new_line,
+            NodeKind::DelayWrite(write) => write.line = new_line,
+            _ => {}
+        }
+    }
+    assert_eq!(evaluate(&graph), 0.5);
+    let (source, port) = graph.source_at(writer, 0).unwrap();
+    graph.remove(writer);
+    let replacement = graph.add(
+        NodeKind::DelayWrite(DelayWrite {
+            line: new_line,
+            ty: PortType::Param,
+        }),
+        [0.0; 2],
+    );
+    assert!(graph.connect_at(source, port, replacement, 0));
+    assert_eq!(evaluate(&graph), 0.5);
+    assert_eq!(evaluate(&graph), 0.75);
+}
+
 /// Verifies that parameter delay times below one sub-block are clamped to the minimum floor.
 #[test]
 fn a_delay_shorter_than_a_sub_block_is_held_at_one() {
@@ -603,16 +707,10 @@ fn the_loop_is_measured_in_sub_blocks_not_daw_blocks() {
 }
 
 /// An instrument: one stereo output, and a notes port.
-fn note_plugin(graph: &mut Graph, instance: usize) -> NodeId {
+fn note_plugin(graph: &mut Graph) -> NodeId {
     graph.add(
         NodeKind::Plugin(Plugin {
-            instance,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     )
@@ -712,16 +810,9 @@ fn hear(graph: &Graph, events: &[Event], lanes: &[f64]) -> Heard {
 fn only_the_wired_instrument_hears_the_daw() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let wired = note_plugin(&mut graph, 0);
-    let idle = note_plugin(&mut graph, 1);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
+    let wired = note_plugin(&mut graph);
+    let idle = note_plugin(&mut graph);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -729,10 +820,10 @@ fn only_the_wired_instrument_hears_the_daw() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, wired, 0);
-    graph.connect(wired, 0, mix, 0);
-    graph.connect(idle, 0, mix, 2);
-    graph.connect(mix, 0, out, 0);
+    graph.connect_at(notes, 0, wired, 0);
+    graph.connect_at(wired, 0, mix, 0);
+    graph.connect_at(idle, 0, mix, 2);
+    graph.connect_at(mix, 0, out, 0);
 
     let heard = hear(&graph, &[note_on(60, 0)], &[]);
     assert_eq!(heard.0[&0].len(), 1);
@@ -757,7 +848,7 @@ fn a_shut_note_gate_still_delivers_the_releases() {
         }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -765,10 +856,10 @@ fn a_shut_note_gate_still_delivers_the_releases() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let events = [note_on(60, 0), note_off(55, 1)];
 
@@ -794,7 +885,7 @@ fn a_key_mute_takes_both_halves_and_leaves_the_controllers() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let mute = graph.add(NodeKind::NoteMute(NoteMute { keys: vec![24] }), [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -802,9 +893,9 @@ fn a_key_mute_takes_both_halves_and_leaves_the_controllers() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, mute, 0);
-    graph.connect(mute, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, mute, 0);
+    graph.connect_at(mute, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let sustain = Event::Note(NoteEvent::Cc {
         port: 0,
@@ -834,20 +925,10 @@ fn a_key_mute_takes_both_halves_and_leaves_the_controllers() {
 fn a_key_split_divides_the_keys_and_shares_what_has_none() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let split = graph.add(
-        NodeKind::KeySplit(KeySplit { splits: vec![60] }),
-        [0.0, 0.0],
-    );
-    let upper = note_plugin(&mut graph, 0);
-    let lower = note_plugin(&mut graph, 1);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
+    let split = graph.add(NodeKind::KeySplit(KeySplit::new(vec![60])), [0.0, 0.0]);
+    let upper = note_plugin(&mut graph);
+    let lower = note_plugin(&mut graph);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -855,12 +936,12 @@ fn a_key_split_divides_the_keys_and_shares_what_has_none() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, split, 0);
-    graph.connect(split, 0, upper, 0);
-    graph.connect(split, 1, lower, 0);
-    graph.connect(upper, 0, mix, 0);
-    graph.connect(lower, 0, mix, 2);
-    graph.connect(mix, 0, out, 0);
+    graph.connect_at(notes, 0, split, 0);
+    graph.connect_at(split, 0, upper, 0);
+    graph.connect_at(split, 1, lower, 0);
+    graph.connect_at(upper, 0, mix, 0);
+    graph.connect_at(lower, 0, mix, 2);
+    graph.connect_at(mix, 0, out, 0);
 
     let sustain = Event::Note(NoteEvent::Cc {
         port: 0,
@@ -913,7 +994,7 @@ fn a_midi_filter_narrows_by_channel_and_controller() {
         }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -921,9 +1002,9 @@ fn a_midi_filter_narrows_by_channel_and_controller() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, filter, 0);
-    graph.connect(filter, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, filter, 0);
+    graph.connect_at(filter, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let cc = |number: u8, channel: i16, at: u32| {
         Event::Note(NoteEvent::Cc {
@@ -974,7 +1055,7 @@ fn a_parameter_reaches_the_plugin_as_a_controller() {
         NodeKind::ParamToCc(ParamToCc { channel: 0, cc: 64 }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -982,10 +1063,10 @@ fn a_parameter_reaches_the_plugin_as_a_controller() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(control, 0, pedal, 0);
-    graph.connect(notes, 0, pedal, 1);
-    graph.connect(pedal, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(control, 0, pedal, 0);
+    graph.connect_at(notes, 0, pedal, 1);
+    graph.connect_at(pedal, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let heard = hear(&graph, &[note_on(60, 2)], &[1.0]);
     let seen = &heard.0[&0];
@@ -1015,7 +1096,7 @@ fn a_controller_is_sent_once_until_it_moves() {
         NodeKind::ParamToCc(ParamToCc { channel: 0, cc: 64 }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1023,9 +1104,9 @@ fn a_controller_is_sent_once_until_it_moves() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(control, 0, pedal, 0);
-    graph.connect(pedal, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(control, 0, pedal, 0);
+    graph.connect_at(pedal, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -1087,8 +1168,8 @@ fn a_controller_is_sent_once_until_it_moves() {
         "a removed emitter cannot replay its old buffer"
     );
     let replacement = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0; 2]);
-    graph.connect(control, 0, replacement, 0);
-    graph.connect(replacement, 0, synth, 0);
+    graph.connect_at(control, 0, replacement, 0);
+    graph.connect_at(replacement, 0, synth, 0);
     load(&mut engine, &graph);
     block(&mut engine, 0.0, &mut heard);
     assert_eq!(
@@ -1104,7 +1185,7 @@ fn note_buffer_handoff_preserves_storage_and_the_previous_block_tail() {
     use crate::ir::NoteStreamKind;
     let stream = |node| NoteStream {
         node,
-        port: 0,
+        port: crate::PortKey::Fixed(0),
         source: None,
         kind: NoteStreamKind::Input(0),
     };
@@ -1186,7 +1267,7 @@ fn a_generator_follows_its_lane_inside_a_whole_block_chunk() {
         NodeKind::ParamToCc(ParamToCc { channel: 0, cc: 64 }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1194,9 +1275,9 @@ fn a_generator_follows_its_lane_inside_a_whole_block_chunk() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(control, 0, pedal, 0);
-    graph.connect(pedal, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(control, 0, pedal, 0);
+    graph.connect_at(pedal, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[]);
@@ -1272,7 +1353,7 @@ fn a_generator_follows_its_lane_inside_a_whole_block_chunk() {
 fn a_sub_plugin_is_handed_the_graphs_own_note_id() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1280,8 +1361,8 @@ fn a_sub_plugin_is_handed_the_graphs_own_note_id() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     // Two overlapping notes on one key, neither carrying an id.
     // Substituting the key number for a missing one would give both the
@@ -1301,7 +1382,7 @@ fn a_sub_plugin_is_handed_the_graphs_own_note_id() {
 fn a_note_off_reaches_the_plugin_naming_the_note_it_ends() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1309,8 +1390,8 @@ fn a_note_off_reaches_the_plugin_naming_the_note_it_ends() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let heard = hear(&graph, &[note_on(60, 0), note_off(60, 1)], &[]);
     let seen = &heard.0[&0];
@@ -1333,7 +1414,7 @@ fn a_note_that_reaches_no_plugin_is_reported_ended() {
         }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1341,10 +1422,10 @@ fn a_note_that_reaches_no_plugin_is_reported_ended() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -1387,7 +1468,7 @@ fn a_note_that_reaches_no_plugin_is_reported_ended() {
 fn a_delivered_note_is_reported_only_when_the_plugin_ends_it() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1395,8 +1476,8 @@ fn a_delivered_note_is_reported_only_when_the_plugin_ends_it() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -1469,16 +1550,9 @@ fn completion_policy_can_differ_between_instances() {
     for (native, shut) in [(false, false), (true, false), (true, true)] {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
-        let first = note_plugin(&mut graph, 0);
-        let second = note_plugin(&mut graph, 1);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: Vec::new(),
-            }),
-            [0.0; 2],
-        );
+        let first = note_plugin(&mut graph);
+        let second = note_plugin(&mut graph);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0; 2]);
         let out = graph.add(
             NodeKind::AudioOut(AudioOut {
                 bus: 0,
@@ -1495,16 +1569,16 @@ fn completion_policy_can_differ_between_instances() {
                 }),
                 [0.0; 2],
             );
-            graph.connect(notes, 0, gate, 0);
-            graph.connect(control, 0, gate, 1);
-            graph.connect(gate, 0, first, 0);
+            graph.connect_at(notes, 0, gate, 0);
+            graph.connect_at(control, 0, gate, 1);
+            graph.connect_at(gate, 0, first, 0);
         } else {
-            graph.connect(notes, 0, first, 0);
+            graph.connect_at(notes, 0, first, 0);
         }
-        graph.connect(notes, 0, second, 0);
-        graph.connect(first, 0, mix, 0);
-        graph.connect(second, 0, mix, 2);
-        graph.connect(mix, 0, out, 0);
+        graph.connect_at(notes, 0, second, 0);
+        graph.connect_at(first, 0, mix, 0);
+        graph.connect_at(second, 0, mix, 2);
+        graph.connect_at(mix, 0, out, 0);
         let mut engine = Engine::new();
         engine.prepare(8, &[]);
         load(&mut engine, &graph);
@@ -1579,22 +1653,15 @@ fn a_note_lands_in_one_chunk_when_a_row_spans_several() {
     let output = stereo_out(&mut graph);
     let synth = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_in: vec![2],
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(vec![2], vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
     let (write, read) = audio_delay(&mut graph, 16.0);
-    graph.connect(read, 0, synth, 0);
-    graph.connect(notes, 0, synth, 1);
-    graph.connect(synth, 0, write, 0);
-    graph.connect(synth, 0, output, 0);
+    graph.connect_at(read, 0, synth, 0);
+    graph.connect_at(notes, 0, synth, 1);
+    graph.connect_at(synth, 0, write, 0);
+    graph.connect_at(synth, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -1638,14 +1705,7 @@ fn a_wired_gain_moves_every_sample_whatever_the_sub_block() {
         let mut graph = Graph::new();
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 1,
-                gains: Vec::new(),
-            }),
-            [0.0, 0.0],
-        );
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 1])), [0.0, 0.0]);
         // A saw slow enough not to wrap inside the block: every row a new,
         // lower gain.
         let lfo = graph.add(
@@ -1658,9 +1718,9 @@ fn a_wired_gain_moves_every_sample_whatever_the_sub_block() {
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, mix, 0);
-        graph.connect(lfo, 0, mix, 1);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(input, 0, mix, 0);
+        graph.connect_at(lfo, 0, mix, 1);
+        graph.connect_at(mix, 0, output, 0);
 
         let mut engine = Engine::new();
         engine.prepare(BLOCK, &[2]);
@@ -1703,7 +1763,7 @@ fn a_wired_gain_moves_every_sample_whatever_the_sub_block() {
 fn a_note_lands_in_one_sub_block_only() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1711,8 +1771,8 @@ fn a_note_lands_in_one_sub_block_only() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -1759,7 +1819,7 @@ fn a_note_lands_in_one_sub_block_only() {
 fn notes_are_ingested_once_across_parameter_and_audio_stages() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1767,7 +1827,7 @@ fn notes_are_ingested_once_across_parameter_and_audio_stages() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
+    graph.connect_at(notes, 0, synth, 0);
 
     let follower = graph.add(
         NodeKind::EnvelopeFollower(EnvelopeFollower {
@@ -1779,20 +1839,20 @@ fn notes_are_ingested_once_across_parameter_and_audio_stages() {
     );
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 1,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 0,
-                    name: "level".into(),
-                }],
-                ..PluginPorts::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                vec![(0, "level".into())],
+                0,
+            ),
         }),
         [0.0, 0.0],
     );
-    graph.connect(synth, 0, follower, 0);
-    graph.connect(follower, 0, sink, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(synth, 0, follower, 0);
+    graph.connect_at(follower, 0, sink, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[]);
@@ -1864,7 +1924,7 @@ fn notes_are_ingested_once_across_parameter_and_audio_stages() {
 fn the_boundary_a_block_starts_on_belongs_to_the_block_before() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -1872,8 +1932,8 @@ fn the_boundary_a_block_starts_on_belongs_to_the_block_before() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -1922,8 +1982,8 @@ fn a_controller_becomes_a_parameter_at_the_next_boundary() {
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let wheel = graph.add(NodeKind::CcIn(CcIn::default()), [0.0, 0.0]);
     let sink = param_sink(&mut graph);
-    graph.connect(notes, 0, wheel, 0);
-    graph.connect(wheel, 0, sink, 0);
+    graph.connect_at(notes, 0, wheel, 0);
+    graph.connect_at(wheel, 0, sink, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[]);
@@ -1994,9 +2054,9 @@ fn a_filter_upstream_of_a_cc_in_changes_what_it_reads() {
         );
         let wheel = graph.add(NodeKind::CcIn(CcIn::default()), [0.0, 0.0]);
         let sink = param_sink(&mut graph);
-        graph.connect(notes, 0, filter, 0);
-        graph.connect(filter, 0, wheel, 0);
-        graph.connect(wheel, 0, sink, 0);
+        graph.connect_at(notes, 0, filter, 0);
+        graph.connect_at(filter, 0, wheel, 0);
+        graph.connect_at(wheel, 0, sink, 0);
         graph
     };
 
@@ -2046,8 +2106,8 @@ fn a_controller_holds_its_position() {
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let wheel = graph.add(NodeKind::CcIn(CcIn::default()), [0.0, 0.0]);
     let sink = param_sink(&mut graph);
-    graph.connect(notes, 0, wheel, 0);
-    graph.connect(wheel, 0, sink, 0);
+    graph.connect_at(notes, 0, wheel, 0);
+    graph.connect_at(wheel, 0, sink, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[]);
@@ -2111,17 +2171,10 @@ impl AudioInstances for Adders {
     }
 }
 
-fn audio_plugin(graph: &mut Graph, instance: usize, latency: u32) -> NodeId {
+fn audio_plugin(graph: &mut Graph, latency: u32) -> NodeId {
     graph.add(
         NodeKind::Plugin(Plugin {
-            instance,
-            ports: PluginPorts {
-                audio_in: vec![2],
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                latency,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(vec![2], vec![2], Vec::new(), false, Vec::new(), latency),
         }),
         [0.0, 0.0],
     )
@@ -2137,8 +2190,8 @@ fn audio_runs_through_two_plugins_in_order() {
         }),
         [0.0, 0.0],
     );
-    let first = audio_plugin(&mut graph, 0, 0);
-    let second = audio_plugin(&mut graph, 1, 0);
+    let first = audio_plugin(&mut graph, 0);
+    let second = audio_plugin(&mut graph, 0);
     let output = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -2146,9 +2199,9 @@ fn audio_runs_through_two_plugins_in_order() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, first, 0);
-    graph.connect(first, 0, second, 0);
-    graph.connect(second, 0, output, 0);
+    graph.connect_at(input, 0, first, 0);
+    graph.connect_at(first, 0, second, 0);
+    graph.connect_at(second, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -2178,16 +2231,8 @@ fn a_compensated_branch_arrives_with_the_late_one() {
     );
     // Latency 4, but the stand-in does not actually delay: what is being
     // tested is that the *other* branch is delayed by the same 4.
-    let slow = audio_plugin(&mut graph, 0, 4);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            // Empty is unity: what a mix did before it had gains.
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
+    let slow = audio_plugin(&mut graph, 4);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
     let output = graph.add(
         NodeKind::AudioOut(AudioOut {
             bus: 0,
@@ -2195,10 +2240,10 @@ fn a_compensated_branch_arrives_with_the_late_one() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, slow, 0);
-    graph.connect(slow, 0, mix, 0);
-    graph.connect(input, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(input, 0, slow, 0);
+    graph.connect_at(slow, 0, mix, 0);
+    graph.connect_at(input, 0, mix, 2);
+    graph.connect_at(mix, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -2281,7 +2326,7 @@ fn a_channel_no_op_writes_is_cleared() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, output, 0);
+    graph.connect_at(input, 0, output, 0);
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
     load(&mut engine, &graph);
@@ -2290,6 +2335,126 @@ fn a_channel_no_op_writes_is_cleared() {
     let mut daw_out = vec![7.0f32; 2 * 8];
     engine.run_audio(&audio_ctx(8), &daw_in, &mut daw_out, &mut Adders);
     assert!(daw_out[8..].iter().all(|&s| s == 0.0), "{daw_out:?}");
+}
+
+/// An unplugged audio writer advances once per sub-block after all its taps have read.
+#[test]
+fn disconnecting_an_audio_writer_plays_each_tap_once() {
+    let mut graph = Graph::new();
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (write, tap) = audio_delay(&mut graph, 64.0);
+    let NodeKind::DelayRead(mut later) = graph.node(tap).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    later.time = seconds(96.0);
+    let later = graph.add(NodeKind::DelayRead(later), [0.0; 2]);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0, 0.0])), [0.0; 2]);
+    assert!(graph.connect_at(input, 0, write, 0));
+    assert!(graph.connect_at(tap, 0, mix, 0));
+    assert!(graph.connect_at(later, 0, mix, 2));
+    assert!(graph.connect_at(mix, 0, output, 0));
+
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    engine.prepare(128, &[2]);
+    publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+    assert!(engine.adopt(&publisher));
+    let mut out = [0.0; 256];
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    graph.disconnect_at(write, 0);
+    publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+    assert!(engine.adopt(&publisher));
+    engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+    let mut expected = impulse(128, 0);
+    expected[32] = 1.0;
+    expected[128 + 32] = 1.0;
+    assert_eq!(out.as_slice(), expected);
+}
+
+/// Moving a writer away and back resets just its own line, even if playback skips the move.
+#[test]
+fn an_unadopted_publication_breaks_a_delay_writers_continuity() {
+    let (mut graph, param) = feedback_graph(seconds(32.0));
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (audio, tap) = audio_delay(&mut graph, 64.0);
+    assert!(graph.connect_at(input, 0, audio, 0));
+    assert!(graph.connect_at(tap, 0, output, 0));
+    for moved in [param, audio] {
+        let mut other = graph.clone();
+        let NodeKind::DelayWrite(writer) = &mut other.node_mut(moved).unwrap().kind else {
+            unreachable!()
+        };
+        writer.line = crate::DelayLineId::new();
+        for adopt_move in [false, true] {
+            let publisher = crate::ProgramPublisher::default();
+            let publish = |g| publisher.publish(compile(g, SLOTS).unwrap(), RATE);
+            let mut engine = Engine::new();
+            engine.prepare(128, &[2]);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            let mut slots = lanes();
+            slots[1] = 1.0;
+            engine.run(&ctx(32), &mut slots);
+            let mut out = [0.0; 256];
+            engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+            publish(&other);
+            if adopt_move {
+                assert!(engine.adopt(&publisher));
+            }
+            publish(&graph);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            slots[1] = 0.0;
+            engine.run(&ctx(32), &mut slots);
+            engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+            assert_eq!(slots[SINK], if moved == param { 0.0 } else { 0.25 });
+            assert_eq!(out[0], if moved == audio { 0.0 } else { 1.0 });
+            engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+            publish(&graph);
+            assert!(engine.adopt(&publisher));
+            engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+            assert_eq!(out[0], 1.0, "the returned line keeps its new history");
+        }
+    }
+}
+
+/// Reactivating the same graph preserves both write positions until an explicit reset.
+#[test]
+fn reactivation_keeps_a_continuous_writers_history() {
+    let (mut graph, _) = feedback_graph(seconds(32.0));
+    let input = stereo_in(&mut graph);
+    let output = stereo_out(&mut graph);
+    let (audio, tap) = audio_delay(&mut graph, 64.0);
+    assert!(graph.connect_at(input, 0, audio, 0));
+    assert!(graph.connect_at(tap, 0, output, 0));
+    let publisher = crate::ProgramPublisher::default();
+    let mut engine = Engine::new();
+    let activate = |engine: &mut Engine| {
+        engine.prepare(128, &[2]);
+        publisher.reset();
+        publisher.publish(compile(&graph, SLOTS).unwrap(), RATE);
+        assert!(engine.adopt(&publisher));
+    };
+    activate(&mut engine);
+    let mut slots = lanes();
+    slots[1] = 1.0;
+    engine.run(&ctx(32), &mut slots);
+    let mut out = [0.0; 256];
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    drop(engine.release());
+    activate(&mut engine);
+    slots[1] = 0.0;
+    engine.run(&ctx(32), &mut slots);
+    assert_eq!(slots[SINK], 0.25);
+    engine.run_audio(&audio_ctx(128), &impulse(128, 64), &mut out, &mut Adders);
+    assert_eq!(out[0], 1.0);
+    engine.reset();
+    engine.run(&ctx(32), &mut slots);
+    assert_eq!(slots[SINK], 0.0);
+    engine.run_audio(&audio_ctx(128), &[0.0; 256], &mut out, &mut Adders);
+    assert_eq!(out, [0.0; 256]);
 }
 
 /// A line whose writer loses its input keeps its ring across the swap, so
@@ -2301,8 +2466,8 @@ fn a_delay_line_nothing_writes_drains_to_silence() {
     let output = stereo_out(&mut graph);
     // A tap well inside a block, so a handful of blocks fills the ring.
     let (write, read) = audio_delay(&mut graph, 100.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -2321,7 +2486,7 @@ fn a_delay_line_nothing_writes_drains_to_silence() {
     );
 
     // Pull the wire out of the write node and let the line run dry.
-    graph.disconnect(write, 0);
+    graph.disconnect_at(write, 0);
     load(&mut engine, &graph);
     let silence = vec![0.0f32; 2 * 128];
     for _ in 0..32 {
@@ -2354,7 +2519,7 @@ fn running_audio_unprepared_does_nothing() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, output, 0);
+    graph.connect_at(input, 0, output, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2385,7 +2550,7 @@ fn recompiling_does_not_restart_a_running_lfo() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(lfo, 0, out, 0);
+    graph.connect_at(lfo, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2455,22 +2620,12 @@ fn a_held_key_switch_follows_its_own_key() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let switch = graph.add(
-        NodeKind::KeySwitch(KeySwitch {
-            keys: vec![24],
-            mode: KeySwitchMode::Hold,
-            mute_keys: true,
-        }),
+        NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Hold, vec![24], true)),
         [0.0, 0.0],
     );
     let synth = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
@@ -2481,9 +2636,9 @@ fn a_held_key_switch_follows_its_own_key() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, switch, 0);
-    graph.connect(switch, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, switch, 0);
+    graph.connect_at(switch, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -2555,22 +2710,12 @@ fn a_toggling_key_switch_latches_and_survives_a_recompile() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let switch = graph.add(
-        NodeKind::KeySwitch(KeySwitch {
-            keys: vec![24, 25],
-            mode: KeySwitchMode::Toggle,
-            mute_keys: true,
-        }),
+        NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Toggle, vec![24, 25], true)),
         [0.0, 0.0],
     );
     let synth = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
@@ -2581,9 +2726,9 @@ fn a_toggling_key_switch_latches_and_survives_a_recompile() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, switch, 0);
-    graph.connect(switch, 1, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, switch, 0);
+    graph.connect_at(switch, 1, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[]);
@@ -2639,17 +2784,18 @@ fn a_key_parameter_toggles_between_two_values() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Toggle,
-            keys: vec![24, 25],
-            values: vec![0.2, 0.8],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Toggle,
+            (vec![24, 25])
+                .into_iter()
+                .zip((vec![0.2, 0.8]).into_iter().chain(std::iter::repeat(0.0))),
+            true,
+        )),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, key, 0);
-    graph.connect(key, 0, out, 0);
+    graph.connect_at(notes, 0, key, 0);
+    graph.connect_at(key, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2685,17 +2831,20 @@ fn a_key_parameter_selects_by_the_last_key_struck() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24, 25, 26],
-            values: vec![0.25, 0.5, 1.0],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24, 25, 26]).into_iter().zip(
+                (vec![0.25, 0.5, 1.0])
+                    .into_iter()
+                    .chain(std::iter::repeat(0.0)),
+            ),
+            true,
+        )),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, key, 0);
-    graph.connect(key, 0, out, 0);
+    graph.connect_at(notes, 0, key, 0);
+    graph.connect_at(key, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2734,16 +2883,17 @@ fn a_key_parameter_selects_by_the_last_key_struck() {
 fn a_key_parameter_with_no_notes_wired_stays_put() {
     let mut graph = Graph::new();
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24, 25],
-            values: vec![0.25, 0.75],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24, 25])
+                .into_iter()
+                .zip((vec![0.25, 0.75]).into_iter().chain(std::iter::repeat(0.0))),
+            true,
+        )),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(key, 0, out, 0);
+    graph.connect_at(key, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2771,19 +2921,20 @@ fn a_key_parameter_value_can_be_a_signal() {
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let signal = graph.add(NodeKind::SlotIn(SlotIn { slot: 3 }), [0.0, 0.0]);
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24, 25],
-            values: vec![0.25, 0.75],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24, 25])
+                .into_iter()
+                .zip((vec![0.25, 0.75]).into_iter().chain(std::iter::repeat(0.0))),
+            true,
+        )),
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, key, 0);
+    graph.connect_at(notes, 0, key, 0);
     // Socket 0 is the notes port, so value 2 is socket 2.
-    graph.connect(signal, 0, key, 2);
-    graph.connect(key, 0, out, 0);
+    graph.connect_at(signal, 0, key, 2);
+    graph.connect_at(key, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2811,8 +2962,8 @@ fn the_gate_follows_held_notes() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, gate, 0);
-    graph.connect(gate, 0, out, 0);
+    graph.connect_at(notes, 0, gate, 0);
+    graph.connect_at(gate, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2882,9 +3033,9 @@ fn held_keys_counts_the_keys_that_are_down() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, count, 0);
-    graph.connect(count, 0, map, 0);
-    graph.connect(map, 0, out, 0);
+    graph.connect_at(notes, 0, count, 0);
+    graph.connect_at(count, 0, map, 0);
+    graph.connect_at(map, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -2964,9 +3115,9 @@ fn a_reset_takes_the_notes_the_graph_thought_were_down() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(notes, 0, count, 0);
-    graph.connect(count, 0, map, 0);
-    graph.connect(map, 0, out, 0);
+    graph.connect_at(notes, 0, count, 0);
+    graph.connect_at(count, 0, map, 0);
+    graph.connect_at(map, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[]);
@@ -3016,22 +3167,12 @@ fn only_an_explicit_reset_throws_a_latched_key_switch_back() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let switch = graph.add(
-        NodeKind::KeySwitch(KeySwitch {
-            keys: vec![24, 25],
-            mode: KeySwitchMode::Toggle,
-            mute_keys: true,
-        }),
+        NodeKind::KeySwitch(KeySwitch::new(KeySwitchMode::Toggle, vec![24, 25], true)),
         [0.0, 0.0],
     );
     let synth = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                ..PluginPorts::default()
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
@@ -3042,9 +3183,9 @@ fn only_an_explicit_reset_throws_a_latched_key_switch_back() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(notes, 0, switch, 0);
-    graph.connect(switch, 1, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, switch, 0);
+    graph.connect_at(switch, 1, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let lane = compile(&graph, SLOTS)
         .unwrap()
@@ -3102,8 +3243,8 @@ fn a_reset_empties_an_audio_delay_line() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 64.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -3140,8 +3281,8 @@ fn a_degenerate_graph_cannot_hand_a_nan_to_the_sub_plugin() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(a, 0, div, 0);
-    graph.connect(div, 0, out, 0);
+    graph.connect_at(a, 0, div, 0);
+    graph.connect_at(div, 0, out, 0);
 
     let mut engine = Engine::new();
     load(&mut engine, &graph);
@@ -3211,8 +3352,8 @@ fn a_parameter_is_read_off_audio_in_the_sub_block_it_belongs_to() {
             [0.0, 0.0],
         );
         let sink = param_sink(&mut graph);
-        graph.connect(input, 0, follower, 0);
-        graph.connect(follower, 0, sink, 0);
+        graph.connect_at(input, 0, follower, 0);
+        graph.connect_at(follower, 0, sink, 0);
 
         let mut engine = Engine::new();
         engine.prepare(BLOCK, &[2]);
@@ -3309,26 +3450,19 @@ fn the_all_stages_helpers_differ_only_where_a_level_reaches_audio() {
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, follower, 0);
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 1,
-                gains: vec![0.0],
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(input, 0, mix, 0);
-        graph.connect(mix, 0, output, 0);
+        graph.connect_at(input, 0, follower, 0);
+        let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0])), [0.0, 0.0]);
+        graph.connect_at(input, 0, mix, 0);
+        graph.connect_at(mix, 0, output, 0);
         if ducked {
             // The level drives the gain, so it reaches audio.
-            graph.connect(follower, 0, mix, 1);
+            graph.connect_at(follower, 0, mix, 1);
         } else {
             // The level goes to a sub-plugin parameter on an instance the
             // program has no audio for: read by the editor, and by nothing
             // this block renders.
             let sink = param_sink(&mut graph);
-            graph.connect(follower, 0, sink, 0);
+            graph.connect_at(follower, 0, sink, 0);
         }
 
         let mut engine = Engine::new();
@@ -3450,51 +3584,44 @@ fn a_second_delay_does_not_reach_into_the_first() {
         let output = stereo_out(&mut graph);
         let (write, read) = audio_delay(&mut graph, 32.0);
         let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 2,
-                gains: vec![0.0, linear_to_db(0.5)],
-            }),
+            NodeKind::Mix(Mix::new(2, vec![0.0, linear_to_db(0.5)])),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, mix, 0);
-        graph.connect(read, 0, mix, 2);
-        graph.connect(mix, 0, write, 0);
-        graph.connect(read, 0, output, 0);
+        graph.connect_at(input, 0, mix, 0);
+        graph.connect_at(read, 0, mix, 2);
+        graph.connect_at(mix, 0, write, 0);
+        graph.connect_at(read, 0, output, 0);
 
         if second {
             // A whole second loop, wired to nothing that is heard. It
             // exists to be compiled after the first one's write and to ask
             // the pool for a buffer while doing it.
+            let line = crate::DelayLineId::new();
             let other = graph.add(
                 NodeKind::DelayWrite(DelayWrite {
-                    line: 1,
+                    line,
                     ty: PortType::STEREO,
                 }),
                 [0.0, 0.0],
             );
             let tap = graph.add(
                 NodeKind::DelayRead(DelayRead {
-                    line: 1,
+                    line,
                     ty: PortType::STEREO,
                     max_time: 0.05,
                     time: seconds(64.0),
                 }),
                 [0.0, 0.0],
             );
-            let plugin = audio_plugin(&mut graph, 0, 0);
+            let plugin = audio_plugin(&mut graph, 0);
             let sum = graph.add(
-                NodeKind::Mix(Mix {
-                    channels: 2,
-                    inputs: 2,
-                    gains: vec![0.0, linear_to_db(0.5)],
-                }),
+                NodeKind::Mix(Mix::new(2, vec![0.0, linear_to_db(0.5)])),
                 [0.0, 0.0],
             );
-            graph.connect(input, 0, sum, 0);
-            graph.connect(tap, 0, plugin, 0);
-            graph.connect(plugin, 0, sum, 2);
-            graph.connect(sum, 0, other, 0);
+            graph.connect_at(input, 0, sum, 0);
+            graph.connect_at(tap, 0, plugin, 0);
+            graph.connect_at(plugin, 0, sum, 2);
+            graph.connect_at(sum, 0, other, 0);
         }
 
         let mut engine = Engine::new();
@@ -3542,18 +3669,19 @@ fn stereo_out(graph: &mut Graph) -> NodeId {
     )
 }
 
-/// The two halves of an audio delay line, on line 0, `samples` back.
+/// The two halves of an audio delay line, `samples` back.
 fn audio_delay(graph: &mut Graph, samples: f64) -> (NodeId, NodeId) {
+    let line = crate::DelayLineId::new();
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::STEREO,
         }),
         [0.0, 0.0],
     );
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::STEREO,
             // Room for the sweeps, without asking for a megabyte of ring.
             max_time: 0.05,
@@ -3579,8 +3707,8 @@ fn an_audio_delay_returns_what_it_was_given_a_delay_later() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 64.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -3615,8 +3743,8 @@ fn a_delay_shorter_than_a_chunk_is_held_at_the_chunk() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 1.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -3650,19 +3778,11 @@ fn a_feedback_loop_sounds_the_same_at_any_block_size() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 64.0);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            // Empty is unity: what a mix did before it had gains.
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
-    graph.connect(input, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
-    graph.connect(mix, 0, write, 0);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+    graph.connect_at(input, 0, mix, 0);
+    graph.connect_at(read, 0, mix, 2);
+    graph.connect_at(mix, 0, output, 0);
+    graph.connect_at(mix, 0, write, 0);
 
     let render = |block: usize| -> Vec<f32> {
         let mut engine = Engine::new();
@@ -3743,26 +3863,19 @@ fn a_plugin_called_for_a_sub_block_is_handed_that_sub_block() {
     let mut graph = Graph::new();
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
-    let plugin = audio_plugin(&mut graph, 0, 0);
+    let plugin = audio_plugin(&mut graph, 0);
     // The plugin sits *inside* the loop, which is the only way it runs at
     // sub-block granularity. The delay is longer than the block, so within
     // the one block played nothing has come back round yet and what
     // reaches the plugin is the DAW's own input — anything summed into it
     // would hide a packing mistake behind arithmetic.
     let (write, read) = audio_delay(&mut graph, 4096.0);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
-    graph.connect(input, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, plugin, 0);
-    graph.connect(plugin, 0, write, 0);
-    graph.connect(plugin, 0, output, 0);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0, 0.0]);
+    graph.connect_at(input, 0, mix, 0);
+    graph.connect_at(read, 0, mix, 2);
+    graph.connect_at(mix, 0, plugin, 0);
+    graph.connect_at(plugin, 0, write, 0);
+    graph.connect_at(plugin, 0, output, 0);
 
     const BLOCK: usize = 128;
     let mut engine = Engine::new();
@@ -3831,13 +3944,13 @@ fn moving_the_delay_time_does_not_change_how_often_a_plugin_runs() {
     let mut graph = Graph::new();
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
-    let plugin = audio_plugin(&mut graph, 0, 0);
+    let plugin = audio_plugin(&mut graph, 0);
     let (write, read) = audio_delay(&mut graph, 64.0);
     let time = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
-    graph.connect(input, 0, plugin, 0);
-    graph.connect(plugin, 0, write, 0);
-    graph.connect(read, 0, output, 0);
-    graph.connect(time, 0, read, 0);
+    graph.connect_at(input, 0, plugin, 0);
+    graph.connect_at(plugin, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
+    graph.connect_at(time, 0, read, 0);
 
     let program = compile(&graph, SLOTS).unwrap();
     let lane = program
@@ -3895,9 +4008,9 @@ fn sweeping_the_delay_time_moves_the_pitch_without_a_step() {
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 200.0);
     let time = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
-    graph.connect(time, 0, read, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
+    graph.connect_at(time, 0, read, 0);
 
     let program = compile(&graph, SLOTS).unwrap();
     let lane = program
@@ -3976,15 +4089,11 @@ fn a_mix_of_one_is_a_gain() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let gain = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 1,
-            gains: vec![linear_to_db(0.25)],
-        }),
+        NodeKind::Mix(Mix::new(2, vec![linear_to_db(0.25)])),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, gain, 0);
-    graph.connect(gain, 0, output, 0);
+    graph.connect_at(input, 0, gain, 0);
+    graph.connect_at(gain, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -4005,17 +4114,13 @@ fn each_mix_input_is_scaled_before_the_sum() {
     let a = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![linear_to_db(0.5), linear_to_db(0.25)],
-        }),
+        NodeKind::Mix(Mix::new(2, vec![linear_to_db(0.5), linear_to_db(0.25)])),
         [0.0, 0.0],
     );
     // The same source into both inputs: 0.5 + 0.25 of it should come out.
-    graph.connect(a, 0, mix, 0);
-    graph.connect(a, 0, mix, 2);
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(a, 0, mix, 0);
+    graph.connect_at(a, 0, mix, 2);
+    graph.connect_at(mix, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -4049,9 +4154,9 @@ fn a_gate_passes_or_silences_by_its_control() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, output, 0);
+    graph.connect_at(input, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(8, &[2]);
@@ -4109,9 +4214,9 @@ fn fading_gate(fade_ms: f64) -> (Graph, Engine) {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, output, 0);
+    graph.connect_at(input, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -4234,18 +4339,11 @@ fn a_driven_gain_socket_interprets_its_value_as_decibels() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let gain_ctl = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 1,
-            gains: vec![0.0],
-        }),
-        [0.0, 0.0],
-    );
-    graph.connect(input, 0, mix, 0);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0])), [0.0, 0.0]);
+    graph.connect_at(input, 0, mix, 0);
     // Sockets alternate: input 1 is socket 0, gain 1 is socket 1.
-    graph.connect(gain_ctl, 0, mix, 1);
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(gain_ctl, 0, mix, 1);
+    graph.connect_at(mix, 0, output, 0);
 
     let program = compile(&graph, SLOTS).unwrap();
     let lane = program
@@ -4295,8 +4393,8 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 200.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut program = compile(&graph, SLOTS).unwrap();
     let sized = program.size_rings(RATE, &Default::default());
@@ -4306,12 +4404,12 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
 
     // Publishing again with nothing changed hands over no ring at all.
     let mut again = compile(&graph, SLOTS).unwrap();
-    let sized_again = again.size_rings(RATE, &sized);
+    again.size_rings(RATE, &sized);
     assert!(
         again.audio_lines.rings[0].is_empty(),
         "an unchanged line is left alone"
     );
-    assert_eq!(sized_again, sized);
+    assert_eq!(again.audio_lines.nodes, program.audio_lines.nodes);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4378,8 +4476,8 @@ fn a_recompile_leaves_the_line_full() {
     // Longer than a block, so the impulse is still inside the line when
     // the swap happens.
     let (write, read) = audio_delay(&mut graph, 200.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4392,7 +4490,7 @@ fn a_recompile_leaves_the_line_full() {
     // An edit somewhere else entirely, between the write and the read.
     let constant = graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
     let slot = param_sink(&mut graph);
-    graph.connect(constant, 0, slot, 0);
+    graph.connect_at(constant, 0, slot, 0);
     load(&mut engine, &graph);
 
     let mut daw_out = vec![0.0f32; 2 * 128];
@@ -4428,8 +4526,8 @@ fn a_recompiled_delay_time_is_swept_to_not_jumped_to() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (write, read) = audio_delay(&mut graph, 64.0);
-    graph.connect(input, 0, write, 0);
-    graph.connect(read, 0, output, 0);
+    graph.connect_at(input, 0, write, 0);
+    graph.connect_at(read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4483,25 +4581,26 @@ fn delays_in_different_stages_keep_their_own_read_positions() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let (first_write, first_read) = audio_delay(&mut graph, 64.0);
+    let line = crate::DelayLineId::new();
     let second_write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 1,
+            line,
             ty: PortType::STEREO,
         }),
         [0.0, 0.0],
     );
     let second_read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 1,
+            line,
             ty: PortType::STEREO,
             max_time: 0.05,
             time: seconds(96.0),
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, first_write, 0);
-    graph.connect(first_read, 0, second_write, 0);
-    graph.connect(second_read, 0, output, 0);
+    graph.connect_at(input, 0, first_write, 0);
+    graph.connect_at(first_read, 0, second_write, 0);
+    graph.connect_at(second_read, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4551,48 +4650,6 @@ fn delays_in_different_stages_keep_their_own_read_positions() {
     assert_eq!(stray, 0, "and nowhere else");
 }
 
-/// A node this build could not read runs nothing and breaks nothing: what it
-/// would have fed reads as unwired, and the rest of the patch compiles and
-/// plays.
-#[test]
-fn an_unreadable_node_compiles_as_if_absent() {
-    let mut graph = Graph::new();
-    let constant = graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
-    let unknown = graph.add(
-        NodeKind::Unknown(crate::nodes::Unknown(serde_json::json!({"Granular": {}}))),
-        [0.0, 0.0],
-    );
-    let add = graph.add(
-        NodeKind::Math(Math {
-            op: MathOp::Add,
-            b: 0.25,
-        }),
-        [0.0, 0.0],
-    );
-    let out = param_sink(&mut graph);
-    // Links into and out of it, as a saved patch would hold them; `connect`
-    // refuses them because the node has no sockets to check against.
-    graph.links.push(crate::graph::Link {
-        from: constant,
-        from_port: 0,
-        to: unknown,
-        to_port: 2,
-    });
-    graph.links.push(crate::graph::Link {
-        from: unknown,
-        from_port: 1,
-        to: add,
-        to_port: 0,
-    });
-    graph.connect(add, 0, out, 0);
-
-    let mut engine = Engine::new();
-    load(&mut engine, &graph);
-    let mut slots = lanes();
-    engine.run(&ctx(32), &mut slots);
-    assert_eq!(slots[SINK], 0.25, "the input it fed reads as unwired");
-}
-
 fn audio_math(graph: &mut Graph, op: crate::ir::AudioMathOp) -> NodeId {
     graph.add(
         NodeKind::AudioMath(crate::nodes::AudioMath { channels: 2, op }),
@@ -4631,8 +4688,8 @@ fn removing_dc_takes_out_an_offset_and_leaves_the_sound() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let node = audio_math(&mut graph, crate::ir::AudioMathOp::RemoveDc);
-    graph.connect(input, 0, node, 0);
-    graph.connect(node, 0, output, 0);
+    graph.connect_at(input, 0, node, 0);
+    graph.connect_at(node, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4658,8 +4715,8 @@ fn a_recompile_keeps_the_dc_filters_history() {
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
     let node = audio_math(&mut graph, crate::ir::AudioMathOp::RemoveDc);
-    graph.connect(input, 0, node, 0);
-    graph.connect(node, 0, output, 0);
+    graph.connect_at(input, 0, node, 0);
+    graph.connect_at(node, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(128, &[2]);
@@ -4686,11 +4743,11 @@ fn the_sample_by_sample_ops_do_what_they_say() {
         let input = stereo_in(&mut graph);
         let output = stereo_out(&mut graph);
         let node = audio_math(&mut graph, op);
-        graph.connect(input, 0, node, 0);
+        graph.connect_at(input, 0, node, 0);
         if wire_b {
-            graph.connect(input, 0, node, 1);
+            graph.connect_at(input, 0, node, 1);
         }
-        graph.connect(node, 0, output, 0);
+        graph.connect_at(node, 0, output, 0);
         let mut engine = Engine::new();
         engine.prepare(128, &[2]);
         load(&mut engine, &graph);
@@ -4714,21 +4771,18 @@ fn the_sample_by_sample_ops_do_what_they_say() {
 fn a_merge_joins_a_split_without_doubling_anything() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
-    let split = graph.add(
-        NodeKind::KeySplit(KeySplit { splits: vec![60] }),
-        [0.0, 0.0],
-    );
+    let split = graph.add(NodeKind::KeySplit(KeySplit::new(vec![60])), [0.0, 0.0]);
     let merge = graph.add(
-        NodeKind::NoteMerge(crate::nodes::NoteMerge { inputs: 2 }),
+        NodeKind::NoteMerge(crate::nodes::NoteMerge::new(2)),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = stereo_out(&mut graph);
-    graph.connect(notes, 0, split, 0);
-    graph.connect(split, 0, merge, 0);
-    graph.connect(split, 1, merge, 1);
-    graph.connect(merge, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, split, 0);
+    graph.connect_at(split, 0, merge, 0);
+    graph.connect_at(split, 1, merge, 1);
+    graph.connect_at(merge, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let sustain = Event::Note(NoteEvent::Cc {
         port: 0,
@@ -4774,14 +4828,14 @@ fn a_merge_of_one_stream_is_no_op_at_all() {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let merge = graph.add(
-        NodeKind::NoteMerge(crate::nodes::NoteMerge { inputs: 3 }),
+        NodeKind::NoteMerge(crate::nodes::NoteMerge::new(3)),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = stereo_out(&mut graph);
-    graph.connect(notes, 0, merge, 1);
-    graph.connect(merge, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, merge, 1);
+    graph.connect_at(merge, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
     let program = compile(&graph, SLOTS).unwrap();
     assert!(
         !program
@@ -4810,11 +4864,11 @@ fn delayed_synth(time: f64, beats: bool) -> Graph {
     let mut graph = Graph::new();
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let delay = midi_delay(&mut graph, time, beats);
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = stereo_out(&mut graph);
-    graph.connect(notes, 0, delay, 0);
-    graph.connect(delay, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, delay, 0);
+    graph.connect_at(delay, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
     graph
 }
 
@@ -4825,6 +4879,15 @@ fn hear_blocks(
     engine: &mut Engine,
     from: usize,
     events: &[Vec<Event>],
+) -> (Vec<(usize, Event)>, Vec<Vec<Ended>>) {
+    hear_blocks_at_rate(engine, from, events, RATE)
+}
+
+fn hear_blocks_at_rate(
+    engine: &mut Engine,
+    from: usize,
+    events: &[Vec<Event>],
+    sample_rate: f64,
 ) -> (Vec<(usize, Event)>, Vec<Vec<Ended>>) {
     const FRAMES: u32 = 64;
     let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
@@ -4843,7 +4906,7 @@ fn hear_blocks(
                 resolution: 32,
                 quantum: 32,
             },
-            RATE,
+            sample_rate,
             120.0,
             &[],
             &mut daw_out,
@@ -4898,6 +4961,20 @@ fn a_midi_delay_hands_the_stream_on_later() {
     blocks[0] = vec![note_on(64, 0)];
     let (heard, _) = hear_blocks(&mut engine, 0, &blocks);
     assert_eq!(notes_only(&heard), vec![(375, "on", 64)]);
+}
+
+/// Negative MIDI delay is immediate, and a saved delay longer than the editor range keeps its deadline.
+#[test]
+fn midi_delay_preserves_deadlines_outside_the_drag_range() {
+    for (seconds, expected) in [(-1.0, 3), (90.0, 723)] {
+        let mut engine = Engine::new();
+        engine.prepare(64, &[]);
+        load(&mut engine, &delayed_synth(seconds, false));
+        let mut blocks = vec![Vec::new(); 12];
+        blocks[0] = vec![note_on(60, 3)];
+        let (heard, _) = hear_blocks_at_rate(&mut engine, 0, &blocks, 8.0);
+        assert_eq!(notes_only(&heard), vec![(expected, "on", 60)]);
+    }
 }
 
 /// Shortening the time with a note in flight does not let its note-off
@@ -4963,26 +5040,20 @@ fn a_later_stage_leaves_an_earlier_stages_lanes_alone() {
     );
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![
-                    ParamPort {
-                        id: 0,
-                        name: "rate".into(),
-                    },
-                    ParamPort {
-                        id: 1,
-                        name: "level".into(),
-                    },
-                ],
-                ..PluginPorts::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                vec![(0, "rate".into()), (1, "level".into())],
+                0,
+            ),
         }),
         [0.0, 0.0],
     );
-    graph.connect(lfo, 0, sink, 0);
-    graph.connect(input, 0, follower, 0);
-    graph.connect(follower, 0, sink, 1);
+    graph.connect_at(lfo, 0, sink, 0);
+    graph.connect_at(input, 0, follower, 0);
+    graph.connect_at(follower, 0, sink, 1);
 
     let mut engine = Engine::new();
     engine.prepare(BLOCK, &[2]);
@@ -5047,12 +5118,12 @@ fn a_fine_resolution_does_not_crowd_the_notes_out() {
         NodeKind::ParamToCc(ParamToCc { channel: 0, cc: 1 }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = stereo_out(&mut graph);
-    graph.connect(lfo, 0, wheel, 0);
-    graph.connect(notes, 0, wheel, 1);
-    graph.connect(wheel, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(lfo, 0, wheel, 0);
+    graph.connect_at(notes, 0, wheel, 1);
+    graph.connect_at(wheel, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(BLOCK, &[]);
@@ -5101,16 +5172,17 @@ fn a_parameter_delay_reaches_as_far_at_any_resolution() {
     let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
     let mut graph = Graph::new();
     let slot = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
+    let line = crate::DelayLineId::new();
     let write = graph.add(
         NodeKind::DelayWrite(DelayWrite {
-            line: 0,
+            line,
             ty: PortType::Param,
         }),
         [0.0, 0.0],
     );
     let read = graph.add(
         NodeKind::DelayRead(DelayRead {
-            line: 0,
+            line,
             ty: PortType::Param,
             max_time: 1.0,
             time: DELAY,
@@ -5118,8 +5190,8 @@ fn a_parameter_delay_reaches_as_far_at_any_resolution() {
         [0.0, 0.0],
     );
     let sink = param_sink(&mut graph);
-    graph.connect(slot, 0, write, 0);
-    graph.connect(read, 0, sink, 0);
+    graph.connect_at(slot, 0, write, 0);
+    graph.connect_at(read, 0, sink, 0);
 
     let arrival = |resolution: u32| -> Option<u32> {
         let mut engine = Engine::new();
@@ -5174,14 +5246,7 @@ fn a_wired_gain_meets_the_next_block_where_it_left_off() {
     let mut graph = Graph::new();
     let input = stereo_in(&mut graph);
     let output = stereo_out(&mut graph);
-    let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 1,
-            gains: Vec::new(),
-        }),
-        [0.0, 0.0],
-    );
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 1])), [0.0, 0.0]);
     let lfo = graph.add(
         NodeKind::Lfo(Lfo {
             waveform: Waveform::Saw,
@@ -5192,9 +5257,9 @@ fn a_wired_gain_meets_the_next_block_where_it_left_off() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(input, 0, mix, 0);
-    graph.connect(lfo, 0, mix, 1);
-    graph.connect(mix, 0, output, 0);
+    graph.connect_at(input, 0, mix, 0);
+    graph.connect_at(lfo, 0, mix, 1);
+    graph.connect_at(mix, 0, output, 0);
 
     let mut engine = Engine::new();
     engine.prepare(BLOCK, &[2]);
@@ -5258,11 +5323,11 @@ fn tremolo_synth(mode: crate::nodes::KeySwitchMode) -> Graph {
         }),
         [0.0, 0.0],
     );
-    let synth = note_plugin(&mut graph, 0);
+    let synth = note_plugin(&mut graph);
     let out = stereo_out(&mut graph);
-    graph.connect(notes, 0, tremolo, 0);
-    graph.connect(tremolo, 0, synth, 0);
-    graph.connect(synth, 0, out, 0);
+    graph.connect_at(notes, 0, tremolo, 0);
+    graph.connect_at(tremolo, 0, synth, 0);
+    graph.connect_at(synth, 0, out, 0);
     graph
 }
 
@@ -5462,9 +5527,9 @@ fn the_midi_and_the_audio_tremolo_cut_on_the_same_samples() {
         [0.0, 0.0],
     );
     let out = stereo_out(&mut graph);
-    graph.connect(input, 0, cut, 0);
-    graph.connect(notes, 0, cut, 1);
-    graph.connect(cut, 0, out, 0);
+    graph.connect_at(input, 0, cut, 0);
+    graph.connect_at(notes, 0, cut, 1);
+    graph.connect_at(cut, 0, out, 0);
 
     let mut engine = Engine::new();
     engine.prepare(64, &[2]);
@@ -5571,17 +5636,18 @@ mod key_param_characterization {
         let mut graph = Graph::new();
         let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
         let key = graph.add(
-            NodeKind::KeyParam(KeyParam {
+            NodeKind::KeyParam(KeyParam::new(
                 mode,
-                keys,
-                values,
-                mute_keys: true,
-            }),
+                (keys)
+                    .into_iter()
+                    .zip((values).into_iter().chain(std::iter::repeat(0.0))),
+                true,
+            )),
             [0.0, 0.0],
         );
         let out = param_sink(&mut graph);
-        graph.connect(notes, 0, key, 0);
-        graph.connect(key, 0, out, 0);
+        graph.connect_at(notes, 0, key, 0);
+        graph.connect_at(key, 0, out, 0);
         (graph, key)
     }
 
@@ -5590,7 +5656,7 @@ mod key_param_characterization {
     #[test]
     fn a_single_wired_value_keeps_its_rows_across_a_note_stage_boundary() {
         let (mut graph, key) = patch(KeyParamMode::Select, vec![24], vec![0.0]);
-        let notes = graph.source_of(key, 0).unwrap().0;
+        let notes = graph.source_at(key, 0).unwrap().0;
         let audio = graph.add(
             NodeKind::AudioIn(AudioIn {
                 bus: 0,
@@ -5619,11 +5685,11 @@ mod key_param_characterization {
             }),
             [0.0; 2],
         );
-        graph.connect(audio, 0, follower, 0);
-        graph.connect(follower, 0, gate, 1);
-        graph.connect(notes, 0, gate, 0);
-        graph.connect(gate, 0, key, 0);
-        graph.connect(lfo, 0, key, 1);
+        graph.connect_at(audio, 0, follower, 0);
+        graph.connect_at(follower, 0, gate, 1);
+        graph.connect_at(notes, 0, gate, 0);
+        graph.connect_at(gate, 0, key, 0);
+        graph.connect_at(lfo, 0, key, 1);
 
         let mut engine = Engine::new();
         engine.prepare(64, &[2]);
@@ -5661,7 +5727,7 @@ mod key_param_characterization {
         );
         let bank = graph.node(key).unwrap().kind.clone();
         let signal = graph.add(NodeKind::SlotIn(SlotIn { slot: 3 }), [0.0; 2]);
-        graph.connect(signal, 0, key, 1);
+        graph.connect_at(signal, 0, key, 1);
         let mut engine = Engine::new();
         load(&mut engine, &graph);
         let mut keyboard = Keyboard::default();
@@ -5674,8 +5740,7 @@ mod key_param_characterization {
         let NodeKind::KeyParam(settings) = &mut graph.node_mut(key).unwrap().kind else {
             unreachable!()
         };
-        settings.keys.truncate(1);
-        settings.values.truncate(1);
+        settings.rows.truncate(1);
         load(&mut engine, &graph);
         keyboard.run(&mut engine, 8, &mut slots);
         assert_eq!(slots[SINK], 0.65);
@@ -5785,8 +5850,7 @@ mod key_param_characterization {
         let NodeKind::KeyParam(settings) = &mut graph.node_mut(key).unwrap().kind else {
             unreachable!()
         };
-        settings.keys.truncate(3);
-        settings.values.truncate(3);
+        settings.rows.truncate(3);
         load(&mut engine, &graph);
         keyboard.run(&mut engine, 8, &mut slots);
         assert_eq!(slots[SINK], 0.3);
@@ -5842,15 +5906,17 @@ mod key_param_characterization {
     #[test]
     fn no_notes_preserves_the_first_inputs_register_alias() {
         let (mut graph, key) = patch(KeyParamMode::Select, vec![24, 25], vec![0.2, 0.8]);
-        graph.disconnect(key, 0);
+        graph.disconnect_at(key, 0);
         let signal = graph.add(NodeKind::SlotIn(SlotIn { slot: 3 }), [0.0, 0.0]);
-        graph.connect(signal, 0, key, 1);
+        graph.connect_at(signal, 0, key, 1);
         let program = compile(&graph, SLOTS).unwrap();
         let output = |node| {
             program
                 .output_registers()
                 .iter()
-                .find_map(|&(socket, register)| (socket == (node, 0)).then_some(register))
+                .find_map(|&(socket, register)| {
+                    (socket == (node, crate::PortKey::Fixed(0))).then_some(register)
+                })
                 .unwrap()
         };
         assert_eq!(output(key), output(signal));
@@ -5896,23 +5962,16 @@ mod audio_note_characterization {
             }),
             [0.0, 0.0],
         );
-        graph.connect(input, 0, cut, 0);
-        graph.connect(notes, 0, cut, 1);
+        graph.connect_at(input, 0, cut, 0);
+        graph.connect_at(notes, 0, cut, 1);
         let out = stereo_out(&mut graph);
         if fanout {
-            let mix = graph.add(
-                NodeKind::Mix(Mix {
-                    channels: 2,
-                    inputs: 2,
-                    gains: vec![0.0, -100.0],
-                }),
-                [0.0, 0.0],
-            );
-            graph.connect(cut, 0, mix, 0);
-            graph.connect(input, 0, mix, 2);
-            graph.connect(mix, 0, out, 0);
+            let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0, -100.0])), [0.0, 0.0]);
+            graph.connect_at(cut, 0, mix, 0);
+            graph.connect_at(input, 0, mix, 2);
+            graph.connect_at(mix, 0, out, 0);
         } else {
-            graph.connect(cut, 0, out, 0);
+            graph.connect_at(cut, 0, out, 0);
         }
         graph
     }
@@ -6044,7 +6103,7 @@ mod audio_note_characterization {
             .find(|node| matches!(node.kind, NodeKind::AudioTremolo(_)))
             .unwrap()
             .id;
-        let (input, port) = graph.source_of(cut, 0).unwrap();
+        let (input, port) = graph.source_at(cut, 0).unwrap();
         let mut reference = Engine::new();
         let mut disconnected = Engine::new();
         for engine in [&mut reference, &mut disconnected] {
@@ -6053,7 +6112,7 @@ mod audio_note_characterization {
             render(engine, 0, &[64; 7], &[note_on(24, 13), note_off(24, 31)]);
         }
 
-        graph.disconnect(cut, 0);
+        graph.disconnect_at(cut, 0);
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(program.custom_audio.len(), 1);
         assert!(
@@ -6069,7 +6128,7 @@ mod audio_note_characterization {
                 .all(|&sample| sample == 0.0)
         );
 
-        graph.connect(input, port, cut, 0);
+        graph.connect_at(input, port, cut, 0);
         load(&mut disconnected, &graph);
         let expected = render(&mut reference, 512, &[64; 16], &[]);
         assert!(expected.contains(&0.0), "the retained pattern is active");
@@ -6097,7 +6156,7 @@ mod audio_note_characterization {
             .unwrap()
             .id;
         let time = graph.add(NodeKind::SlotIn(SlotIn { slot: 0 }), [0.0, 0.0]);
-        graph.connect(time, 0, delay, 1);
+        graph.connect_at(time, 0, delay, 1);
         let program = compile(&graph, SLOTS).unwrap();
         let time_lane = program.custom_notes[0].parameters[0].lane.unwrap() as usize;
         let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
@@ -6188,15 +6247,17 @@ mod audio_note_characterization {
                 [0.0, 0.0],
             );
             let sink = param_sink(&mut graph);
-            graph.connect(input, 0, delay, 0);
-            graph.connect(delay, 0, follow, 0);
-            graph.connect(follow, 0, map, 0);
-            graph.connect(map, 0, sink, 0);
+            graph.connect_at(input, 0, delay, 0);
+            graph.connect_at(delay, 0, follow, 0);
+            graph.connect_at(follow, 0, map, 0);
+            graph.connect_at(map, 0, sink, 0);
             let stream_index = |program: &Program| {
                 program
                     .note_streams
                     .iter()
-                    .position(|stream| stream.node == delay && stream.port == 0)
+                    .position(|stream| {
+                        stream.node == delay && stream.port == crate::PortKey::Fixed(0)
+                    })
                     .unwrap()
             };
             let original_stream = stream_index(&compile(&graph, SLOTS).unwrap());
@@ -6237,7 +6298,7 @@ mod audio_note_characterization {
                 NodeKind::NoteFollow(NoteFollow { what: Follow::Gate }),
                 [0.0, 0.0],
             );
-            graph.connect(other_input, 0, other_follow, 0);
+            graph.connect_at(other_input, 0, other_follow, 0);
             graph.node_mut(other_follow).unwrap().always_on = true;
             graph.nodes.rotate_right(2);
             let next = compile(&graph, SLOTS).unwrap();

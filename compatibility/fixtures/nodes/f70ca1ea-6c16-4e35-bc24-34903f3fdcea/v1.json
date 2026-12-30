@@ -1,0 +1,12 @@
+{
+  "type_uuid": "f70ca1ea-6c16-4e35-bc24-34903f3fdcea",
+  "data_version": 1,
+  "data": {
+    "inputs": [
+      0,
+      1,
+      2
+    ],
+    "next_row_id": 3
+  }
+}

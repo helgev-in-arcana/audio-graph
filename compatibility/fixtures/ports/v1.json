@@ -1,0 +1,833 @@
+{
+  "nodes": [
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "outputs": [],
+      "type_uuid": "187ebac1-4ae5-4189-8946-94493f77c92a"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "1a66f39b-b42f-41f9-a56e-e2dcb49f9515"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "1fd8ed7d-26de-465e-af4c-bcd5b15c34f6"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "20534361-f7d9-4a5d-9ed2-42e9172657d1"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 1
+            }
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 1
+            }
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "2e4f8d67-44a7-4677-8f65-457680db8bc7"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "3228d33f-c044-4055-8985-f125d9d2665b"
+    },
+    {
+      "data_version": 1,
+      "inputs": [],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "46524753-49af-4af8-a868-2af47af9e816"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 2,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "473a615e-4d3c-41df-ad8d-34b029cb502e"
+    },
+    {
+      "data_version": 1,
+      "inputs": [],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "4cc544d7-801e-44c2-8430-5f98779c7c09"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "51b9554b-4d1a-49de-ad0e-0c138a67fbad"
+    },
+    {
+      "data_version": 1,
+      "inputs": [],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "5a90f5df-ef14-4fb0-b19b-044f0ac8a733"
+    },
+    {
+      "data_version": 1,
+      "inputs": [],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "5db6c8cb-f6c9-4709-b401-49a435b2f8d5"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "6da99656-3f47-4a68-87a0-7eccdcf009e5"
+    },
+    {
+      "data_version": 1,
+      "inputs": [],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "70a58625-7a69-4a10-a3c4-43e42a66961f"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "78c62cf7-7c4d-4a84-bbae-8d46bdd0778d"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "9353fde1-402d-4147-88dd-33e2031ad4df"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "99dabfe0-4b4f-44b8-8da4-2d47087ec60f"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "9ca070e5-4a5f-426d-8c9b-52c1e01295ae"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "a78e0350-d212-4917-9ee3-2941850b67fb"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "outputs": [],
+      "type_uuid": "cf14e529-35a0-4460-b5a2-a5d074076090"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "d180c2d9-b678-4b33-a7d2-774ea147b9ee"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "d76dbd3e-d98b-420d-aff8-e3c539d6032a"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "da3a2043-7564-4135-9488-2eab7df84903"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "de870b7f-c040-4aca-92d5-de5df26feab8"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "fixed": 1
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "e4e3f755-164c-4f6f-9274-b69efdce77e0"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Param"
+        }
+      ],
+      "type_uuid": "e94379e3-5571-41d1-b3b4-420e875bdbf3"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "row": {
+              "id": 4,
+              "role": 1
+            }
+          },
+          "ty": "Param"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 5,
+              "role": 1
+            }
+          },
+          "ty": "Param"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "row": {
+              "id": 2,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        },
+        {
+          "key": {
+            "row": {
+              "id": 3,
+              "role": 0
+            }
+          },
+          "ty": {
+            "Audio": {
+              "channels": 2
+            }
+          }
+        }
+      ],
+      "type_uuid": "f31e0591-24bc-40d2-bbc5-0c63775ea042"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "f5ed9da2-f42d-4740-bf94-9a6b311d83e1"
+    },
+    {
+      "data_version": 1,
+      "inputs": [
+        {
+          "key": {
+            "row": {
+              "id": 0,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 1,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        },
+        {
+          "key": {
+            "row": {
+              "id": 2,
+              "role": 0
+            }
+          },
+          "ty": "Note"
+        }
+      ],
+      "outputs": [
+        {
+          "key": {
+            "fixed": 0
+          },
+          "ty": "Note"
+        }
+      ],
+      "type_uuid": "f70ca1ea-6c16-4e35-bc24-34903f3fdcea"
+    }
+  ]
+}

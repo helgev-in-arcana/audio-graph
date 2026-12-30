@@ -23,12 +23,18 @@ and restores — is exercised from here without a DAW in the loop.
 - **Being a product.** No stability promises, no pretty output, no packaging.
 - **Being the unit tests.** Anything that can be asserted in-process belongs in
   a crate's own `tests/`.
-- **Linking the wrapper.** This crate checks the engine and the adapter without
-  pulling in `audio-graph-plugin` or egui — `cargo tree -p host-cli` is the
-  check. That is why the wrapper's ceilings are repeated here rather than
-  imported, and they have to be kept in step with `audio_graph_plugin::SUB_HOST`.
+- **Linking the wrapper.** The CLI's normal dependencies exclude
+  `audio-graph-plugin` and egui. Check with `cargo tree -p host-cli -e normal`.
+  The CLI's limits must stay in sync with `audio_graph_plugin::SUB_HOST`.
+  Only the tests depend on the wrapper so they can load its native library
+  and verify that it accepts the diagnostic writer's output.
 
 ## Invariants
+
+- The diagnostic writer constructs the document envelope independently and
+  resolves saved links and slot bindings by placement UUID. It creates test
+  patches with empty bindings and no child state. Use the plugin's export
+  command to preserve a live project.
 
 - **The sweep probes each module in a child process.** A third-party plugin that
   corrupts its own heap on teardown would otherwise take the whole sweep with

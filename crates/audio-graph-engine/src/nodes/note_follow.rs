@@ -6,7 +6,7 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, combo};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType};
 
 /// Follows the notes on a stream: how hard, whether any are down, which key,
 /// or how many keys.
@@ -28,8 +28,19 @@ use crate::port::{Port, PortType};
 /// The stream is an input rather than an assumption, so a filter or a gate
 /// upstream changes what this follows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteFollow {
+    #[serde(rename = "what")]
     pub what: Follow,
+}
+
+crate::nodes::persistence::impl_codec!(NoteFollow);
+
+impl NoteFollow {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x20534361f7d94a5d9ed242e9172657d1);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for NoteFollow {
@@ -38,11 +49,11 @@ impl Node for NoteFollow {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        vec![Port::new("notes", PortType::Note)]
+        vec![Port::new(PortKey::Fixed(0), "notes", PortType::Note)]
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {

@@ -1,128 +1,115 @@
-//! Mutable edit graph data structures and operations.
-//!
-//! What the user draws, and what gets saved.
-//!
-//! Deliberately dumb. It stores nodes and links and nothing else — no cached
-//! ordering, no resolved pointers, no execution state. Everything the audio
-//! thread needs is derived by [`compile`][crate::compile] into a flat
-//! [`Program`][crate::Program]. That split is what makes it safe for this type
-//! to be edited freely: a half-finished graph with a dangling link or a cycle is
-//! a perfectly ordinary thing for a user to have on screen, and none of it can
-//! reach the audio thread.
-//!
-//! Nothing here knows what a VST3 is. A node reads a slot and a node writes a
-//! slot; what a slot is bound to is the outer layer's business.
+//! The editable graph retains endpoints independently of their current layout.
 
+use std::collections::HashSet;
+
+use crate::NodeInstanceId;
+pub(crate) use crate::identity::NodeId;
+use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
+use crate::port::{PortKey, PortType};
 use serde::{Deserialize, Serialize};
 
-use crate::nodes::{AudioIn, AudioOut, DelayRead, DelayWrite, NodeKind, PluginPorts};
-use crate::port::PortType;
+/// A 232-point body fits a tremolo row and sets the footprint for placing nodes together.
+pub const NODE_WIDTH: f32 = 232.0;
 
-pub use crate::ir::NodeId;
-
-/// Identifies one delay line. See [`NodeKind::DelayWrite`].
-pub type LineId = u32;
-
-/// One node's identity, position and settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: NodeId,
-    /// Canvas position, in the editor's own units. Stored because a graph that
-    /// reopens with its nodes rearranged is a graph the user has to re-read.
-    #[serde(default)]
+    pub uuid: NodeInstanceId,
     pub pos: [f32; 2],
-    /// Compile this node even when nothing downstream reads it.
-    ///
-    /// The compiler keeps only what feeds an output, which is right for every
-    /// node whose whole purpose is the value it hands on — and wrong for an
-    /// analyser, whose purpose is the side effect of having run. There is no way
-    /// to tell the two apart from the graph, so the user says which it is.
-    #[serde(default)]
     pub always_on: bool,
     pub kind: NodeKind,
 }
 
-/// A connection from one node's output port to another node's input port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Link {
-    pub from: NodeId,
-    /// Which of `from`'s outputs. Absent in patches written when every node had
-    /// exactly one output, where it was always the only one.
-    #[serde(default)]
-    pub from_port: u8,
-    pub to: NodeId,
-    /// Which of `to`'s inputs. Named `input` in older patches.
-    #[serde(alias = "input")]
-    pub to_port: u8,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub node: NodeId,
+    pub port: PortKey,
 }
 
-/// The complete node graph patch.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl Endpoint {
+    pub const fn new(node: NodeId, port: PortKey) -> Self {
+        Self { node, port }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub from: Endpoint,
+    pub to: Endpoint,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending_links: Vec<PendingLink>,
-    /// Never reused, so a stale link can always be recognised as stale rather
-    /// than silently re-pointing at whatever took the old id.
     next_id: NodeId,
 }
 
-/// Only unavailable endpoints need an identity beyond their current socket index.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct PendingLink {
-    link: Link,
-    output: Option<u16>,
-    input: Option<PluginInput>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-enum PluginInput {
-    Audio(u8),
-    Notes,
-    Parameter(u8),
-}
-
-impl PluginInput {
-    fn at(ports: &PluginPorts, index: u8) -> Option<Self> {
-        let audio = ports.audio_in.len();
-        let first = audio + usize::from(ports.accepts_notes);
-        if usize::from(index) < audio {
-            Some(Self::Audio(index))
-        } else if usize::from(index) < first {
-            Some(Self::Notes)
-        } else {
-            let param = usize::from(index) - first;
-            (param < ports.params.len()).then_some(Self::Parameter(param as u8))
-        }
-    }
-
-    fn index(self, ports: &PluginPorts) -> Option<u8> {
-        let audio = ports.audio_in.len();
-        match self {
-            Self::Audio(bus) => (usize::from(bus) < audio).then_some(bus),
-            Self::Notes => ports.accepts_notes.then_some(audio as u8),
-            Self::Parameter(row) => (usize::from(row) < ports.params.len())
-                .then(|| (audio + usize::from(ports.accepts_notes) + usize::from(row)) as u8),
-        }
-    }
-}
-
 impl Graph {
-    pub fn new() -> Graph {
-        Graph::default()
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// The patch a new instance starts with: the main input wired straight to
-    /// the main output, drawn.
-    ///
-    /// The wrapper could pass audio through whenever no graph is running, which
-    /// would make the most common routing of all the one thing the canvas never
-    /// shows. Making it two nodes and a link costs nothing and keeps the rule
-    /// simple: **what you hear is what is drawn** — an empty canvas is silence,
-    /// not a bypass.
-    pub fn default_patch() -> Graph {
-        let mut graph = Graph::new();
+    pub fn from_parts(
+        nodes: Vec<Node>,
+        links: Vec<Link>,
+        next_node_id: NodeId,
+    ) -> Result<Self, String> {
+        let graph = Self {
+            nodes,
+            links,
+            next_id: next_node_id,
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut ids = HashSet::new();
+        let mut persistent = HashSet::new();
+        for node in &self.nodes {
+            if !persistent.insert(node.uuid) {
+                return Err(format!("duplicate node UUID {}", node.uuid));
+            }
+            if node.id >= self.next_id || !ids.insert(node.id) {
+                return Err("node identities or the next node identity are invalid".into());
+            }
+        }
+        if self
+            .links
+            .iter()
+            .any(|link| !ids.contains(&link.from.node) || !ids.contains(&link.to.node))
+        {
+            return Err("a link refers to a missing node".into());
+        }
+        self.validate_link_destinations().map_err(str::to_owned)
+    }
+
+    pub(crate) fn validate_link_destinations(&self) -> Result<(), &'static str> {
+        let mut destinations = HashSet::with_capacity(self.links.len());
+        for link in &self.links {
+            if link.from.node == link.to.node {
+                return Err("a link cannot connect a node to itself");
+            }
+            if !destinations.insert(link.to) {
+                return Err("more than one link feeds an input");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_node_id(&self) -> NodeId {
+        self.next_id
+    }
+
+    pub fn remaining_node_ids(&self) -> u32 {
+        NodeId::MAX - self.next_id
+    }
+
+    pub fn default_patch() -> Self {
+        let mut graph = Self::new();
         let input = graph.add(
             NodeKind::AudioIn(AudioIn {
                 bus: 0,
@@ -137,7 +124,7 @@ impl Graph {
             }),
             [360.0, 80.0],
         );
-        graph.connect(input, 0, output, 0);
+        graph.connect(input, PortKey::Fixed(0), output, PortKey::Fixed(0));
         graph
     }
 
@@ -146,15 +133,20 @@ impl Graph {
     }
 
     pub fn add(&mut self, kind: NodeKind, pos: [f32; 2]) -> NodeId {
+        self.try_add(kind, pos).expect("node identities exhausted")
+    }
+
+    pub fn try_add(&mut self, kind: NodeKind, pos: [f32; 2]) -> Option<NodeId> {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = id.checked_add(1)?;
         self.nodes.push(Node {
             id,
+            uuid: NodeInstanceId::new(),
             pos,
             always_on: false,
             kind,
         });
-        id
+        Some(id)
     }
 
     /// Add both halves of a delay line, on a line nothing else is using.
@@ -167,7 +159,16 @@ impl Graph {
     ///
     /// Returns `(write, read)`.
     pub fn add_delay(&mut self, ty: PortType, pos: [f32; 2]) -> (NodeId, NodeId) {
-        let line = self.free_line();
+        self.try_add_delay(ty, pos)
+            .expect("node identities exhausted")
+    }
+
+    pub fn try_add_delay(&mut self, ty: PortType, pos: [f32; 2]) -> Option<(NodeId, NodeId)> {
+        // One grid cell leaves the reader's input sockets clear of the writer.
+        const GAP: f32 = 24.0;
+        // Reserve both identities before adding either endpoint of the delay line.
+        self.next_id.checked_add(2)?;
+        let line = crate::DelayLineId::new();
         let write = self.add(NodeKind::DelayWrite(DelayWrite { line, ty }), pos);
         let read = self.add(
             NodeKind::DelayRead(DelayRead {
@@ -176,844 +177,341 @@ impl Graph {
                 max_time: 2.0,
                 time: 0.25,
             }),
-            [pos[0] + 170.0, pos[1]],
+            [pos[0] + NODE_WIDTH + GAP, pos[1]],
         );
-        (write, read)
-    }
-
-    /// The lowest line number no node mentions.
-    pub fn free_line(&self) -> LineId {
-        let mut line = 0;
-        while self.nodes.iter().any(|n| match n.kind {
-            NodeKind::DelayWrite(DelayWrite { line: l, .. })
-            | NodeKind::DelayRead(DelayRead { line: l, .. }) => l == line,
-            _ => false,
-        }) {
-            line += 1;
-        }
-        line
+        Some((write, read))
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
+    pub fn node_by_uuid(&self, uuid: NodeInstanceId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.uuid == uuid)
+    }
+
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|n| n.id == id)
     }
 
-    /// The type carried by one of a node's output sockets, if it has one.
-    pub fn output_type(&self, id: NodeId, port: u8) -> Option<PortType> {
-        let node = self.node(id)?;
-        node.kind.output_ports().get(port as usize).map(|p| p.ty)
+    pub fn output_type(&self, id: NodeId, key: PortKey) -> Option<PortType> {
+        self.node(id)?
+            .kind
+            .output_ports()
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.ty)
     }
 
-    /// The type expected by one of a node's input sockets, if it has one.
-    pub fn input_type(&self, id: NodeId, port: u8) -> Option<PortType> {
-        let node = self.node(id)?;
-        node.kind.input_ports().get(port as usize).map(|p| p.ty)
+    pub fn input_type(&self, id: NodeId, key: PortKey) -> Option<PortType> {
+        self.node(id)?
+            .kind
+            .input_ports()
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.ty)
     }
 
-    /// Whether these two sockets may be joined.
-    ///
-    /// The editor asks this to decide what to draw; [`connect`][Self::connect]
-    /// asks it again so that a caller which does not ask cannot make a graph the
-    /// compiler would have to reject.
-    pub fn can_connect(&self, from: NodeId, from_port: u8, to: NodeId, to_port: u8) -> bool {
-        if from == to {
+    pub fn can_connect(&self, from: NodeId, output: PortKey, to: NodeId, input: PortKey) -> bool {
+        from != to
+            && self
+                .output_type(from, output)
+                .zip(self.input_type(to, input))
+                .is_some_and(|(a, b)| a.compatible_with(b))
+    }
+
+    pub fn connect(&mut self, from: NodeId, output: PortKey, to: NodeId, input: PortKey) -> bool {
+        if !self.can_connect(from, output, to, input) {
             return false;
         }
-        match (
-            self.output_type(from, from_port),
-            self.input_type(to, to_port),
-        ) {
-            // Audio joins audio whatever the widths are; the compiler adapts
-            // them explicitly. The strict rule this replaces made a real
-            // plugin's mono sidechain unreachable from a stereo graph, and
-            // refusing the link taught the user nothing, because nothing in the
-            // graph converts.
-            (Some(PortType::Audio { .. }), Some(PortType::Audio { .. })) => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
-    }
-
-    /// Whether any node is one this build could not read. See
-    /// [`NodeKind::Unknown`].
-    pub fn has_unreadable(&self) -> bool {
-        self.unreadable_count() > 0
-    }
-
-    /// How many nodes this build could not read.
-    pub fn unreadable_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|node| matches!(node.kind, NodeKind::Unknown(_)))
-            .count()
-    }
-
-    /// This graph without the nodes it could not read and the links that
-    /// touch them: what there is to run.
-    pub fn without_unreadable(&self) -> Graph {
-        let mut graph = self.clone();
-        let unreadable: Vec<NodeId> = graph
-            .nodes
-            .iter()
-            .filter(|node| matches!(node.kind, NodeKind::Unknown(_)))
-            .map(|node| node.id)
-            .collect();
-        for id in unreadable {
-            graph.remove(id);
-        }
-        graph
-    }
-
-    /// Remove a node and every link that touched it.
-    pub fn remove(&mut self, id: NodeId) {
-        self.nodes.retain(|n| n.id != id);
-        self.links.retain(|l| l.from != id && l.to != id);
-        self.discard_pending_links(id);
-    }
-
-    /// Connect two sockets, replacing whatever already fed that input.
-    ///
-    /// An input takes one link. Feeding it two would need a mixing rule, and an
-    /// explicit Mix node says what a hidden rule would only imply.
-    ///
-    /// A mismatched or non-existent pair is ignored rather than reported: the
-    /// editor has already decided what it will let the user drag onto what, and
-    /// there is nothing useful for it to do with a failure here.
-    pub fn connect(&mut self, from: NodeId, from_port: u8, to: NodeId, to_port: u8) {
-        if !self.can_connect(from, from_port, to, to_port) {
-            return;
-        }
-        self.disconnect(to, to_port);
+        self.disconnect(to, input);
         self.links.push(Link {
-            from,
-            from_port,
-            to,
-            to_port,
+            from: Endpoint::new(from, output),
+            to: Endpoint::new(to, input),
         });
+        true
     }
 
-    pub fn disconnect(&mut self, to: NodeId, to_port: u8) {
-        self.links.retain(|l| !(l.to == to && l.to_port == to_port));
-        self.pending_links
-            .retain(|p| !(p.input.is_none() && p.link.to == to && p.link.to_port == to_port));
-    }
-
-    /// A node has lost `count` input sockets starting at `first`: cut what was
-    /// plugged into them, and slide every later socket's link down.
-    ///
-    /// The sliding is the whole point. A link names its socket by index, so
-    /// taking a socket out from the middle — one of a `Mix`'s inputs, one of a
-    /// plugin node's parameter sockets — silently re-points every link after it
-    /// unless they are moved with it. `prune` cannot repair that: the links
-    /// still land on sockets of the right type, just the wrong ones.
-    ///
-    /// The node itself has already shrunk by the time this is called; all that
-    /// is left here is the graph's half of it.
-    pub fn drop_inputs(&mut self, node: NodeId, first: u8, count: u8) {
-        if count == 0 {
-            return;
-        }
-        let end = first.saturating_add(count);
+    pub fn disconnect(&mut self, node: NodeId, port: PortKey) {
         self.links
-            .retain(|l| !(l.to == node && (first..end).contains(&l.to_port)));
-        for link in &mut self.links {
-            if link.to == node && link.to_port >= end {
-                link.to_port -= count;
-            }
-        }
-        self.pending_links.retain_mut(|p| {
-            if p.link.to != node || p.input.is_some() {
-                return true;
-            }
-            if (first..end).contains(&p.link.to_port) {
-                return false;
-            }
-            if p.link.to_port >= end {
-                p.link.to_port -= count;
-            }
-            true
-        });
+            .retain(|link| link.to != Endpoint::new(node, port));
     }
 
-    /// The mirror of [`Graph::drop_inputs`], for a node that lost an output.
-    ///
-    /// Same rule from the other end: the links leaving the sockets that went are
-    /// cut, and every later socket's links slide down so they still mean the
-    /// socket they meant before.
-    pub fn drop_outputs(&mut self, node: NodeId, first: u8, count: u8) {
-        if count == 0 {
-            return;
-        }
-        let end = first.saturating_add(count);
+    pub fn source_of(&self, node: NodeId, port: PortKey) -> Option<Endpoint> {
         self.links
-            .retain(|l| !(l.from == node && (first..end).contains(&l.from_port)));
-        for link in &mut self.links {
-            if link.from == node && link.from_port >= end {
-                link.from_port -= count;
-            }
-        }
-        self.pending_links.retain_mut(|p| {
-            if p.link.from != node || p.output.is_some() {
-                return true;
-            }
-            if (first..end).contains(&p.link.from_port) {
-                return false;
-            }
-            if p.link.from_port >= end {
-                p.link.from_port -= count;
-            }
-            true
-        });
+            .iter()
+            .find(|link| link.to == Endpoint::new(node, port))
+            .map(|link| link.from)
     }
 
-    /// Refresh native metadata without changing the meaning of existing wires.
-    /// User-selected parameter rows and output buses belong to the patch.
-    pub fn update_plugin_ports(&mut self, id: NodeId, mut discovered: PluginPorts) {
-        self.migrate_plugin_outputs();
+    pub fn remove(&mut self, id: NodeId) {
+        self.nodes.retain(|node| node.id != id);
+        self.links
+            .retain(|link| link.from.node != id && link.to.node != id);
+    }
+
+    pub fn add_input(&mut self, id: NodeId) {
+        if let Some(node) = self.node_mut(id) {
+            node.kind.add_input();
+        }
+    }
+
+    pub fn add_output(&mut self, id: NodeId) {
+        if let Some(node) = self.node_mut(id) {
+            node.kind.add_output();
+        }
+    }
+
+    pub fn remove_input(&mut self, id: NodeId, key: PortKey) -> bool {
+        self.remove_port(id, key, true)
+    }
+
+    pub fn remove_output(&mut self, id: NodeId, key: PortKey) -> bool {
+        self.remove_port(id, key, false)
+    }
+
+    fn remove_port(&mut self, id: NodeId, key: PortKey, input: bool) -> bool {
+        let Some(node) = self.node_mut(id) else {
+            return false;
+        };
+        let before = if input {
+            node.kind.input_ports()
+        } else {
+            node.kind.output_ports()
+        };
+        let Some(index) = before
+            .iter()
+            .position(|port| port.key == key)
+            .and_then(|i| u8::try_from(i).ok())
+        else {
+            return false;
+        };
+        let count = if input {
+            node.kind.remove_input(index)
+        } else {
+            node.kind.remove_output(index)
+        };
+        if count == 0 {
+            return false;
+        }
+        let after = if input {
+            node.kind.input_ports()
+        } else {
+            node.kind.output_ports()
+        };
+        let removed: Vec<_> = before
+            .iter()
+            .filter(|p| !after.iter().any(|a| a.key == p.key))
+            .map(|p| p.key)
+            .collect();
+        self.links.retain(|link| {
+            let endpoint = if input { link.to } else { link.from };
+            endpoint.node != id || !removed.contains(&endpoint.port)
+        });
+        true
+    }
+
+    pub fn update_plugin_ports(
+        &mut self,
+        id: NodeId,
+        discovered: PluginPorts,
+    ) -> Result<bool, String> {
         let Some(Node {
             kind: NodeKind::Plugin(plugin),
             ..
         }) = self.node_mut(id)
         else {
-            return;
+            return Err(format!("node {id} is not a hosted plugin"));
         };
-        let old = &plugin.ports;
-        discovered.params = old.params.clone();
-        if !old.audio_out_shown.is_empty() {
-            discovered.audio_out_shown = old.audio_out_shown.clone();
-            if discovered.shown_outputs().is_empty() && !discovered.audio_out.is_empty() {
-                discovered.audio_out_shown.insert(0, 0);
-            }
+        let updated = plugin.ports.refreshed(discovered)?;
+        if updated == plugin.ports {
+            return Ok(false);
         }
-        let old = std::mem::replace(&mut plugin.ports, discovered);
-        let new = plugin.ports.clone();
-        let old_outputs = old.shown_outputs();
-        let new_outputs = new.shown_outputs();
-        let mut links = std::mem::take(&mut self.pending_links);
-        links.extend(
-            std::mem::take(&mut self.links)
-                .into_iter()
-                .map(|link| PendingLink {
-                    link,
-                    output: None,
-                    input: None,
-                }),
-        );
-        for mut pending in links {
-            let link = &mut pending.link;
-            if link.from == id {
-                let Some(bus) = pending
-                    .output
-                    .or_else(|| old_outputs.get(usize::from(link.from_port)).copied())
-                else {
-                    continue;
-                };
-                pending.output = match new_outputs.iter().position(|&b| b == bus) {
-                    Some(port) => {
-                        link.from_port = port as u8;
-                        None
-                    }
-                    None => Some(bus),
-                };
-            }
-            if link.to == id {
-                let Some(input) = pending
-                    .input
-                    .or_else(|| PluginInput::at(&old, link.to_port))
-                else {
-                    continue;
-                };
-                pending.input = match input.index(&new) {
-                    Some(port) => {
-                        link.to_port = port;
-                        None
-                    }
-                    None => Some(input),
-                };
-            }
-            if pending.output.is_some() || pending.input.is_some() {
-                self.pending_links.push(pending);
-            } else if self.can_connect(link.from, link.from_port, link.to, link.to_port) {
-                self.links.push(*link);
-            }
-        }
-        self.prune();
+        plugin.ports = updated;
+        Ok(true)
     }
 
-    pub fn pending_link_count(&self, node: NodeId) -> usize {
-        self.pending_links
+    pub fn pending_link_count(&self, id: NodeId) -> usize {
+        self.links
             .iter()
-            .filter(|p| p.link.from == node || p.link.to == node)
+            .filter(|link| {
+                (link.from.node == id || link.to.node == id)
+                    && !self.can_connect(link.from.node, link.from.port, link.to.node, link.to.port)
+            })
             .count()
     }
 
-    /// An explicit deletion must also cancel restoration when a bus returns.
-    pub fn discard_pending_links(&mut self, node: NodeId) {
-        self.pending_links
-            .retain(|p| p.link.from != node && p.link.to != node);
-    }
-
-    /// What feeds one of a node's inputs: the source node and its output port.
-    pub fn source_of(&self, to: NodeId, to_port: u8) -> Option<(NodeId, u8)> {
-        self.links
+    pub fn discard_pending_links(&mut self, id: NodeId) {
+        let removed: Vec<_> = self
+            .links
             .iter()
-            .find(|l| l.to == to && l.to_port == to_port)
-            .map(|l| (l.from, l.from_port))
-    }
-
-    /// Drop links whose endpoints no longer exist, and inputs a node lost when
-    /// its kind changed. Called after loading a graph that may predate an edit
-    /// somewhere else.
-    ///
-    /// Also drops links whose ends stopped agreeing on a type — which is what
-    /// happens when a sub-plugin is swapped for one with a different bus layout.
-    /// A patch that loses a few wires is better than one that refuses to make a
-    /// sound until every wire is right.
-    pub fn prune(&mut self) {
-        self.migrate_plugin_outputs();
-        let ids: Vec<NodeId> = self.nodes.iter().map(|n| n.id).collect();
-        self.pending_links
-            .retain(|p| ids.contains(&p.link.from) && ids.contains(&p.link.to));
-        // A node this build could not read has no sockets to check a link
-        // against, and dropping its links would lose them from the saved patch
-        // too. They stay as they are; the compiler sees nothing at either end
-        // of them to act on.
-        let unknown = |id: NodeId| {
-            self.node(id)
-                .is_some_and(|node| matches!(node.kind, NodeKind::Unknown(_)))
-        };
-        let mut keep = Vec::with_capacity(self.links.len());
-        for link in &self.links {
-            keep.push(
-                ids.contains(&link.from)
-                    && ids.contains(&link.to)
-                    && (unknown(link.from)
-                        || unknown(link.to)
-                        || self.can_connect(link.from, link.from_port, link.to, link.to_port)),
-            );
-        }
-        let mut alive = keep.into_iter();
-        self.links.retain(|_| alive.next().unwrap_or(false));
-        // A hand-edited or future-versioned file could hold ids at or above the
-        // counter; handing one of them out again would alias two nodes.
-        self.next_id = self
-            .next_id
-            .max(ids.iter().copied().max().map_or(0, |m| m + 1));
-    }
-
-    /// Give a plugin node saved before `audio_out_shown` existed the sockets it
-    /// was actually using.
-    ///
-    /// Every output bus had a socket then, which is what an empty
-    /// `audio_out_shown` still means — the alternative, reading it as "none",
-    /// would cut every link on the way in. But honouring it literally reopens a
-    /// multi-out sampler as a node with sixty-four output sockets, which is the
-    /// wall that field exists to take down. So the patch keeps the buses it
-    /// wired, plus the main one, and loses the rest.
-    ///
-    /// The link indices move with them: the socket for bus 5 is port 1 once
-    /// buses 1 to 4 have no socket, and a link still pointing at port 5 would be
-    /// pruned two lines later.
-    pub fn migrate_plugin_outputs(&mut self) {
-        for node in &mut self.nodes {
-            let NodeKind::Plugin(plugin) = &mut node.kind else {
-                continue;
-            };
-            if !plugin.ports.audio_out_shown.is_empty() || plugin.ports.audio_out.is_empty() {
-                continue;
-            }
-            let mut keep: Vec<u16> = vec![0];
-            for link in &self.links {
-                if link.from == node.id && !keep.contains(&u16::from(link.from_port)) {
-                    keep.push(u16::from(link.from_port));
-                }
-            }
-            keep.retain(|&bus| usize::from(bus) < plugin.ports.audio_out.len());
-            keep.sort_unstable();
-            for link in &mut self.links {
-                if link.from != node.id {
-                    continue;
-                }
-                if let Some(port) = keep
-                    .iter()
-                    .position(|&bus| bus == u16::from(link.from_port))
-                {
-                    link.from_port = port as u8;
-                }
-            }
-            plugin.ports.audio_out_shown = keep;
-        }
+            .filter(|link| {
+                (link.from.node == id || link.to.node == id)
+                    && !self.can_connect(link.from.node, link.from.port, link.to.node, link.to.port)
+            })
+            .copied()
+            .collect();
+        self.links.retain(|link| !removed.contains(link));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{MathOp, Waveform};
-    use crate::nodes::{Constant, Lfo, Math, ParamPort, Plugin, PluginPorts, RangeMap, Rate};
+    use crate::{Constant, KeySplit, Mix, Plugin};
 
-    /// A node with one parameter socket, for the tests that only need
-    /// something to wire *into*.
-    fn param_input(graph: &mut Graph) -> NodeId {
-        graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
+    fn source(graph: &mut Graph) -> NodeId {
+        graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0; 2])
+    }
+
+    /// An input has one author even when the upstream node is replaced.
+    #[test]
+    fn a_connection_replaces_only_its_destination() {
+        let mut graph = Graph::new();
+        let a = source(&mut graph);
+        let b = source(&mut graph);
+        let target = graph.add(
+            NodeKind::Math(crate::Math {
+                op: crate::MathOp::Add,
                 b: 0.0,
             }),
-            [0.0, 0.0],
-        )
-    }
-    // `remove_input` is the editor's half of the node set, so the two tests
-    // that exercise it are compiled with it.
-    #[cfg(feature = "ui")]
-    use crate::nodes::{Mix, Node};
-
-    #[test]
-    fn an_input_only_ever_has_one_source() {
-        let mut graph = Graph::new();
-        let a = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0, 0.0]);
-        let b = graph.add(NodeKind::Constant(Constant { value: 2.0 }), [0.0, 0.0]);
-        let out = param_input(&mut graph);
-
-        graph.connect(a, 0, out, 0);
-        graph.connect(b, 0, out, 0);
-
+            [0.0; 2],
+        );
+        graph.connect(a, PortKey::Fixed(0), target, PortKey::Fixed(0));
+        graph.connect(b, PortKey::Fixed(0), target, PortKey::Fixed(0));
         assert_eq!(graph.links.len(), 1);
-        assert_eq!(graph.source_of(out, 0), Some((b, 0)));
-    }
-
-    #[test]
-    fn removing_a_node_takes_its_links_with_it() {
-        let mut graph = Graph::new();
-        let a = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0, 0.0]);
-        let out = param_input(&mut graph);
-        graph.connect(a, 0, out, 0);
-
-        graph.remove(a);
+        assert_eq!(graph.source_of(target, PortKey::Fixed(0)).unwrap().node, b);
+        graph.remove(b);
         assert!(graph.links.is_empty());
-        assert!(graph.source_of(out, 0).is_none());
+        assert!(source(&mut graph) > target);
     }
 
+    /// Removing a mix row removes its pair without redirecting the surviving row.
     #[test]
-    fn ids_are_not_reused_after_a_delete() {
+    fn removing_a_row_keeps_the_other_rows_identity() {
         let mut graph = Graph::new();
-        let a = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0, 0.0]);
-        graph.remove(a);
-        let b = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0, 0.0]);
-        assert_ne!(a, b);
-    }
-
-    /// A patch saved before `audio_out_shown` existed keeps the buses it wired
-    /// and loses the rest — which is the difference between reopening a
-    /// multi-out sampler as a node and reopening it as a column of sixty-four
-    /// sockets.
-    #[test]
-    fn an_old_patch_keeps_only_the_output_buses_it_wired() {
-        let mut graph = Graph::new();
-        let plugin = graph.add(
-            NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2; 8],
-                    // No picks: the file predates the field.
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
-            }),
-            [0.0, 0.0],
-        );
-        let sink = graph.add(
-            NodeKind::Mix(crate::nodes::Mix {
-                channels: 2,
-                inputs: 2,
-                gains: vec![0.0, 0.0],
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(plugin, 5, sink, 0);
-
-        graph.prune();
-
-        let NodeKind::Plugin(node) = &graph.node(plugin).unwrap().kind else {
-            unreachable!()
-        };
-        assert_eq!(
-            node.ports.audio_out_shown,
-            vec![0, 5],
-            "the main bus and the one that was wired"
-        );
-        let link = graph.links.iter().find(|l| l.from == plugin).unwrap();
-        assert_eq!(
-            link.from_port, 1,
-            "bus 5 is the second socket now, and the link says so"
-        );
-    }
-
-    #[test]
-    fn prune_drops_links_that_no_longer_make_sense() {
-        let mut graph = Graph::new();
-        let a = graph.add(NodeKind::Constant(Constant { value: 1.0 }), [0.0, 0.0]);
-        let math = graph.add(
-            NodeKind::Math(Math {
-                op: MathOp::Add,
-                b: 0.0,
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(a, 0, math, 1);
-
-        // Something the user could do in the editor: turn a two-input node into
-        // a one-input one. The link to input 1 is now meaningless.
-        graph.node_mut(math).unwrap().kind = NodeKind::RangeMap(RangeMap {
-            in_lo: 0.0,
-            in_hi: 1.0,
-            out_lo: 0.0,
-            out_hi: 1.0,
-            clamp: true,
-        });
-        graph.prune();
-        assert!(graph.links.is_empty());
-    }
-
-    #[test]
-    fn ports_only_join_ports_of_the_same_type() {
-        let mut graph = Graph::new();
-        let audio = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let slot = param_input(&mut graph);
-        let speaker = graph.add(
-            NodeKind::AudioOut(AudioOut {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-
-        graph.connect(audio, 0, slot, 0);
-        assert!(graph.links.is_empty(), "audio does not fit a param socket");
-
-        graph.connect(audio, 0, speaker, 0);
+        let gain = source(&mut graph);
+        let node = graph.add(NodeKind::Mix(Mix::new(2, [0.0, -6.0, -12.0])), [0.0; 2]);
+        let ports = graph.node(node).unwrap().kind.input_ports();
+        let deleted = ports[0].key;
+        let surviving = ports[3].key;
+        graph.connect(gain, PortKey::Fixed(0), node, ports[1].key);
+        graph.connect(gain, PortKey::Fixed(0), node, surviving);
+        assert!(graph.remove_input(node, deleted));
         assert_eq!(graph.links.len(), 1);
+        assert_eq!(graph.links[0].to.port, surviving);
+        graph.add_input(node);
+        assert!(
+            !graph
+                .node(node)
+                .unwrap()
+                .kind
+                .input_ports()
+                .iter()
+                .any(|p| p.key == deleted)
+        );
     }
 
-    /// Audio joins audio whatever the widths are, and the compiler adapts them
-    /// explicitly.
-    ///
-    /// This reverses an earlier rule. Refusing the link read well until a real
-    /// plugin turned up whose sidechain is mono, with nothing in the graph able
-    /// to convert. Refusing then taught the user nothing and left the socket
-    /// unusable.
+    /// A deleted top band merges into the surviving lower band's identity.
     #[test]
-    fn audio_of_different_widths_still_connects() {
+    fn the_top_split_band_does_not_rename_its_neighbour() {
         let mut graph = Graph::new();
-        let mono = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 1,
-            }),
-            [0.0, 0.0],
-        );
-        let stereo = graph.add(
-            NodeKind::AudioOut(AudioOut {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(mono, 0, stereo, 0);
-        assert_eq!(graph.links.len(), 1);
+        let node = graph.add(NodeKind::KeySplit(KeySplit::new([64, 32])), [0.0; 2]);
+        let keys: Vec<_> = graph
+            .node(node)
+            .unwrap()
+            .kind
+            .output_ports()
+            .iter()
+            .map(|p| p.key)
+            .collect();
+        assert!(graph.remove_output(node, keys[0]));
+        let output = graph.node(node).unwrap().kind.output_ports();
+        assert_eq!(output[0].key, keys[1]);
+        assert_eq!(output[1].key, keys[2]);
     }
 
-    /// What the widths rule does *not* do: audio and parameters stay apart.
+    /// A missing native bus leaves its wire and local identity available for recovery.
     #[test]
-    fn audio_still_does_not_connect_to_a_parameter() {
-        let mut graph = Graph::new();
-        let audio = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let slot = param_input(&mut graph);
-        graph.connect(audio, 0, slot, 0);
-        assert!(graph.links.is_empty());
-    }
-
-    /// The two halves of a delay line are joined by `line`, never by a link, so
-    /// neither has a socket facing the other.
-    #[test]
-    fn a_delay_has_no_edge_between_its_halves() {
-        let write = NodeKind::DelayWrite(DelayWrite {
-            line: 0,
-            ty: PortType::Param,
-        });
-        let read = NodeKind::DelayRead(DelayRead {
-            line: 0,
-            ty: PortType::Param,
-            max_time: 1.0,
-            time: 0.5,
-        });
-        assert!(write.output_ports().is_empty());
-        // The read node's input is the delay time parameter, not a signal edge.
-        // It expects a parameter input rather than a signal edge from the writer
-        // to keep cycles out of the topological sort.
-        assert_eq!(read.input_ports().len(), 1);
-        assert!(matches!(read.input_ports()[0].ty, PortType::Param));
-    }
-
-    #[test]
-    fn a_plugin_node_takes_its_shape_from_what_it_found() {
-        let ports = PluginPorts {
-            audio_in: vec![2, 2],
-            audio_out: vec![2],
-            audio_out_shown: Vec::new(),
-            accepts_notes: true,
-            params: vec![ParamPort {
-                id: 7,
-                name: "Cutoff".into(),
-            }],
-            latency: 0,
-        };
-        let node = NodeKind::Plugin(Plugin { instance: 0, ports });
-        let inputs = node.input_ports();
-        let names: Vec<&str> = inputs.iter().map(|p| p.name.as_ref()).collect();
-        assert_eq!(names, ["in", "sidechain", "notes", "Cutoff"]);
-        assert_eq!(inputs[1].ty, PortType::STEREO);
-        assert_eq!(inputs[3].ty, PortType::Param);
-        assert_eq!(node.output_ports().len(), 1);
-    }
-
-    /// A sub-plugin swapped for one with fewer buses leaves links pointing at
-    /// sockets that no longer exist, or that changed type. Those wires
-    /// go; the rest of the patch stays.
-    #[test]
-    fn swapping_a_plugin_drops_only_the_links_that_stopped_making_sense() {
+    fn metadata_refresh_does_not_delete_or_redirect_a_wire() {
         let mut graph = Graph::new();
         let source = graph.add(
             NodeKind::AudioIn(AudioIn {
                 bus: 0,
                 channels: 2,
             }),
-            [0.0, 0.0],
+            [0.0; 2],
         );
         let plugin = graph.add(
             NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2, 2],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    ..PluginPorts::default()
-                },
+                ports: PluginPorts::new(&[2, 2], &[2], false, 0).unwrap(),
             }),
-            [0.0, 0.0],
+            [0.0; 2],
         );
-        graph.connect(source, 0, plugin, 0);
-        graph.connect(source, 0, plugin, 1);
-        assert_eq!(graph.links.len(), 2);
-
-        // The replacement has no sidechain.
-        graph.node_mut(plugin).unwrap().kind = NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_in: vec![2],
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                ..PluginPorts::default()
-            },
-        });
-        graph.prune();
-        assert_eq!(graph.links.len(), 1, "the main input link survives");
-        assert_eq!(graph.source_of(plugin, 0), Some((source, 0)));
-    }
-
-    /// Taking one of a `Mix`'s inputs away is two sockets going out of the
-    /// middle of the list, and every link after them means a socket one lower
-    /// than it did. Nothing else notices: `prune` would leave these links
-    /// where they were, still pointing at sockets of the right type and the
-    /// wrong index, and the patch would quietly mix the wrong things.
-    #[test]
-    #[cfg(feature = "ui")]
-    fn removing_an_input_slides_the_links_after_it_down() {
-        let mut graph = Graph::new();
-        let a = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let b = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 1,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let mix = graph.add(
-            NodeKind::Mix(Mix {
-                channels: 2,
-                inputs: 3,
-                gains: vec![0.0, 0.0, 0.0],
-            }),
-            [0.0, 0.0],
-        );
-        // Signal, gain, signal, gain: input 2 is socket 2, input 3 is socket 4.
-        graph.connect(a, 0, mix, 2);
-        graph.connect(b, 0, mix, 4);
-
-        // The user takes input 2 away — the pair at sockets 2 and 3.
-        let NodeKind::Mix(node) = &mut graph.node_mut(mix).unwrap().kind else {
-            unreachable!()
-        };
-        let count = node.remove_input(2);
-        assert_eq!(count, 2, "an input is a signal and its gain");
-        graph.drop_inputs(mix, 2, count);
-
+        let sidechain = graph.node(plugin).unwrap().kind.input_ports()[1].key;
+        graph.connect(source, PortKey::Fixed(0), plugin, sidechain);
+        graph
+            .update_plugin_ports(plugin, PluginPorts::new(&[2], &[2], false, 0).unwrap())
+            .unwrap();
+        assert_eq!(graph.links.len(), 1);
+        assert_eq!(graph.pending_link_count(plugin), 1);
+        graph
+            .update_plugin_ports(plugin, PluginPorts::new(&[2, 2], &[2], false, 0).unwrap())
+            .unwrap();
+        assert_eq!(graph.pending_link_count(plugin), 0);
+        assert_eq!(graph.links[0].to.port, sidechain);
         assert_eq!(
-            graph.source_of(mix, 2),
-            Some((b, 0)),
-            "input 3 became input 2"
+            graph.node(plugin).unwrap().kind.input_ports()[1].key,
+            sidechain
         );
-        assert_eq!(graph.links.len(), 1, "what fed the removed input is cut");
-        assert_eq!(graph.node(mix).unwrap().kind.input_ports().len(), 4);
     }
 
-    /// The same for a plugin node's parameter sockets, which are one socket
-    /// each rather than a pair — and which sit after the audio and note ones,
-    /// so the sockets before them must not move.
+    /// Imported node IDs must be unique and below the persisted allocation counter.
     #[test]
-    #[cfg(feature = "ui")]
-    fn removing_a_parameter_socket_leaves_the_audio_ones_alone() {
+    fn from_parts_rejects_ambiguous_node_identities() {
         let mut graph = Graph::new();
-        let audio = graph.add(
-            NodeKind::AudioIn(AudioIn {
-                bus: 0,
-                channels: 2,
-            }),
-            [0.0, 0.0],
-        );
-        let value = graph.add(NodeKind::Constant(Constant { value: 0.5 }), [0.0, 0.0]);
-        let plugin = graph.add(
-            NodeKind::Plugin(Plugin {
-                instance: 0,
-                ports: PluginPorts {
-                    audio_in: vec![2],
-                    audio_out: vec![2],
-                    audio_out_shown: Vec::new(),
-                    params: vec![
-                        ParamPort {
-                            id: 1,
-                            name: "Cutoff".into(),
-                        },
-                        ParamPort {
-                            id: 2,
-                            name: "Resonance".into(),
-                        },
-                    ],
-                    ..PluginPorts::default()
-                },
-            }),
-            [0.0, 0.0],
-        );
-        graph.connect(audio, 0, plugin, 0);
-        graph.connect(value, 0, plugin, 2);
+        source(&mut graph);
+        let node = graph.nodes[0].clone();
+        assert!(Graph::from_parts(vec![node.clone(), node.clone()], Vec::new(), 2).is_err());
+        assert!(Graph::from_parts(vec![node], Vec::new(), 0).is_err());
+    }
 
-        // Cutoff, the first of the two parameter sockets, is socket 1.
-        let NodeKind::Plugin(node) = &mut graph.node_mut(plugin).unwrap().kind else {
-            unreachable!()
-        };
-        let count = node.remove_input(1);
-        assert_eq!(count, 1);
-        graph.drop_inputs(plugin, 1, count);
+    /// Exhausted identities refuse insertion without preventing edits to existing nodes.
+    #[test]
+    fn exhausted_identifiers_do_not_mutate_or_alias_the_graph() {
+        let mut initial = Graph::new();
+        let node = source(&mut initial);
+        let mut graph = Graph::from_parts(initial.nodes, Vec::new(), NodeId::MAX).unwrap();
+        graph.node_mut(node).unwrap().pos = [20.0, 30.0];
+        let before = graph.clone();
+        assert_eq!(graph.remaining_node_ids(), 0);
+        assert!(graph.try_add(NodeKind::NoteIn, [0.0; 2]).is_none());
+        assert!(graph.try_add_delay(PortType::Param, [0.0; 2]).is_none());
+        assert_eq!(graph, before);
+        graph.remove(node);
+        assert!(graph.try_add(NodeKind::NoteIn, [0.0; 2]).is_none());
+        assert_eq!(graph.next_node_id(), NodeId::MAX);
+    }
 
+    /// A delay either obtains two identities together or leaves the final identity unused.
+    #[test]
+    fn delay_insertion_is_atomic_at_the_identity_limit() {
+        let mut graph = Graph::from_parts(Vec::new(), Vec::new(), NodeId::MAX - 1).unwrap();
+        assert!(graph.try_add_delay(PortType::Param, [0.0; 2]).is_none());
+        assert!(graph.nodes.is_empty());
+        assert_eq!(graph.remaining_node_ids(), 1);
         assert_eq!(
-            graph.source_of(plugin, 0),
-            Some((audio, 0)),
-            "audio is untouched"
+            graph.try_add(NodeKind::NoteIn, [0.0; 2]),
+            Some(NodeId::MAX - 1)
         );
+        assert_eq!(graph.remaining_node_ids(), 0);
+
+        let mut pair = Graph::from_parts(Vec::new(), Vec::new(), NodeId::MAX - 2).unwrap();
         assert_eq!(
-            graph.source_of(plugin, 1),
-            Some((value, 0)),
-            "Resonance moved into Cutoff's place, and its link with it"
+            pair.try_add_delay(PortType::Param, [0.0; 2]),
+            Some((NodeId::MAX - 2, NodeId::MAX - 1))
         );
-    }
-
-    /// Patches written when every node had exactly one output name the
-    /// destination socket `input` and carry no source socket at all.
-    #[test]
-    fn a_pre_m8_patch_still_loads() {
-        let json = r#"{
-            "nodes": [
-                {"id": 0, "pos": [0.0, 0.0], "kind": {"Constant": {"value": 0.5}}},
-                {"id": 1, "pos": [10.0, 0.0], "kind": {"Math": {"op": "Add", "b": 0.0}}}
-            ],
-            "links": [{"from": 0, "to": 1, "input": 0}],
-            "next_id": 2
-        }"#;
-        let graph: Graph = serde_json::from_str(json).expect("an M5 patch is still a patch");
-        assert_eq!(graph.source_of(1, 0), Some((0, 0)));
-    }
-
-    #[test]
-    fn a_graph_survives_a_json_round_trip() {
-        let mut graph = Graph::new();
-        let lfo = graph.add(
-            NodeKind::Lfo(Lfo {
-                waveform: Waveform::Triangle,
-                rate: Rate::Beats(crate::nodes::Beats::new(2, 1)),
-                phase: 0.25,
-                depth: 0.5,
-                offset: 0.5,
-            }),
-            [12.0, 34.0],
-        );
-        let out = param_input(&mut graph);
-        graph.connect(lfo, 0, out, 0);
-
-        let json = serde_json::to_string(&graph).unwrap();
-        assert_eq!(serde_json::from_str::<Graph>(&json).unwrap(), graph);
-    }
-
-    /// A patch naming a node this build cannot read opens with that node kept
-    /// as saved and its links intact, and writes both back unchanged.
-    #[test]
-    fn an_unreadable_node_is_kept_as_saved() {
-        let saved = serde_json::json!({
-            "nodes": [
-                {"id": 0, "pos": [0.0, 0.0], "kind": {"Constant": {"value": 0.5}}},
-                {"id": 1, "pos": [10.0, 0.0], "kind": {"Granular": {"grains": 8}}},
-                {"id": 2, "pos": [20.0, 0.0], "kind": {"Lfo": {"waveform": 12}}},
-            ],
-            "links": [{"from": 0, "from_port": 0, "to": 1, "to_port": 3}],
-            "next_id": 3
-        });
-        let mut graph: Graph = serde_json::from_value(saved.clone()).unwrap();
-        graph.prune();
-
-        assert!(matches!(graph.nodes[0].kind, NodeKind::Constant(_)));
-        assert!(matches!(graph.nodes[1].kind, NodeKind::Unknown(_)));
-        assert!(
-            matches!(graph.nodes[2].kind, NodeKind::Unknown(_)),
-            "a known kind with settings it cannot parse is kept the same way"
-        );
-        assert_eq!(graph.links.len(), 1, "the link into it survives pruning");
-
-        let back = serde_json::to_value(&graph).unwrap();
-        for node in 0..3 {
-            assert_eq!(back["nodes"][node]["kind"], saved["nodes"][node]["kind"]);
-        }
-        assert_eq!(back["links"], saved["links"]);
+        assert_eq!(pair.nodes.len(), 2);
+        assert_eq!(pair.remaining_node_ids(), 0);
     }
 }

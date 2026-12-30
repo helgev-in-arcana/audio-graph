@@ -8,7 +8,7 @@ readme = "README.md"
 [features]
 # The editor half of a node: its controls, and what the add-node menu offers.
 # Only the wrapper turns this on -- the CLI and the adapter link this crate with
-# no egui in the tree at all, which `cargo tree -p host-cli` checks.
+# no egui in the normal dependency tree (`cargo tree -p host-cli -e normal`).
 ui = ["dep:egui"]
 
 [dependencies]
@@ -16,6 +16,7 @@ plugin-host.workspace = true
 subhost-adapter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 # Match nice-plug-egui 0.5; see audio-graph-plugin/Cargo.toml for the Windows
 # timer bug that prevents upgrading the GUI stack independently.
 egui = { version = "0.36", optional = true, default-features = false }

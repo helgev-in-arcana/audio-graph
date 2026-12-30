@@ -76,11 +76,14 @@ Program {
     ],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [
         (
             (
                 0,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             0,
         ),

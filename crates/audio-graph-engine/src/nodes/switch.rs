@@ -5,11 +5,10 @@ use crate::ir::{Op, Operand};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, decimals, fallback};
-use crate::port::Port;
+use crate::port::{Port, PortKey, RowId, next_row};
 
 /// How many values one switch may choose between. A `Mix`'s ceiling, for a
 /// `Mix`'s reason: past it the node is a wall of sockets.
-#[cfg(feature = "ui")]
 const MAX_VALUES: usize = 8;
 
 /// Points given to each number on a row: room for `≥ -10.00` at the default
@@ -40,74 +39,86 @@ const FIELD_WIDTH: f32 = 60.0;
 /// being edited passes through half-finished ladders on the way to a finished
 /// one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "SwitchWire")]
+#[serde(deny_unknown_fields)]
 pub struct Switch {
-    /// The number each value socket falls back to while it is unwired. Missing
-    /// entries are 0.0.
-    pub values: Vec<f64>,
-    /// The threshold at which each value *after the first* takes over, so
-    /// `thresholds[i]` belongs to `values[i + 1]`. Missing entries are 0.0.
-    pub thresholds: Vec<f64>,
+    #[serde(rename = "base")]
+    pub base: f64,
+    #[serde(rename = "cases")]
+    pub cases: Vec<Case>,
+    #[serde(rename = "next_row_id")]
+    pub next_row_id: u32,
 }
 
-/// What a `Switch` may be read from, old shape or new.
-///
-/// Before it grew a ladder, a switch was two values and one threshold. A patch
-/// saved then still says `off`, `on` and `threshold`, and it means the two-value
-/// ladder that says the same thing — so it is read as one rather than as a node
-/// with no values at all.
-#[derive(Deserialize)]
-struct SwitchWire {
-    #[serde(default)]
-    values: Vec<f64>,
-    #[serde(default)]
-    thresholds: Vec<f64>,
-    threshold: Option<f64>,
-    off: Option<f64>,
-    on: Option<f64>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "value")]
+    pub value: f64,
+    #[serde(rename = "threshold")]
+    pub threshold: f64,
 }
 
-impl From<SwitchWire> for Switch {
-    fn from(wire: SwitchWire) -> Switch {
-        if !wire.values.is_empty() {
-            return Switch {
-                values: wire.values,
-                thresholds: wire.thresholds,
-            };
-        }
-        match (wire.off, wire.on) {
-            (Some(off), Some(on)) => Switch {
-                values: vec![off, on],
-                thresholds: vec![wire.threshold.unwrap_or(0.5)],
-            },
-            // Neither shape. A node with one value and nothing to switch to is
-            // what an empty file deserves, and the editor's `+` is right there.
-            _ => Switch {
-                values: vec![0.0],
-                thresholds: Vec::new(),
-            },
-        }
-    }
-}
+crate::nodes::persistence::impl_codec!(Switch, |node: &Switch| {
+    super::persistence::row_count(node.cases.len(), 0, MAX_VALUES - 1)?;
+    super::persistence::finite(
+        std::iter::once(node.base).chain(
+            node.cases
+                .iter()
+                .flat_map(|case| [case.threshold, case.value]),
+        ),
+    )?;
+    crate::nodes::persistence::validate_row_ids(
+        node.next_row_id,
+        node.cases.iter().map(|row| row.id),
+    )
+});
 
 impl Switch {
-    /// The value sockets sit after the control.
+    pub fn new(base: f64, cases: impl IntoIterator<Item = (f64, f64)>) -> Self {
+        let cases: Vec<_> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(id, (value, threshold))| Case {
+                id: RowId(u32::try_from(id).expect("row identities exhausted")),
+                value,
+                threshold,
+            })
+            .collect();
+        Self {
+            base,
+            next_row_id: u32::try_from(cases.len()).expect("row identities exhausted"),
+            cases,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.cases.len() + 1
+    }
+
     fn value_port(index: usize) -> u8 {
         (index + 1) as u8
     }
 
     fn value(&self, index: usize) -> f64 {
-        self.values.get(index).copied().unwrap_or(0.0)
+        if index == 0 {
+            self.base
+        } else {
+            self.cases[index - 1].value
+        }
     }
 
-    /// The threshold at which `values[index]` takes over. The first value has
-    /// none — it is what is read until something else has been reached.
     fn threshold(&self, index: usize) -> f64 {
-        index
-            .checked_sub(1)
-            .and_then(|i| self.thresholds.get(i).copied())
-            .unwrap_or(0.0)
+        self.cases[index - 1].threshold
     }
+}
+
+impl Switch {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x9353fde1402d414788dd33e2031ad4df);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Switch {
@@ -116,9 +127,14 @@ impl Node for Switch {
     }
 
     fn input_ports(&self) -> Vec<Port> {
-        let mut out = vec![Port::param("control")];
-        for i in 0..self.values.len() {
-            let port = Port::param(format!("{}", i + 1));
+        let mut out = vec![Port::param(PortKey::Fixed(0), "control")];
+        for i in 0..self.count() {
+            let key = if i == 0 {
+                PortKey::Fixed(1)
+            } else {
+                PortKey::row(self.cases[i - 1].id, 0)
+            };
+            let port = Port::param(key, format!("{}", i + 1));
             // The first value is not offered a remove button: it is the one
             // with no threshold, and a switch that had lost it would have
             // nothing to read below its own ladder.
@@ -130,7 +146,7 @@ impl Node for Switch {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
@@ -139,12 +155,6 @@ impl Node for Switch {
             Some(reg) => Operand::Reg(reg),
             None => Operand::Value(self.value(index)),
         };
-        if self.values.is_empty() {
-            let out = cx.zero()?;
-            cx.bind_output(0, out);
-            return Ok(());
-        }
-
         // The first value, in a register so the ladder has something to build
         // on. It is what the output is when the control has reached nothing.
         let mut chosen = match operand(cx, 0) {
@@ -159,7 +169,7 @@ impl Node for Switch {
         // reached it. Written this way round — later rungs on the outside —
         // the last threshold the control has passed is the one that wins, which
         // is what a ladder reads as.
-        for index in 1..self.values.len() {
+        for index in 1..self.count() {
             let next = cx.alloc()?;
             cx.emit(Op::Select {
                 out: next,
@@ -187,10 +197,9 @@ impl Node for Switch {
         let Some(index) = usize::from(port).checked_sub(1) else {
             return false;
         };
-        if index >= self.values.len() {
+        if index >= self.count() {
             return false;
         }
-        self.thresholds.resize(self.values.len().max(1) - 1, 0.0);
         let mut changed = false;
         // Reads left to right as "socket, condition → value":
         // `2  ≥ 0.50 → 1.00`.
@@ -211,7 +220,7 @@ impl Node for Switch {
                 changed |= ui
                     .add_sized(
                         size,
-                        egui::DragValue::new(&mut self.thresholds[rung])
+                        egui::DragValue::new(&mut self.cases[rung].threshold)
                             .speed(0.01)
                             .prefix("≥ "),
                     )
@@ -219,8 +228,8 @@ impl Node for Switch {
                     .changed();
             }
             None => {
-                let condition = match self.thresholds.first() {
-                    Some(next) => format!("< {next:.2}"),
+                let condition = match self.cases.first() {
+                    Some(next) => format!("< {:.2}", next.threshold),
                     None => "always".to_owned(),
                 };
                 ui.add_sized(
@@ -235,7 +244,11 @@ impl Node for Switch {
             ui,
             connected,
             cx.input(port),
-            &mut self.values[index],
+            if index == 0 {
+                &mut self.base
+            } else {
+                &mut self.cases[index - 1].value
+            },
             |ui, value| {
                 ui.add_sized(
                     size,
@@ -252,29 +265,31 @@ impl Node for Switch {
 
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        (self.values.len() < MAX_VALUES).then_some("another value")
+        (self.count() < MAX_VALUES).then_some("another value")
     }
 
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {
-        self.values.push(0.0);
-        // A rung above the last, so a second press gives a ladder rather than
-        // two rungs at the same height that can never both be reached.
-        let next = self.thresholds.last().map_or(0.5, |t| t + 0.5);
-        self.thresholds.push(next);
+        if self.count() >= MAX_VALUES {
+            return;
+        }
+        let threshold = self.cases.last().map_or(0.5, |row| row.threshold + 0.5);
+        if let Some(id) = next_row(&mut self.next_row_id) {
+            self.cases.push(Case {
+                id,
+                value: 0.0,
+                threshold,
+            });
+        }
     }
 
-    #[cfg(feature = "ui")]
     fn remove_input(&mut self, port: u8) -> u8 {
         let Some(index) = usize::from(port).checked_sub(1) else {
             return 0;
         };
-        if index == 0 || index >= self.values.len() {
+        if index == 0 || index >= self.count() {
             return 0;
         }
-        self.values.remove(index);
-        self.thresholds.resize(self.values.len(), 0.0);
-        self.thresholds.remove(index - 1);
+        self.cases.remove(index - 1);
         1
     }
 }
@@ -282,13 +297,7 @@ impl Node for Switch {
 #[cfg(feature = "ui")]
 impl Switch {
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, Switch)> {
-        vec![(
-            "Param Select",
-            Switch {
-                values: vec![0.0, 1.0],
-                thresholds: vec![0.5],
-            },
-        )]
+        vec![("Param Select", Switch::new(0.0, [(1.0, 0.5)]))]
     }
 }
 
@@ -296,28 +305,19 @@ impl Switch {
 mod tests {
     use super::*;
 
-    /// A patch saved when a switch was two values and one threshold still means
-    /// what it meant. Reading it as a node with no values would empty the socket
-    /// its links point at.
+    /// Deleting and saving a row never gives its identity to a later row.
     #[test]
-    fn the_old_two_value_shape_reads_as_a_two_rung_ladder() {
-        let old = r#"{"threshold": 0.6, "off": 0.2, "on": 0.9}"#;
-        let switch: Switch = serde_json::from_str(old).unwrap();
-        assert_eq!(switch.values, vec![0.2, 0.9]);
-        assert_eq!(switch.thresholds, vec![0.6]);
-    }
-
-    /// And the ports are where the links expect them: control, then a socket per
-    /// value.
-    #[test]
-    fn the_old_shape_keeps_its_socket_order() {
-        let old = r#"{"threshold": 0.5, "off": 0.0, "on": 1.0}"#;
-        let switch: Switch = serde_json::from_str(old).unwrap();
-        let names: Vec<String> = switch
-            .input_ports()
-            .iter()
-            .map(|p| p.name.to_string())
-            .collect();
-        assert_eq!(names, vec!["control", "1", "2"]);
+    fn removed_rows_are_not_reused_after_reloading() {
+        let mut node = Switch::new(0.2, [(0.9, 0.6), (0.7, 0.8)]);
+        let removed = node.input_ports()[3].key;
+        let kept = node.input_ports()[2].key;
+        assert_eq!(node.remove_input(3), 1);
+        let mut restored: Switch =
+            serde_json::from_value(serde_json::to_value(node).unwrap()).unwrap();
+        restored.add_input();
+        assert_eq!(restored.input_ports()[2].key, kept);
+        assert_ne!(restored.input_ports()[3].key, removed);
+        assert_eq!(restored.base, 0.2);
+        assert_eq!(restored.cases[0].value, 0.9);
     }
 }

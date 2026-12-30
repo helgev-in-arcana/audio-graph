@@ -50,7 +50,7 @@ mod tremolo;
 
 use audio::Window;
 pub(crate) use audio_context::{AudioEvalContext, AudioIo, AudioSamples};
-use lines::{AudioLine, DspState, Latch, Lfo, ParamLine, Peek, Slot, adopt_rings, reorder};
+use lines::{AudioLine, DspState, Latch, Lfo, ParamLine, Peek, Ring, Slot, adopt_rings, reorder};
 pub(crate) use note_context::NoteEvalContext;
 use notes::{NoteState, key_bit};
 pub(crate) use param_context::ParamEvalContext;
@@ -530,7 +530,7 @@ impl Engine {
     /// Latches are not in it — see the two callers that differ over them.
     fn forget_params(&mut self) {
         self.lfos.iter_mut().for_each(Slot::clear);
-        self.lines.iter_mut().for_each(Slot::clear);
+        self.lines.iter_mut().for_each(Ring::silence);
     }
 
     /// The audio half: every sample still on its way somewhere.
@@ -546,7 +546,7 @@ impl Engine {
         // Emptied where they stand. An audio delay's ring is sized and
         // allocated on the main thread and rides in on the program, so there
         // is nothing to hand back and nothing to resize.
-        self.audio_lines.iter_mut().for_each(Slot::clear);
+        self.audio_lines.iter_mut().for_each(Ring::silence);
         // A filter's history is the sound it last heard, which is gone too.
         self.dsp.iter_mut().for_each(Slot::clear);
     }
@@ -581,8 +581,6 @@ impl Engine {
         self.compensators
             .resize(MAX_COMPENSATORS * MAX_CHANNELS * MAX_COMPENSATION, 0.0);
         self.compensator_heads.iter_mut().for_each(|h| *h = 0);
-        // Audio delay rings are sized and allocated by the main thread via Program::size_rings.
-        self.audio_lines.iter_mut().for_each(|line| line.head = 0);
     }
 
     /// Take in the DAW's note stream for one block.

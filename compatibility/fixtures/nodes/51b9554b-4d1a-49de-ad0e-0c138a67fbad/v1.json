@@ -1,0 +1,19 @@
+{
+  "type_uuid": "51b9554b-4d1a-49de-ad0e-0c138a67fbad",
+  "data_version": 1,
+  "data": {
+    "mode": "Select",
+    "rows": [
+      {
+        "id": 0,
+        "key": 24
+      },
+      {
+        "id": 1,
+        "key": 25
+      }
+    ],
+    "mute_keys": true,
+    "next_row_id": 2
+  }
+}

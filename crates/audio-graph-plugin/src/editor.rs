@@ -30,6 +30,7 @@
 //! everything else over. That is what makes one code path correct on every
 //! platform rather than one path per platform.
 
+mod files;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,11 +44,12 @@ use crate::view::View;
 
 /// Action requested by the UI to be executed after the current frame finishes.
 enum Command {
+    Files(files::Action),
     EditGraph(u64, GraphEdit),
-    OpenSub(usize),
-    CloseSub(usize),
-    SetQuantum(u32),
-    SetResolution(u32),
+    OpenSub(u64, audio_graph_engine::NodeId),
+    CloseSub(u64, audio_graph_engine::NodeId),
+    SetQuantum(u64, u32),
+    SetResolution(u64, u32),
     /// Load the sub-plugins the project names but could not find, from the
     /// catalogue a scan just finished.
     FindMissing(Vec<plugin_scan::catalogue::Module>),
@@ -59,7 +61,6 @@ enum Command {
 ///
 /// Shared behind a mutex so deferred command execution results can reach the UI
 /// on the subsequent frame.
-/// for it, and its result has to reach the next frame somehow.
 #[derive(Default, Clone)]
 struct Status(Arc<std::sync::Mutex<String>>);
 
@@ -94,11 +95,13 @@ pub struct WrapperEditor {
     folder_input: String,
 
     status: Status,
+    files: files::FilePanel,
 
     /// Filled while drawing, drained at the end of the same `ui` call.
     commands: Vec<Command>,
     view: View,
     graph_ui: GraphEditor,
+    graph_candidate: audio_graph_engine::Graph,
     /// The DAW's top-level window, so the sub-plugin's editor can be owned by
     /// it and stay in front. Null until `build`, and when standalone.
     daw_window: usize,
@@ -115,9 +118,11 @@ impl WrapperEditor {
             folders_open: false,
             folder_input: String::new(),
             status: Status::default(),
+            files: files::FilePanel::default(),
             commands: Vec::new(),
             view: View::default(),
             graph_ui: GraphEditor::default(),
+            graph_candidate: audio_graph_engine::Graph::new(),
             daw_window: 0,
         }
     }
@@ -139,23 +144,7 @@ impl WrapperEditor {
             // frame, which looks like a flicker because it is one.
             return;
         };
-        self.view.class = published.class.clone();
-        self.view.loaded = published.loaded;
-        self.view.poly_modulation = published.poly_modulation;
-        self.view.free_instance = published.free_instance;
-
-        if published.generation == self.view.generation && !self.view.params.is_empty() {
-            // The vectors are unchanged in shape, but an editor the user closed
-            // from its own title bar is not a change of shape — see `rebuild`.
-            for (mine, theirs) in self.view.instances.iter_mut().zip(&published.instances) {
-                mine.editor_open = theirs.editor_open;
-            }
-            return;
-        }
-        self.view.generation = published.generation;
-        self.view.params = published.params.clone();
-        self.view.instances = published.instances.clone();
-        self.view.slots = published.slots.clone();
+        self.view.refresh_from(&published);
     }
 
     /// List every plugin module on the machine, both formats together.
@@ -288,18 +277,16 @@ impl WrapperEditor {
         let mut patch = self.shared.patch();
         let document = patch.document;
         for message in patch.notifications.messages().filter(|message| {
-            patch.restore_error.as_deref() != Some(*message)
+            patch.restore_error() != Some(*message)
                 && patch.compile_error.as_deref() != Some(*message)
         }) {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        if let Some(error) = &patch.restore_error {
-            ui.heading("Saved graph could not be opened");
-            ui.label(error);
-            ui.label("The saved data is preserved. Load a compatible preset or replace it with a new graph.");
-            if ui.button("Replace with a new graph").clicked() {
-                self.commands
-                    .push(Command::EditGraph(document, GraphEdit::Reset));
+        if patch.restore_error().is_some() {
+            drop(patch);
+            if let Some((epoch, report)) = self.shared.recovery() {
+                self.files
+                    .recovery(ui, &self.shared, epoch, &report, &mut self.commands);
             }
             return;
         }
@@ -307,8 +294,11 @@ impl WrapperEditor {
         // and needs no particular thread. What must not happen inline is the
         // *consequence* of an edit — see `GraphEdit::Publish`.
         let touched = self.shared.touched().snapshot();
-        let sockets = self.shared.live_sockets();
+        let sockets = self.shared.live_sockets(document);
         let context = GraphContext {
+            epoch: document,
+            instances_by_node: &self.view.instances_by_node,
+            plugin_names: &self.view.plugin_names,
             plugins: &self.entries,
             instances: &self.view.instances,
             free_instance: self.view.free_instance,
@@ -323,7 +313,15 @@ impl WrapperEditor {
             touched: &touched,
         };
 
-        let changed = self.graph_ui.ui(ui, &mut patch.graph, &context);
+        let changed = match patch.edit_graph_with(&mut self.graph_candidate, |graph| {
+            self.graph_ui.ui(ui, graph, &context)
+        }) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.status.set(format!("graph edit: {error}"));
+                false
+            }
+        };
         drop(patch);
 
         // Anything the canvas could not do itself: loading a plugin, opening a
@@ -331,8 +329,8 @@ impl WrapperEditor {
         for action in self.graph_ui.take_actions() {
             self.commands.push(match action {
                 crate::graph_ui::GraphAction::Edit(edit) => Command::EditGraph(document, edit),
-                crate::graph_ui::GraphAction::OpenSubEditor(i) => Command::OpenSub(i),
-                crate::graph_ui::GraphAction::CloseSubEditor(i) => Command::CloseSub(i),
+                crate::graph_ui::GraphAction::OpenSubEditor(i) => Command::OpenSub(document, i),
+                crate::graph_ui::GraphAction::CloseSubEditor(i) => Command::CloseSub(document, i),
                 // Not a command: writing the config touches no window and
                 // dispatches no message, so it is safe inline for the same
                 // reason the folders window is.
@@ -534,7 +532,10 @@ impl WrapperEditor {
                 .clicked()
                 && current != choice
             {
-                self.commands.push(Command::SetResolution(choice));
+                self.commands.push(Command::SetResolution(
+                    self.shared.document_generation(),
+                    choice,
+                ));
             }
         }
 
@@ -551,7 +552,10 @@ impl WrapperEditor {
                 .clicked()
                 && current != choice
             {
-                self.commands.push(Command::SetQuantum(choice));
+                self.commands.push(Command::SetQuantum(
+                    self.shared.document_generation(),
+                    choice,
+                ));
             }
         }
 
@@ -603,6 +607,7 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
         // draws from a snapshot rather than from the lock.
         shared.changed();
         match command {
+            Command::Files(action) => action.run(shared),
             Command::EditGraph(document, edit) => match shared.edit_graph(document, edit) {
                 Ok(true) => status.set("graph applied"),
                 Ok(false) => {}
@@ -615,12 +620,18 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
                 shared.request_reset();
                 status.set("state reset");
             }
-            Command::SetQuantum(quantum) => {
+            Command::SetQuantum(epoch, quantum) => {
+                if epoch != shared.document_generation() || shared.recovery().is_some() {
+                    continue;
+                }
                 shared.set_quantum(quantum);
                 shared.store_state();
                 status.set(format!("sub-block {quantum} samples"));
             }
-            Command::SetResolution(resolution) => {
+            Command::SetResolution(epoch, resolution) => {
+                if epoch != shared.document_generation() || shared.recovery().is_some() {
+                    continue;
+                }
                 shared.set_resolution(resolution);
                 // Reactivates the sub-plugins with room for the new
                 // resolution's events; see `Shared::publish`.
@@ -633,18 +644,15 @@ fn run(shared: &Arc<Shared>, status: &Status, owner: usize, commands: Vec<Comman
                 Ok(found) => status.set(format!("found {found} missing plugin(s)")),
                 Err(error) => status.set(format!("missing plugins: {error}")),
             },
-            Command::OpenSub(instance) => {
-                let result = shared
-                    .main()
-                    .host
-                    .open_editor(instance, owner as *mut std::ffi::c_void);
+            Command::OpenSub(epoch, node) => {
+                let result = shared.open_child_editor(epoch, node, owner);
                 match result {
                     Ok(()) => status.set("plugin GUI open"),
                     Err(e) => status.set(format!("open GUI: {e}")),
                 }
             }
-            Command::CloseSub(instance) => {
-                shared.main().host.close_editor(instance);
+            Command::CloseSub(epoch, node) => {
+                shared.close_child_editor(epoch, node);
                 status.set("plugin GUI closed");
             }
         }
@@ -737,8 +745,11 @@ impl NiceEguiApp for WrapperEditor {
         // One screen: the graph is the editor. A plugin is loaded by adding
         // a node for it, and what a parameter does is said by what is wired to
         // its socket -- so there is nothing left for a second page to hold.
-        ui.horizontal(|ui| {
-            self.settings_panel(ui);
+        ui.horizontal_wrapped(|ui| {
+            self.files.toolbar(ui, &self.shared, &mut self.commands);
+            ui.add_enabled_ui(self.shared.recovery().is_none(), |ui| {
+                self.settings_panel(ui)
+            });
             ui.separator();
             let status = self.status.get();
             if !status.is_empty() {
@@ -862,14 +873,41 @@ pub fn create(shared: Arc<Shared>) -> Option<nice_plug_egui::EguiEditor<WrapperE
 mod command_tests {
     use super::*;
 
+    /// Every published child identity and retained name reaches the canvas, including after replacement.
+    #[test]
+    fn refresh_carries_child_identities_to_the_canvas() {
+        let wrapper = crate::Wrapper::default();
+        let shared = wrapper.shared();
+        let mut editor = WrapperEditor::new(shared.clone(), RepaintNotifier::new());
+        editor.scanned = true;
+        for generation in [1, 2] {
+            let node = 7;
+            let source = subhost_adapter::InstanceId {
+                index: 0,
+                generation,
+            };
+            let name = format!("Child {generation}");
+            {
+                let mut published = shared.try_view().unwrap();
+                published.generation = generation;
+                published.instances_by_node = vec![(node, source)];
+                published.plugin_names = vec![(node, name.clone())];
+            }
+            editor.refresh();
+            assert_eq!(editor.view.instances_by_node, vec![(node, source)]);
+            assert_eq!(editor.view.plugin_names, vec![(node, name)]);
+        }
+    }
+
     /// A queued replacement cannot discard a document loaded after the user made that choice.
     #[test]
     fn replacement_is_bound_to_the_displayed_document() {
         let wrapper = crate::Wrapper::default();
         let shared = wrapper.shared();
-        shared.retain_state("first", "first error".into());
+        shared.retain_state("first", "first error".into(), 0);
         let first = shared.document_generation();
-        shared.retain_state("second", "second error".into());
+        shared.retain_state("second", "second error".into(), 0);
+        shared.params().state.acknowledge(0);
         run(
             shared,
             &Status::default(),

@@ -13,7 +13,7 @@
   エディタが載っている baseview にも Wayland バックエンドがありません。現状 XWayland で
   動くので、無理に対応を試みるメリットが無い。
 
-## Current Alpha Limits & Specifications / 現在の上限・仕様
+## Current Limits & Specifications / 現在の上限・仕様
 
 - 1パッチ内のサブプラグインは最大 **16個**、DAWへ公開するオートメーションスロットは **32個** 固定です。
   - VST3 規格が動的なパラメーター数の増減に対応しないため、スロット数は固定としています。
@@ -22,4 +22,4 @@
 ## Known Issues / 既知のバグ
 
 見つけた場合は [Issue](https://github.com/helgev-in-arcana/audio-graph/issues) まで。
-現在アルファ版ですので、開発によってバグが直ったり増えたり復活したりするかもしれません。
+保存形式の維持範囲と、対応外の文書を開いたときの扱いは[保存互換性](compatibility.md)を参照してください。

@@ -9,12 +9,13 @@
 //! BLESS_GOLDEN=1 cargo test -p audio-graph-engine --test golden
 //! ```
 
+mod support;
 use std::path::PathBuf;
+use support::{ConnectByIndex, compile, ports as support_ports};
 
 use audio_graph_engine::{
     AudioIn, AudioOut, Constant, Follow, Gate, Graph, Lfo, Math, MathOp, Mix, NodeId, NodeKind,
-    NoteFollow, ParamPort, Plugin, PluginPorts, PortType, RangeMap, Rate, SlotIn, Waveform,
-    compile, linear_to_db,
+    NoteFollow, Plugin, PortType, RangeMap, Rate, SlotIn, Waveform, linear_to_db,
 };
 
 const SLOTS: usize = 32;
@@ -32,19 +33,22 @@ fn key_param_with_a_live_value() {
     let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
     let value = graph.add(NodeKind::SlotIn(SlotIn { slot: 3 }), [0.0; 2]);
     let key = graph.add(
-        NodeKind::KeyParam(KeyParam {
-            mode: KeyParamMode::Select,
-            keys: vec![24, 25, 26],
-            values: vec![0.1, 0.5, 0.9],
-            mute_keys: true,
-        }),
+        NodeKind::KeyParam(KeyParam::new(
+            KeyParamMode::Select,
+            (vec![24, 25, 26]).into_iter().zip(
+                (vec![0.1, 0.5, 0.9])
+                    .into_iter()
+                    .chain(std::iter::repeat(0.0)),
+            ),
+            true,
+        )),
         [0.0; 2],
     );
-    let sink = graph.add(stereo_plugin(0, 0), [0.0; 2]);
+    let sink = graph.add(stereo_plugin(0), [0.0; 2]);
     graph.node_mut(sink).unwrap().always_on = true;
-    graph.connect(notes, 0, key, 0);
-    graph.connect(value, 0, key, 2);
-    graph.connect(key, 0, sink, plugin_param_port(&graph, sink));
+    graph.connect_at(notes, 0, key, 0);
+    graph.connect_at(value, 0, key, 2);
+    graph.connect_at(key, 0, sink, plugin_param_port(&graph, sink));
     check("key_param_with_a_live_value", &graph);
 }
 
@@ -87,9 +91,9 @@ fn audio_tremolo_with_note_control() {
         }),
         [0.0; 2],
     );
-    graph.connect(audio, 0, tremolo, 0);
-    graph.connect(notes, 0, tremolo, 1);
-    graph.connect(tremolo, 0, out, 0);
+    graph.connect_at(audio, 0, tremolo, 0);
+    graph.connect_at(notes, 0, tremolo, 1);
+    graph.connect_at(tremolo, 0, out, 0);
     check("audio_tremolo_with_note_control", &graph);
 }
 
@@ -111,18 +115,14 @@ fn midi_delay_with_a_live_time() {
     );
     let sink = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                accepts_notes: true,
-                ..Default::default()
-            },
+            ports: support_ports(Vec::new(), Vec::new(), Vec::new(), true, Vec::new(), 0),
         }),
         [0.0; 2],
     );
     graph.node_mut(sink).unwrap().always_on = true;
-    graph.connect(input, 0, delay, 0);
-    graph.connect(time, 0, delay, 1);
-    graph.connect(delay, 0, sink, 0);
+    graph.connect_at(input, 0, delay, 0);
+    graph.connect_at(time, 0, delay, 1);
+    graph.connect_at(delay, 0, sink, 0);
     check("midi_delay_with_a_live_time", &graph);
 }
 
@@ -164,20 +164,16 @@ fn lfo(rate: Rate) -> NodeKind {
     })
 }
 
-fn stereo_plugin(instance: usize, latency: u32) -> NodeKind {
+fn stereo_plugin(latency: u32) -> NodeKind {
     NodeKind::Plugin(Plugin {
-        instance,
-        ports: PluginPorts {
-            audio_in: vec![2],
-            audio_out: vec![2],
-            audio_out_shown: Vec::new(),
-            accepts_notes: false,
-            params: vec![ParamPort {
-                id: 7,
-                name: "Drive".into(),
-            }],
+        ports: support_ports(
+            vec![2],
+            vec![2],
+            Vec::new(),
+            false,
+            vec![(7, "Drive".into())],
             latency,
-        },
+        ),
     })
 }
 
@@ -185,24 +181,24 @@ fn stereo_plugin(instance: usize, latency: u32) -> NodeKind {
 fn param_sink(graph: &mut Graph) -> NodeId {
     graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                params: vec![ParamPort {
-                    id: 7,
-                    name: "Drive".into(),
-                }],
-                ..PluginPorts::default()
-            },
+            ports: support_ports(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                vec![(7, "Drive".into())],
+                0,
+            ),
         }),
         [0.0, 0.0],
     )
 }
 
-fn audio_in(graph: &mut Graph, bus: usize, channels: u16) -> NodeId {
+fn audio_in(graph: &mut Graph, bus: u16, channels: u16) -> NodeId {
     graph.add(NodeKind::AudioIn(AudioIn { bus, channels }), [0.0, 0.0])
 }
 
-fn audio_out(graph: &mut Graph, bus: usize, channels: u16) -> NodeId {
+fn audio_out(graph: &mut Graph, bus: u16, channels: u16) -> NodeId {
     graph.add(NodeKind::AudioOut(AudioOut { bus, channels }), [0.0, 0.0])
 }
 
@@ -221,7 +217,7 @@ fn lfo_into_a_parameter() {
         [0.0, 0.0],
     );
     let out = param_sink(&mut graph);
-    graph.connect(osc, 0, out, 0);
+    graph.connect_at(osc, 0, out, 0);
     check("lfo_into_a_parameter", &graph);
 }
 
@@ -245,8 +241,8 @@ fn math_chain() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(slot, 0, both, 0);
-    graph.connect(expr, 0, both, 1);
+    graph.connect_at(slot, 0, both, 0);
+    graph.connect_at(expr, 0, both, 1);
     // One input wired: `b` is the constant.
     let fallback = graph.add(
         NodeKind::Math(Math {
@@ -255,7 +251,7 @@ fn math_chain() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(both, 0, fallback, 0);
+    graph.connect_at(both, 0, fallback, 0);
     let shaped = graph.add(
         NodeKind::RangeMap(RangeMap {
             in_lo: 0.0,
@@ -266,9 +262,9 @@ fn math_chain() {
         }),
         [0.0, 0.0],
     );
-    graph.connect(fallback, 0, shaped, 0);
+    graph.connect_at(fallback, 0, shaped, 0);
     let out = param_sink(&mut graph);
-    graph.connect(shaped, 0, out, 0);
+    graph.connect_at(shaped, 0, out, 0);
     check("math_chain", &graph);
 }
 
@@ -292,9 +288,9 @@ fn gated_audio() {
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
-    graph.connect(src, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, out, 0);
+    graph.connect_at(src, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, out, 0);
     check("gated_audio", &graph);
 }
 
@@ -320,9 +316,9 @@ fn gated_audio_with_fades() {
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
-    graph.connect(src, 0, gate, 0);
-    graph.connect(control, 0, gate, 1);
-    graph.connect(gate, 0, out, 0);
+    graph.connect_at(src, 0, gate, 0);
+    graph.connect_at(control, 0, gate, 1);
+    graph.connect_at(gate, 0, out, 0);
     check("gated_audio_with_fades", &graph);
 }
 
@@ -335,30 +331,26 @@ fn plugin_with_sidechain() {
     let side = audio_in(&mut graph, 1, 1);
     let plugin = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_in: vec![2, 2],
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: false,
-                params: vec![ParamPort {
-                    id: 12,
-                    name: "Threshold".into(),
-                }],
-                latency: 0,
-            },
+            ports: support_ports(
+                vec![2, 2],
+                vec![2],
+                Vec::new(),
+                false,
+                vec![(12, "Threshold".into())],
+                0,
+            ),
         }),
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
-    graph.connect(main, 0, plugin, 0);
+    graph.connect_at(main, 0, plugin, 0);
     // Port 1 is the aux input; the mono source is widened into it.
-    graph.connect(side, 0, plugin, 1);
-    graph.connect(plugin, 0, out, 0);
+    graph.connect_at(side, 0, plugin, 1);
+    graph.connect_at(plugin, 0, out, 0);
 
     let param = graph.add(NodeKind::Constant(Constant { value: 0.75 }), [0.0, 0.0]);
     let param_port = plugin_param_port(&graph, plugin);
-    graph.connect(param, 0, plugin, param_port);
+    graph.connect_at(param, 0, plugin, param_port);
 
     check("plugin_with_sidechain", &graph);
 }
@@ -370,23 +362,15 @@ fn plugin_with_two_outputs() {
     let src = audio_in(&mut graph, 0, 2);
     let plugin = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 1,
-            ports: PluginPorts {
-                audio_in: vec![2],
-                audio_out: vec![2, 2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: false,
-                params: Vec::new(),
-                latency: 0,
-            },
+            ports: support_ports(vec![2], vec![2, 2], Vec::new(), false, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
     let main = audio_out(&mut graph, 0, 2);
     let aux = audio_out(&mut graph, 1, 2);
-    graph.connect(src, 0, plugin, 0);
-    graph.connect(plugin, 0, main, 0);
-    graph.connect(plugin, 1, aux, 0);
+    graph.connect_at(src, 0, plugin, 0);
+    graph.connect_at(plugin, 0, main, 0);
+    graph.connect_at(plugin, 1, aux, 0);
     check("plugin_with_two_outputs", &graph);
 }
 
@@ -397,22 +381,14 @@ fn instrument_with_notes() {
     let notes = graph.add(NodeKind::NoteIn, [0.0, 0.0]);
     let plugin = graph.add(
         NodeKind::Plugin(Plugin {
-            instance: 0,
-            ports: PluginPorts {
-                audio_in: Vec::new(),
-                audio_out: vec![2],
-                audio_out_shown: Vec::new(),
-                accepts_notes: true,
-                params: Vec::new(),
-                latency: 0,
-            },
+            ports: support_ports(Vec::new(), vec![2], Vec::new(), true, Vec::new(), 0),
         }),
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
     // The note socket comes first when the plugin accepts notes.
-    graph.connect(notes, 0, plugin, 0);
-    graph.connect(plugin, 0, out, 0);
+    graph.connect_at(notes, 0, plugin, 0);
+    graph.connect_at(plugin, 0, out, 0);
     check("instrument_with_notes", &graph);
 }
 
@@ -425,22 +401,35 @@ fn mix_with_a_driven_gain() {
     let b = audio_in(&mut graph, 1, 2);
     let c = audio_in(&mut graph, 2, 2);
     let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 3,
-            gains: vec![0.0, linear_to_db(0.5), linear_to_db(0.25)],
-        }),
+        NodeKind::Mix(Mix::new(
+            2,
+            vec![0.0, linear_to_db(0.5), linear_to_db(0.25)],
+        )),
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
     // Sockets alternate: in 1, gain 1, in 2, gain 2, in 3, gain 3.
-    graph.connect(a, 0, mix, 0);
-    graph.connect(b, 0, mix, 2);
-    graph.connect(c, 0, mix, 4);
+    graph.connect_at(a, 0, mix, 0);
+    graph.connect_at(b, 0, mix, 2);
+    graph.connect_at(c, 0, mix, 4);
     let osc = graph.add(lfo(Rate::Hz(2.0)), [0.0, 0.0]);
-    graph.connect(osc, 0, mix, 3);
-    graph.connect(mix, 0, out, 0);
+    graph.connect_at(osc, 0, mix, 3);
+    graph.connect_at(mix, 0, out, 0);
     check("mix_with_a_driven_gain", &graph);
+}
+
+fn fixed_delay(graph: &mut Graph, ty: PortType) -> (NodeId, NodeId) {
+    let line = audio_graph_engine::DelayLineId::from_u128(0x39adca5ec9e447d99402654037bc5e05);
+    let (write, read) = graph.add_delay(ty, [0.0; 2]);
+    let NodeKind::DelayWrite(w) = &mut graph.node_mut(write).unwrap().kind else {
+        unreachable!()
+    };
+    w.line = line;
+    let NodeKind::DelayRead(r) = &mut graph.node_mut(read).unwrap().kind else {
+        unreachable!()
+    };
+    r.line = line;
+    (write, read)
 }
 
 /// Audio fed back through a delay line. The loop is what forces sub-block
@@ -449,20 +438,16 @@ fn mix_with_a_driven_gain() {
 fn audio_feedback_delay() {
     let mut graph = Graph::new();
     let src = audio_in(&mut graph, 0, 2);
-    let (write, read) = graph.add_delay(PortType::STEREO, [0.0, 0.0]);
+    let (write, read) = fixed_delay(&mut graph, PortType::STEREO);
     let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![0.0, linear_to_db(0.5)],
-        }),
+        NodeKind::Mix(Mix::new(2, vec![0.0, linear_to_db(0.5)])),
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
-    graph.connect(src, 0, mix, 0);
-    graph.connect(read, 0, mix, 2);
-    graph.connect(mix, 0, write, 0);
-    graph.connect(mix, 0, out, 0);
+    graph.connect_at(src, 0, mix, 0);
+    graph.connect_at(read, 0, mix, 2);
+    graph.connect_at(mix, 0, write, 0);
+    graph.connect_at(mix, 0, out, 0);
     check("audio_feedback_delay", &graph);
 }
 
@@ -470,13 +455,13 @@ fn audio_feedback_delay() {
 #[test]
 fn param_delay() {
     let mut graph = Graph::new();
-    let (write, read) = graph.add_delay(PortType::Param, [0.0, 0.0]);
+    let (write, read) = fixed_delay(&mut graph, PortType::Param);
     let src = graph.add(NodeKind::SlotIn(SlotIn { slot: 2 }), [0.0, 0.0]);
-    graph.connect(src, 0, write, 0);
+    graph.connect_at(src, 0, write, 0);
     let time = graph.add(NodeKind::Constant(Constant { value: 0.1 }), [0.0, 0.0]);
-    graph.connect(time, 0, read, 0);
+    graph.connect_at(time, 0, read, 0);
     let out = param_sink(&mut graph);
-    graph.connect(read, 0, out, 0);
+    graph.connect_at(read, 0, out, 0);
     check("param_delay", &graph);
 }
 
@@ -486,21 +471,17 @@ fn param_delay() {
 fn latency_compensation() {
     let mut graph = Graph::new();
     let src = audio_in(&mut graph, 0, 2);
-    let slow = graph.add(stereo_plugin(0, 512), [0.0, 0.0]);
+    let slow = graph.add(stereo_plugin(512), [0.0, 0.0]);
     let mix = graph.add(
-        NodeKind::Mix(Mix {
-            channels: 2,
-            inputs: 2,
-            gains: vec![linear_to_db(0.5), linear_to_db(0.5)],
-        }),
+        NodeKind::Mix(Mix::new(2, vec![linear_to_db(0.5), linear_to_db(0.5)])),
         [0.0, 0.0],
     );
     let out = audio_out(&mut graph, 0, 2);
-    graph.connect(src, 0, slow, 0);
-    graph.connect(slow, 0, mix, 0);
+    graph.connect_at(src, 0, slow, 0);
+    graph.connect_at(slow, 0, mix, 0);
     // The dry path has no latency at all, so it is the one that gets delayed.
-    graph.connect(src, 0, mix, 2);
-    graph.connect(mix, 0, out, 0);
+    graph.connect_at(src, 0, mix, 2);
+    graph.connect_at(mix, 0, out, 0);
     check("latency_compensation", &graph);
 }
 
@@ -514,99 +495,6 @@ fn always_on_node() {
 }
 
 // --- the patch format -----------------------------------------------------
-
-/// JSON patch fixture exercising serialization across all node kinds.
-/// This serves as a backward-compatibility contract with files users have already saved:
-/// if a refactoring changes how a node kind is serialized, the test will fail instead of
-/// silently making old patches unopenable.
-const EVERY_KIND: &str = r#"{
-  "nodes": [
-    {"id": 0, "pos": [0.0, 0.0], "kind": {"Constant": {"value": 0.5}}},
-    {"id": 1, "pos": [0.0, 0.0], "kind": {"SlotIn": {"slot": 0}}},
-    {"id": 2, "pos": [0.0, 0.0], "kind": {"Lfo": {
-      "waveform": "Triangle", "rate": {"Beats": 2.0},
-      "phase": 0.25, "depth": 0.5, "offset": 0.5}}},
-    {"id": 3, "pos": [0.0, 0.0], "kind": {"NoteFollow": {"what": "Velocity"}}},
-    {"id": 4, "pos": [0.0, 0.0], "kind": {"Math": {"op": "Multiply", "b": 0.75}}},
-    {"id": 5, "pos": [0.0, 0.0], "kind": {"RangeMap": {
-      "in_lo": 0.0, "in_hi": 1.0, "out_lo": -1.0, "out_hi": 1.0, "clamp": true}}},
-    {"id": 7, "pos": [0.0, 0.0], "kind": {"AudioIn": {"bus": 0, "channels": 2}}},
-    {"id": 8, "pos": [0.0, 0.0], "kind": {"AudioOut": {"bus": 0, "channels": 2}}},
-    {"id": 9, "pos": [0.0, 0.0], "kind": "NoteIn"},
-    {"id": 10, "pos": [0.0, 0.0], "kind": {"Plugin": {"instance": 0, "ports": {
-      "audio_in": [2], "audio_out": [2], "accepts_notes": true,
-      "params": [{"id": 7, "name": "Drive"}], "latency": 128}}}},
-    {"id": 11, "pos": [0.0, 0.0], "kind": {"DelayWrite": {
-      "line": 0, "ty": {"Audio": {"channels": 2}}}}},
-    {"id": 12, "pos": [0.0, 0.0], "kind": {"DelayRead": {
-      "line": 0, "ty": {"Audio": {"channels": 2}}, "max_time": 2.0, "time": 0.25}}},
-    {"id": 13, "pos": [0.0, 0.0], "always_on": true, "kind": {"Mix": {
-      "channels": 2, "inputs": 2, "gains": [1.0, 0.5]}}}
-  ],
-  "links": [
-    {"from": 0, "from_port": 0, "to": 4, "to_port": 1},
-    {"from": 1, "from_port": 0, "to": 4, "to_port": 0},
-    {"from": 4, "from_port": 0, "to": 5, "to_port": 0},
-    {"from": 5, "from_port": 0, "to": 10, "to_port": 2}
-  ],
-  "next_id": 14
-}"#;
-
-#[test]
-fn every_kind_survives_a_round_trip() {
-    let graph: Graph = serde_json::from_str(EVERY_KIND).expect("the literal patch still loads");
-    assert_eq!(
-        graph.nodes.len(),
-        13,
-        "one node per kind, plus both delay halves"
-    );
-
-    let text = serde_json::to_string(&graph).unwrap();
-    let again: Graph = serde_json::from_str(&text).unwrap();
-    assert_eq!(graph, again, "a saved patch reopens as itself");
-}
-
-/// The wire form itself, so a change to how a kind is spelled has to be
-/// deliberate. Kept separate from the round trip above: that one would still
-/// pass if every name changed at once.
-#[test]
-fn the_wire_form_is_pinned() {
-    let graph: Graph = serde_json::from_str(EVERY_KIND).unwrap();
-    let value: serde_json::Value = serde_json::to_value(&graph).unwrap();
-    let kinds: Vec<String> = value["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| match &n["kind"] {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Object(o) => o.keys().next().unwrap().clone(),
-            other => panic!("unexpected kind encoding: {other}"),
-        })
-        .collect();
-    assert_eq!(
-        kinds,
-        [
-            "Constant",
-            "SlotIn",
-            "Lfo",
-            "NoteFollow",
-            "Math",
-            "RangeMap",
-            "AudioIn",
-            "AudioOut",
-            "NoteIn",
-            "Plugin",
-            "DelayWrite",
-            "DelayRead",
-            "Mix",
-        ]
-    );
-
-    // The one thing a struct-to-newtype change could plausibly move: the
-    // payload sits directly under the variant name, not under a nested field.
-    assert_eq!(value["nodes"][0]["kind"]["Constant"]["value"], 0.5);
-    assert_eq!(value["nodes"][8]["kind"], "NoteIn");
-}
 
 /// Where a plugin node's first parameter socket is, given its buses.
 fn plugin_param_port(graph: &Graph, plugin: NodeId) -> u8 {

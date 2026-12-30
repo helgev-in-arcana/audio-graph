@@ -9,17 +9,32 @@ use crate::ir::Op;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, slot_picker};
-use crate::port::Port;
+use crate::port::{Port, PortKey};
 
 /// Reads normalized [0.0, 1.0] automation for a wrapper slot from the DAW.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlotIn {
+    #[serde(rename = "slot")]
     pub slot: usize,
+}
+
+crate::nodes::persistence::impl_codec!(SlotIn, |node: &SlotIn| {
+    u16::try_from(node.slot)
+        .map(|_| ())
+        .map_err(|_| "slot index exceeds the runtime operand".to_owned())
+});
+
+impl SlotIn {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x4652475349af4af8a8682af47af9e816);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for SlotIn {
     fn title(&self) -> String {
-        format!("Slot {} In", self.slot + 1)
+        format!("Slot {} In", self.slot as u128 + 1)
     }
 
     fn input_ports(&self) -> Vec<Port> {
@@ -27,16 +42,13 @@ impl Node for SlotIn {
     }
 
     fn output_ports(&self) -> Vec<Port> {
-        vec![Port::param("out")]
+        vec![Port::param(PortKey::Fixed(0), "out")]
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
-        cx.check_slot(self.slot)?;
+        let slot = cx.slot_index(self.slot)?;
         let out = cx.alloc()?;
-        cx.emit(Op::Slot {
-            out,
-            slot: self.slot as u16,
-        });
+        cx.emit(Op::Slot { out, slot });
         cx.bind_output(0, out);
         Ok(())
     }

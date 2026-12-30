@@ -5,7 +5,15 @@ Program {
     outputs: [],
     audio_lines: Rings {
         nodes: [
-            1,
+            Some(
+                RingOwner {
+                    line: DelayLineId(
+                        39adca5e-c9e4-47d9-9402-654037bc5e05,
+                    ),
+                    writer: 1,
+                    since: 0,
+                },
+            ),
         ],
         seconds: [
             2.0,
@@ -15,7 +23,15 @@ Program {
     },
     param_lines: Rings {
         nodes: [
-            1,
+            Some(
+                RingOwner {
+                    line: DelayLineId(
+                        39adca5e-c9e4-47d9-9402-654037bc5e05,
+                    ),
+                    writer: 1,
+                    since: 0,
+                },
+            ),
         ],
         seconds: [
             0.0,
@@ -141,5 +157,6 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [],
 }

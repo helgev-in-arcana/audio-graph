@@ -37,7 +37,15 @@ Program {
     },
     param_lines: Rings {
         nodes: [
-            0,
+            Some(
+                RingOwner {
+                    line: DelayLineId(
+                        39adca5e-c9e4-47d9-9402-654037bc5e05,
+                    ),
+                    writer: 0,
+                    since: 0,
+                },
+            ),
         ],
         seconds: [
             2.0,
@@ -87,25 +95,32 @@ Program {
     lfo_nodes: [],
     dsp_nodes: [],
     tremolo_nodes: [],
+    unresolved_links: [],
     output_registers: [
         (
             (
                 2,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             0,
         ),
         (
             (
                 3,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             1,
         ),
         (
             (
                 1,
-                0,
+                Fixed(
+                    0,
+                ),
             ),
             2,
         ),

@@ -5,7 +5,7 @@ use crate::ir::{AudioOp, Buf, MixIn};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::{NodeUi, decimals, fallback};
-use crate::port::{Port, PortType};
+use crate::port::{Port, PortKey, PortType, RowId, next_row};
 
 /// Convert a decibel value to a linear amplitude multiplier.
 ///
@@ -46,14 +46,73 @@ pub fn linear_to_db(linear: f64) -> f64 {
 /// parameter half's multiply and cannot touch a buffer. Two nodes that share
 /// every line of their implementation are one node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mix {
+    #[serde(rename = "channels")]
     pub channels: u16,
-    pub inputs: u8,
-    /// Fallback gain in decibels per input, used while that input's gain socket
-    /// is unconnected. A missing entry is 0.0 dB, so an empty vector is unity —
-    /// which is what a mix did before it had gains at all.
-    #[serde(default)]
-    pub gains: Vec<f64>,
+    #[serde(rename = "rows")]
+    pub rows: Vec<MixRow>,
+    #[serde(rename = "next_row_id")]
+    pub next_row_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixRow {
+    #[serde(rename = "id")]
+    pub id: RowId,
+    #[serde(rename = "gain")]
+    pub gain: f64,
+}
+
+crate::nodes::persistence::impl_codec!(
+    Mix,
+    |node: &Mix| {
+        super::persistence::audio_channels(node.channels)?;
+        super::persistence::row_count(node.rows.len(), 1, Mix::ROW_LIMIT)?;
+        for (index, row) in node.rows.iter().enumerate() {
+            super::persistence::bounded("gain (dB)", row.gain, Mix::GAIN)
+                .map_err(|e| format!("input {}: {e}", index + 1))?;
+        }
+        crate::nodes::persistence::validate_row_ids(
+            node.next_row_id,
+            node.rows.iter().map(|row| row.id),
+        )
+    },
+    |node: &mut Mix| {
+        for row in &mut node.rows {
+            row.gain = super::persistence::clamp(row.gain, Mix::GAIN);
+        }
+    }
+);
+
+impl Mix {
+    /// Each input also needs a gain socket. Taller mixes can be built in stages.
+    const ROW_LIMIT: usize = 8;
+    const GAIN: std::ops::RangeInclusive<f64> = -100.0..=20.0;
+
+    pub fn new(channels: u16, gains: impl IntoIterator<Item = f64>) -> Self {
+        let rows: Vec<_> = gains
+            .into_iter()
+            .enumerate()
+            .map(|(id, gain)| MixRow {
+                id: RowId(u32::try_from(id).expect("row identities exhausted")),
+                gain,
+            })
+            .collect();
+        Self {
+            channels,
+            next_row_id: u32::try_from(rows.len()).expect("row identities exhausted"),
+            rows,
+        }
+    }
+}
+
+impl Mix {
+    pub const TYPE_ID: crate::NodeTypeId =
+        crate::NodeTypeId::from_u128(0x2e4f8d6744a746778f65457680db8bc7);
+
+    pub const DATA_VERSION: u32 = 1;
 }
 
 impl Node for Mix {
@@ -65,9 +124,10 @@ impl Node for Mix {
     /// all the gains: they are one row of one control on screen, and a socket
     /// list that does not read that way makes the user count.
     fn input_ports(&self) -> Vec<Port> {
-        (0..self.inputs)
+        (0..self.rows.len())
             .flat_map(|i| {
                 let signal = Port::new(
+                    PortKey::row(self.rows[i].id, 0),
                     format!("in {}", i + 1),
                     PortType::Audio {
                         channels: self.channels,
@@ -77,14 +137,18 @@ impl Node for Mix {
                 // the last input: a mix of none is not a mix, and a mix of one
                 // is a gain, which is a thing people want.
                 #[cfg(feature = "ui")]
-                let signal = signal.removable(self.inputs > 1);
-                [signal, Port::param(format!("gain {}", i + 1))]
+                let signal = signal.removable(self.rows.len() > 1);
+                [
+                    signal,
+                    Port::param(PortKey::row(self.rows[i].id, 1), format!("gain {}", i + 1)),
+                ]
             })
             .collect()
     }
 
     fn output_ports(&self) -> Vec<Port> {
         vec![Port::new(
+            PortKey::Fixed(0),
             "out",
             PortType::Audio {
                 channels: self.channels,
@@ -95,9 +159,9 @@ impl Node for Mix {
     // A mix's gains are params, so the param half is where their lanes are
     // booked; the scaling itself is the audio half's.
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
-        for i in 0..self.inputs {
+        for i in 0..self.rows.len() {
             // Gain for input `i` corresponds to the parameter port at index `2 * i + 1`.
-            let port = 2 * i + 1;
+            let port = (2 * i + 1) as u8;
             if let Some(reg) = cx.input(port) {
                 cx.drive_audio(port, reg)?;
             }
@@ -138,10 +202,9 @@ impl Node for Mix {
                 // Associate each audio buffer with its corresponding gain lane.
                 lane: cx.lane((2 * port + 1) as u8),
                 gain: self
-                    .gains
+                    .rows
                     .get(port)
-                    .copied()
-                    .map(db_to_linear)
+                    .map(|row| db_to_linear(row.gain))
                     .unwrap_or(1.0),
             });
         }
@@ -172,20 +235,13 @@ impl Node for Mix {
         if port.is_multiple_of(2) {
             return false;
         }
-        // Grown here rather than at load: a patch saved before the gains
-        // existed has none, and every missing one is unity (0 dB).
-        self.gains.resize(self.inputs as usize, 0.0);
-        let Some(gain) = self.gains.get_mut(port as usize / 2) else {
+        let Some(row) = self.rows.get_mut(port as usize / 2) else {
             return false;
         };
-        fallback(ui, connected, cx.input(port), gain, |ui, gain| {
+        fallback(ui, connected, cx.input(port), &mut row.gain, |ui, gain| {
             ui.add(
-                egui::DragValue::new(gain)
+                super::widgets::bounded_drag(gain, Self::GAIN)
                     .speed(0.1)
-                    .range(-100.0..=20.0)
-                    // The range is for dragging. A wired gain is applied
-                    // unclamped, so that is how it is shown.
-                    .clamp_existing_to_range(false)
                     .fixed_decimals(decimals::DB)
                     .suffix(" dB"),
             )
@@ -193,30 +249,28 @@ impl Node for Mix {
         })
     }
 
-    /// Eight is the ceiling: past that a mix is a wall of sockets, and a second
-    /// Mix reads better than a taller one.
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
-        (self.inputs < 8).then_some("another input")
+        (self.rows.len() < Self::ROW_LIMIT).then_some("another input")
     }
 
-    #[cfg(feature = "ui")]
     fn add_input(&mut self) {
-        self.inputs += 1;
-        self.gains.resize(self.inputs as usize, 0.0);
+        if self.rows.len() >= Self::ROW_LIMIT {
+            return;
+        }
+        if let Some(id) = next_row(&mut self.next_row_id) {
+            self.rows.push(MixRow { id, gain: 0.0 });
+        }
     }
 
     /// One input is two sockets, and they go together: a signal with no gain
     /// beside it would leave every later gain a socket out of step.
-    #[cfg(feature = "ui")]
     fn remove_input(&mut self, port: u8) -> u8 {
         let index = port as usize / 2;
-        if self.inputs <= 1 || index >= self.inputs as usize {
+        if self.rows.len() <= 1 || index >= self.rows.len() {
             return 0;
         }
-        self.inputs -= 1;
-        self.gains.resize((self.inputs + 1) as usize, 0.0);
-        self.gains.remove(index);
+        self.rows.remove(index);
         2
     }
 }
@@ -231,14 +285,7 @@ impl Mix {
     /// the wrong thing. Taking an input off a Mix is how you get a gain, and the
     /// node says so on the row where it happens.
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, Mix)> {
-        vec![(
-            "Mix",
-            Mix {
-                channels: 2,
-                inputs: 2,
-                gains: vec![0.0, 0.0],
-            },
-        )]
+        vec![("Mix", Mix::new(2, [0.0, 0.0]))]
     }
 }
 

@@ -1,0 +1,15 @@
+{
+  "type_uuid": "6da99656-3f47-4a68-87a0-7eccdcf009e5",
+  "data_version": 1,
+  "data": {
+    "channels": [
+      0,
+      2
+    ],
+    "channel_mode": "Keep",
+    "controllers": [
+      64
+    ],
+    "controller_mode": "Drop"
+  }
+}

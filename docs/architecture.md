@@ -45,8 +45,8 @@ DAWへ公開するスロットと子プラグインのパラメーターの対�
 `AudioInstances` がグラフ側との境界で、グラフはどのインスタンスをいつ実行するかを決めます。
 
 `subhost-adapter` は `plugin-host` に依存し、探索処理やAudioGraph固有の設定は持ちません。
-保存状態の復元では、呼び出し側が渡す候補解決コールバックを使います。
-プラグインを見つけられない場合も、参照・状態・スロットの対応を保持します。
+単一の子stateの取得・適用を行い、成功・失敗を返します。
+保存文書、見つからない子の参照とstate、再試行方針は製品側が所有します。
 
 ### AudioGraphの製品実装
 
@@ -61,6 +61,13 @@ DAWへ公開するスロットと子プラグインのパラメーターの対�
 `audio-graph-plugin` はDAWへの公開、エディター、製品の容量上限、保存データを担当します。
 `nice-plug` と `nice-plug-egui` を使ってVST3/CLAPとして動作し、
 DAWの音声・イベント・transportをエンジンと子プラグインへ接続します。
+Documentが保存データの正本を持ちます。文書版とノード個別版を分け、種類の固定UUIDと配置ごとの個体UUIDを区別します。
+読込時に個体UUIDを文書内の短いNodeIdに対応付け、子の実行時には世代を持つInstanceIdを解決します。
+DelayラインのUUIDは複数の読み出しと書き込みの関係を表し、コンパイル時にバッファの添字を割り当てます。
+読めない文書は原文と診断を保持して編集・演奏を止めます。ユーザーが選んだ候補を文書全体として再検証し、受信世代と文書世代が一致した場合だけ採用します。
+
+Graphの接続には安定したPortKeyを使います。compile時にローカル番号へ解決し、
+既存のIR・register・bufferによる実行へ渡します。可変行のIDと採番値は保存されます。
 
 設定ファイル、探索フォルダー、ピン留め、カタログの保存先は `audio-graph-settings` が管理し、
 製品とCLIで共有します。カタログの作成・参照解決は `plugin-scan`、
@@ -130,14 +137,16 @@ cargo run -p host-cli -- <コマンド> <引数...>
 
 ホストの試験には [CLAP fixture](../crates/clap-test-plugin/README.md) と
 [VST3 fixture](../crates/vst3-test-plugin/README.md) を使います。
-別パッケージのcdylibを先に用意するため、workspaceをビルドしてからテストします。
+各クレートが必要なテスト用プラグインを `dev-dependencies` に指定しているため、
+リポジトリ直下で `cargo test` を実行するだけで、プラグインのビルドから試験まで行えます。
+[plugin-test-support](../crates/plugin-test-support/src/lib.rs) がテスト実行ファイルと同じディレクトリから
+動的ライブラリを探します。形式を拡張子で判定する試験では、専用の名前でコピーしてから読み込みます。
 
 ```sh
-cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test -p audio-graph-engine --locked
 ```
 
 最後の試験はUIを有効にしないエンジン構成の確認です。workspace全体ではfeatureが統合されるため、別途実行します。
-Linuxのウィンドウ試験にはXサーバーが必要で、CIでは `xvfb-run -a cargo test --workspace` を使います。
+Linuxのウィンドウ試験にはXサーバーが必要で、CIでは `xvfb-run -a cargo test --workspace --locked` を使います。
 任意のインストール済みプラグインを使う試験は [`.env.example`](../.env.example) の明示的なパス指定に従います。
