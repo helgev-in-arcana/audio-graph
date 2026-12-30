@@ -1327,6 +1327,7 @@ fn the_backend_drives_a_real_clap_module() {
     // --- the editor --------------------------------------------------------
 
     assert!(plugin.has_editor());
+    assert!(!plugin.editor_can_resize());
     #[cfg(windows)]
     {
         plugin.open_editor(std::ptr::null_mut()).expect("opens");
@@ -1351,6 +1352,7 @@ fn the_backend_drives_a_real_clap_module() {
 
         plugin.close_editor();
         assert!(!plugin.editor_is_open());
+        assert!(!plugin.editor_can_resize());
 
         // And again, to prove `gui.destroy` really released everything: a
         // plugin that had not would refuse the second `create`.

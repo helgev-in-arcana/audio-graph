@@ -156,6 +156,10 @@ impl ClapEditor {
         self.window.close_requested()
     }
 
+    pub(crate) fn can_resize(&self) -> bool {
+        unsafe { (*self.gui).can_resize }.is_some_and(|f| unsafe { f(self.plugin) })
+    }
+
     pub(crate) fn hide(&self) {
         if let Some(hide) = unsafe { (*self.gui).hide } {
             unsafe { hide(self.plugin) };
@@ -186,7 +190,7 @@ impl ClapEditor {
             return;
         }
         let ext = unsafe { &*self.gui };
-        if !ext.can_resize.is_some_and(|f| unsafe { f(self.plugin) }) {
+        if !self.can_resize() {
             // A fixed-size editor is told nothing; the window frame is the
             // user's to waste space in.
             self.last_reported = current;
@@ -229,12 +233,4 @@ unsafe fn plugin_size(plugin: *const clap_plugin, ext: &clap_plugin_gui) -> Opti
         return None;
     }
     (width > 0 && height > 0).then(|| Size::new(width as i32, height as i32))
-}
-
-/// Whether a plugin's editor can be resized by the user.
-///
-/// # Safety
-/// `plugin` and `gui` must belong to one live instance.
-pub(crate) unsafe fn can_resize(plugin: *const clap_plugin, gui: *const clap_plugin_gui) -> bool {
-    unsafe { (*gui).can_resize }.is_some_and(|f| unsafe { f(plugin) })
 }

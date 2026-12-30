@@ -299,9 +299,8 @@ impl ClapPlugin {
 
     /// Whether the open editor can be resized by the user.
     pub fn editor_can_resize(&self) -> bool {
-        !self.ext_gui.is_null()
-            && !self.instance.get().host.gui_destroyed()
-            && unsafe { crate::gui::can_resize(self.instance.get().plugin, self.ext_gui) }
+        !self.instance.get().host.gui_closed()
+            && self.editor.as_ref().is_some_and(ClapEditor::can_resize)
     }
 
     /// Open the plugin's own editor in a top-level window.
