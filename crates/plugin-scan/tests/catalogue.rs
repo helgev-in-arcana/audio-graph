@@ -171,6 +171,27 @@ fn module(path: &std::path::Path, format: plugin_host::Format, ids: &[&str]) -> 
     }
 }
 
+/// A duplicate cache record must not mask the first current entry for the requested format.
+#[test]
+fn refresh_prefers_the_first_matching_stamp_and_format() {
+    use plugin_host::Format;
+    let (dir, paths) = stand_ins("duplicate-stamps", &["one.clap"]);
+    let cache = dir.join("cache.json");
+    let mut stale = module(&paths[0], Format::Clap, &["stale"]);
+    stale.stamp.size += 1;
+    let expected = module(&paths[0], Format::Clap, &["current"]);
+    let data = serde_json::json!({"modules": [
+        module(&paths[0], Format::Vst3, &["wrong-format"]),
+        stale,
+        expected,
+        module(&paths[0], Format::Clap, &["later"])
+    ]});
+    std::fs::write(&cache, data.to_string()).unwrap();
+    let result = catalogue::refresh(std::slice::from_ref(&dir), Some(&cache));
+    assert_eq!(result, [expected]);
+    assert_eq!(catalogue::cached(&cache), result);
+}
+
 fn reference(format: plugin_host::Format, id: &str, hint: PathBuf) -> plugin_host::PluginRef {
     plugin_host::PluginRef {
         format,
