@@ -7,10 +7,7 @@ use crate::config::{LANES, SLOT_COUNT, SUB_HOST};
 use audio_graph_engine::{Ended, Engine, MAX_LIVE_NOTES};
 use nice_plug::midi::{Channel, Key, VoiceID};
 use nice_plug::prelude::*;
-use plugin_host::{
-    AudioConfig, Event, NoteEvent as ApiNote, ParamEvent, ProcessStatus as ApiStatus, Target,
-    TimeContext,
-};
+use plugin_host::{AudioConfig, Event, NoteEvent as ApiNote, ParamEvent, Target, TimeContext};
 use subhost_adapter::{InstanceEventSink, SlotSchedule, SubHost};
 
 use crate::host_context::WrapperHostContext;
@@ -556,26 +553,13 @@ impl Wrapper {
         self.shared
             .report_sockets(self.engine.publication(), self.engine.registers());
 
-        let status = if self.engine.has_audio() {
-            ApiStatus::Continue
-        } else {
-            // Nothing is drawn between the input and the output, so nothing
-            // comes out. The wrapper used to pass audio through here — and to
-            // run a lone sub-plugin straight through — but an audible route the
-            // canvas does not show is a route the user cannot edit, so the only
-            // routing left is the one in the graph. `Graph::default_patch`
-            // draws the through-connection a new instance starts with.
-            for ch in 0..channels as usize {
-                buffer.as_slice()[ch][..frame_len].fill(0.0);
+        let has_audio = self.engine.has_audio();
+        if !has_audio {
+            // A disconnected graph must not expose the DAW's in-place input.
+            for channel in buffer.as_slice() {
+                channel[..frame_len].fill(0.0);
             }
-            settle_notes(
-                &mut self.engine,
-                &self.out_events,
-                &mut self.ended_notes,
-                context,
-            );
-            return ProcessStatus::Normal;
-        };
+        }
 
         // After the audio half, because that is where a note is handed to a
         // sub-plugin and where the sub-plugin's answer comes back.
@@ -586,12 +570,7 @@ impl Wrapper {
             context,
         );
 
-        if status == ApiStatus::Error {
-            // Silence rather than noise, and rather than a bypass nothing on
-            // the canvas asked for.
-            for ch in 0..channels as usize {
-                buffer.as_slice()[ch][..frame_len].fill(0.0);
-            }
+        if !has_audio {
             return ProcessStatus::Normal;
         }
 
@@ -605,12 +584,8 @@ impl Wrapper {
             out[..frame_len].fill(0.0);
         }
 
-        match status {
-            // The sub-plugin may have a tail we cannot measure, and an
-            // instrument keeps sounding after its input stops.
-            ApiStatus::Silent => ProcessStatus::Normal,
-            _ => ProcessStatus::KeepAlive,
-        }
+        // A child can have an unknown tail or a voice sustained past note-off.
+        ProcessStatus::KeepAlive
     }
 }
 
