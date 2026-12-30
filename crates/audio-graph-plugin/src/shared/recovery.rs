@@ -1,10 +1,7 @@
-use super::{Document, DocumentState, ErrorSource, Notifications, Patch, Shared};
+use super::{Document, DocumentState, ErrorSource, Patch, Shared};
 use crate::{NodeDecision, Recovery, write_new_file};
 use audio_graph_engine::NodeId;
-use std::{
-    path::Path,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{path::Path, sync::Arc};
 
 const CHANGED: &str = "The document has changed. Review the current document and try again.";
 
@@ -55,7 +52,6 @@ impl Shared {
             return Err("Recovery requires the owner thread".into());
         }
         let json = document.encode()?;
-        let settings = document.settings();
         let has_children = document.children().next().is_some();
         {
             let mut patch = self.patch();
@@ -71,15 +67,8 @@ impl Shared {
             // A retained patch has no native children. Publish the new cache
             // before any reentrant native call can ask the host to save it.
             self.params.state.commit_recovery(*receipt, json)?;
-            self.quantum.store(settings.sub_block, Ordering::Relaxed);
-            self.resolution
-                .store(settings.param_resolution, Ordering::Relaxed);
-            *patch = Patch {
-                content: DocumentState::Editable(document),
-                document: next,
-                compile_error: None,
-                notifications: Notifications::default(),
-            };
+            self.sync_settings(&document);
+            *patch = Patch::new(next, DocumentState::Editable(document));
         }
         self.request_reset();
         self.changed();

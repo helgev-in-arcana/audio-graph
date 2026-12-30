@@ -130,6 +130,19 @@ pub struct Patch {
 }
 
 impl Patch {
+    fn new(document: u64, content: DocumentState) -> Self {
+        let mut notifications = Notifications::default();
+        if let DocumentState::Retained { recovery, .. } = &content {
+            notifications.report(ErrorSource::State, recovery.reason());
+        }
+        Self {
+            content,
+            document,
+            compile_error: None,
+            notifications,
+        }
+    }
+
     pub fn graph(&self) -> Option<&Graph> {
         self.content.editable().map(Document::graph)
     }
@@ -308,12 +321,7 @@ impl Shared {
                 graph_params: Vec::new(),
                 rebind_required: false,
             })),
-            patch: Mutex::new(Patch {
-                content: DocumentState::Editable(Document::new()),
-                document: 0,
-                compile_error: None,
-                notifications: Notifications::default(),
-            }),
+            patch: Mutex::new(Patch::new(0, DocumentState::Editable(Document::new()))),
             patch_owner: AtomicU64::new(0),
             audio: Mutex::new(AudioState {
                 document: 0,
@@ -1590,13 +1598,28 @@ impl Shared {
     }
 
     pub fn restore_error(&self) -> Option<String> {
-        match &self.patch().content {
-            DocumentState::Retained { recovery, .. } => Some(recovery.reason().to_owned()),
-            _ => None,
-        }
+        self.patch().restore_error().map(str::to_owned)
     }
 
     pub(crate) fn restore_document(&self, document: Document) {
+        self.replace_patch(|| DocumentState::Editable(document));
+    }
+
+    pub(crate) fn retain_state(&self, json: &str, error: String, receipt: u64) {
+        self.replace_patch(|| DocumentState::Retained {
+            recovery: Arc::new(crate::Recovery::graph(json.as_bytes(), error)),
+            receipt,
+        });
+    }
+
+    fn sync_settings(&self, document: &Document) {
+        let settings = document.settings();
+        self.quantum.store(settings.sub_block, Ordering::Relaxed);
+        self.resolution
+            .store(settings.param_resolution, Ordering::Relaxed);
+    }
+
+    fn replace_patch(&self, prepare: impl FnOnce() -> DocumentState) {
         self.suspend();
         // An old block must finish before the reset is armed, or it could
         // consume the request and refill delay history for the next patch.
@@ -1606,47 +1629,16 @@ impl Shared {
             let MainState { host, children, .. } = &mut *main;
             children.clear(host);
         }
-        let settings = document.settings();
-        self.quantum.store(settings.sub_block, Ordering::Relaxed);
-        self.resolution
-            .store(settings.param_resolution, Ordering::Relaxed);
-        let mut patch = self.patch();
-        let epoch = patch
-            .document
-            .checked_add(1)
-            .expect("document epoch exhausted");
-        *patch = Patch {
-            content: DocumentState::Editable(document),
-            document: epoch,
-            compile_error: None,
-            notifications: Notifications::default(),
-        };
-        drop(patch);
-        self.changed();
-    }
-
-    pub(crate) fn retain_state(&self, json: &str, error: String, receipt: u64) {
-        self.suspend();
-        self.request_reset();
-        {
-            let mut main = self.main();
-            let MainState { host, children, .. } = &mut *main;
-            children.clear(host);
+        let content = prepare();
+        if let Some(document) = content.editable() {
+            self.sync_settings(document);
         }
-        let mut notifications = Notifications::default();
-        notifications.report(ErrorSource::State, &error);
-        let recovery = Arc::new(crate::Recovery::graph(json.as_bytes(), error));
         let mut patch = self.patch();
         let epoch = patch
             .document
             .checked_add(1)
             .expect("document epoch exhausted");
-        *patch = Patch {
-            content: DocumentState::Retained { recovery, receipt },
-            document: epoch,
-            compile_error: None,
-            notifications,
-        };
+        *patch = Patch::new(epoch, content);
         drop(patch);
         self.changed();
     }
