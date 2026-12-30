@@ -541,9 +541,6 @@ impl Pool {
 pub(crate) struct AudioCx<'a> {
     graph: &'a Graph<'a>,
     lines: &'a [Line],
-    /// The nodes the program runs, in order. A link is a read only when the
-    /// node at its far end is one of these.
-    order: &'a [NodeId],
     lanes: &'a [((NodeId, u8), u16)],
     /// Latch index → the node that took it out, as the param pass left it.
     latches: &'a [NodeId],
@@ -589,7 +586,6 @@ impl<'a> AudioCx<'a> {
     pub(super) fn new(
         graph: &'a Graph<'a>,
         lines: &'a [Line],
-        order: &'a [NodeId],
         lanes: &'a [((NodeId, u8), u16)],
         latches: &'a [NodeId],
         notes: &'a Notes,
@@ -597,7 +593,6 @@ impl<'a> AudioCx<'a> {
         AudioCx {
             graph,
             lines,
-            order,
             lanes,
             latches,
             id: NodeId::MAX,
@@ -650,12 +645,7 @@ impl<'a> AudioCx<'a> {
             self.source_widths.push(channels);
             self.sources.push(source);
         }
-        self.readers = self
-            .graph
-            .links
-            .iter()
-            .filter(|l| l.from == id && self.runs(l.to))
-            .count();
+        self.readers = self.graph.links.iter().filter(|l| l.from == id).count();
         self.out_width = match node.outputs.first().map(|p| p.ty) {
             Some(PortType::Audio { channels }) => channels,
             _ => 0,
@@ -758,16 +748,6 @@ impl<'a> AudioCx<'a> {
         Ok(Some((out, late)))
     }
 
-    /// Whether `node` is one of the nodes this program runs.
-    ///
-    /// Every question of the form "does anything read this?" goes through
-    /// here. A node that reaches no output is not compiled and so never reads
-    /// what is wired to it: its buffer would be held for a read that never
-    /// comes, and its bus handed over for nobody to collect.
-    fn runs(&self, node: NodeId) -> bool {
-        self.order.contains(&node)
-    }
-
     /// How many of the links leaving this node are read by a node that runs.
     pub fn readers(&self) -> usize {
         self.readers
@@ -775,11 +755,7 @@ impl<'a> AudioCx<'a> {
 
     /// The same count for one particular output socket.
     pub fn readers_of(&self, port: u8) -> usize {
-        self.graph
-            .links
-            .iter()
-            .filter(|l| l.from == self.id && l.from_port == port && self.runs(l.to))
-            .count()
+        self.graph.readers_of(self.id, port)
     }
 
     /// One past the highest output socket anything reads, or 0 if nothing does.
@@ -787,7 +763,7 @@ impl<'a> AudioCx<'a> {
         self.graph
             .links
             .iter()
-            .filter(|l| l.from == self.id && self.runs(l.to))
+            .filter(|l| l.from == self.id)
             .map(|l| l.from_port as usize + 1)
             .max()
             .unwrap_or(0)

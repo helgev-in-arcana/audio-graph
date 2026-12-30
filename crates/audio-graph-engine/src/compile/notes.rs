@@ -162,11 +162,7 @@ impl Notes {
 }
 
 /// Walk the order and lay out the note half.
-pub(super) fn compile_notes(
-    graph: &Graph,
-    order: &[NodeId],
-    plan: &[PlannedStage],
-) -> Result<Notes, CompileError> {
+pub(super) fn compile_notes(graph: &Graph, plan: &[PlannedStage]) -> Result<Notes, CompileError> {
     let mut notes = Notes {
         ops: Vec::new(),
         custom_notes: Vec::new(),
@@ -183,7 +179,7 @@ pub(super) fn compile_notes(
 
     for (index, stage) in plan.iter().enumerate() {
         for node in &stage.nodes {
-            route(graph, order, &mut notes, node)?;
+            route(graph, &mut notes, node)?;
         }
         notes.stages.resize(notes.ops.len(), index);
     }
@@ -263,12 +259,7 @@ pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId,
 /// Core routing shares filters, merges and generators; custom processors bind
 /// their own output through `NoteCx`. Topological order guarantees the buffer
 /// feeding a socket is bound before anything reads it.
-fn route(
-    graph: &Graph,
-    order: &[NodeId],
-    notes: &mut Notes,
-    node: &ResolvedNode<'_>,
-) -> Result<(), CompileError> {
+fn route(graph: &Graph, notes: &mut Notes, node: &ResolvedNode<'_>) -> Result<(), CompileError> {
     let id = node.id;
     let kind = node.kind;
     if let Some(bus) = kind.note_source() {
@@ -292,7 +283,7 @@ fn route(
         // per destination and a patch usually leaves some of them empty;
         // filling those would spend the pool on streams no plugin will ever be
         // handed.
-        if readers_of(graph, order, id, port) == 0 {
+        if graph.readers_of(id, port) == 0 {
             continue;
         }
 
@@ -461,15 +452,6 @@ fn route(
     Ok(())
 }
 
-/// How many links leave `(node, port)` for a node the program actually runs.
-fn readers_of(graph: &Graph, order: &[NodeId], node: NodeId, port: u8) -> usize {
-    graph
-        .links
-        .iter()
-        .filter(|l| l.from == node && l.from_port == port && order.contains(&l.to))
-        .count()
-}
-
 fn alloc_buf(notes: &mut Notes, stream: NoteStream) -> Result<NoteBuf, CompileError> {
     if usize::from(notes.bufs) >= MAX_NOTE_BUFS {
         return Err(CompileError::TooLarge {
@@ -597,7 +579,7 @@ mod tests {
             chunking: Chunking::WholeBlock,
             nodes: vec![resolved.node(source).unwrap()],
         }];
-        let mut notes = compile_notes(&resolved, &[source], &plan).unwrap();
+        let mut notes = compile_notes(&resolved, &plan).unwrap();
         let mut cx = NoteCx {
             graph: &resolved,
             notes: &mut notes,

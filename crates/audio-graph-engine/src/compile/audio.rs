@@ -44,7 +44,6 @@ pub(super) struct Audio {
 /// audio line numbering.
 pub(super) fn compile_audio(
     graph: &Graph,
-    order: &[NodeId],
     plan: &[PlannedStage],
     lines: &[Line],
     audio_lanes: &[((NodeId, u8), u16)],
@@ -55,7 +54,7 @@ pub(super) fn compile_audio(
     // frees a buffer as soon as its last reader is compiled, so the order ops
     // are emitted in has to be the order they will run in. See
     // [`AudioCx::close_stage`].
-    let mut cx = AudioCx::new(graph, lines, order, audio_lanes, latches, notes);
+    let mut cx = AudioCx::new(graph, lines, audio_lanes, latches, notes);
     for stage in plan {
         for node in &stage.nodes {
             cx.begin(node);

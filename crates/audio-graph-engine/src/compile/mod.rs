@@ -113,8 +113,8 @@ impl std::error::Error for CompileError {}
 /// Compiles a [`Graph`] into an execution [`Program`] for a host with `slot_count` automation slots.
 pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileError> {
     let slot_count = env.slot_count;
-    let resolved = ResolvedGraph::new(graph, env)?;
-    let graph = &resolved;
+    let mut resolved = ResolvedGraph::new(graph, env)?;
+    let graph = &mut resolved;
     let mut order: Vec<NodeId> = Vec::new();
     let mut mark = vec![Mark::New; graph.nodes.len()];
 
@@ -138,6 +138,10 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
         visit(graph, root, &mut mark, &mut order)?;
     }
 
+    // A dead branch never consumes its source. Counting its links as
+    // readers would pin buffers and activate otherwise unused plugin buses.
+    graph.links.retain(|link| order.contains(&link.to));
+
     // Where the graph has to be cut, and what each piece runs at. All three
     // passes below cut their ops the same way, so that a stage is one
     // contiguous run of each list.
@@ -145,7 +149,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
 
     // Notes first: both halves below need to be able to name a note buffer,
     // and which buffer leaves which socket is pure topology.
-    let mut notes = notes::compile_notes(graph, &order, &plan)?;
+    let mut notes = notes::compile_notes(graph, &plan)?;
 
     let mut cx = ParamCx::new(graph, &lines, slot_count, &notes);
     for stage in &plan {
@@ -162,7 +166,6 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
 
     let audio = audio::compile_audio(
         graph,
-        &order,
         &plan,
         &lines,
         &param.audio_lanes,

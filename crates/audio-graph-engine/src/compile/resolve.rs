@@ -187,6 +187,13 @@ impl<'a> ResolvedGraph<'a> {
             .1
     }
 
+    pub fn readers_of(&self, node: NodeId, port: u8) -> usize {
+        self.links
+            .iter()
+            .filter(|link| link.from == node && link.from_port == port)
+            .count()
+    }
+
     pub fn source_of(&self, node: NodeId, port: u8) -> Option<(NodeId, u8)> {
         self.links
             .iter()
