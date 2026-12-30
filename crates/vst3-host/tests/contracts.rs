@@ -192,6 +192,36 @@ fn input_overflow_preserves_pending_main_edits() {
     assert_eq!(output, [0.5; 8]);
 }
 
+/// A stereo effect can still read its declared stereo bus when the caller wires no input.
+#[test]
+fn inactive_inputs_supply_silence_across_block_sizes() {
+    use plugin_host_api::{
+        AudioBuffers, BufferLayout, EventSink, ProcessStatus, SubPluginProcessor, TimeContext,
+    };
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin
+        .activate(AudioConfig {
+            input_channels: 0,
+            max_block_size: 64,
+            ..AudioConfig::default()
+        })
+        .unwrap();
+    let mut sink = EventSink::with_capacity(8);
+    for frames in [64, 1, 23] {
+        let mut output = vec![9.0; 2 * frames as usize];
+        let mut buffers = AudioBuffers::new(&[], &mut output, 0, 2, frames, BufferLayout::Planar);
+        assert_eq!(
+            processor.process(&mut buffers, &[], &TimeContext::default(), &mut sink),
+            ProcessStatus::Continue
+        );
+        assert!(output.iter().all(|&sample| sample == 0.0));
+    }
+}
+
 /// Refused widths and missing buses cannot yield a processor for a different configuration.
 #[test]
 fn activation_requires_the_actual_requested_bus_layout() {

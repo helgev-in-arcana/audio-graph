@@ -7,7 +7,7 @@
 //!   -> createInstance(IEditController) -> initialize(host)
 //!   -> setComponentHandler -> connect(IConnectionPoint pair)
 //!   -> component.getState -> controller.setComponentState
-//!   -> setBusArrangements -> activateBus -> setupProcessing
+//!   -> setBusArrangements -> setupProcessing -> activateBus
 //!   -> setActive(true) -> setProcessing(true) -> process...
 //! ```
 //!
@@ -389,7 +389,10 @@ impl Vst3Plugin {
 
         let buses = |media: i32, dir: i32| -> Result<Vec<plugin_host_api::BusInfo>> {
             let count = unsafe { self.instance.get().component.getBusCount(media, dir) };
-            (0..count.max(0))
+            if count < 0 {
+                return Err(HostError::InvalidState("negative bus count".into()));
+            }
+            (0..count)
                 .map(|index| {
                     let mut info: vst3::Steinberg::Vst::BusInfo = unsafe { std::mem::zeroed() };
                     if unsafe {
@@ -403,7 +406,9 @@ impl Vst3Plugin {
                     }
                     Ok(plugin_host_api::BusInfo {
                         name: crate::util::from_char16(&info.name),
-                        channels: info.channelCount.max(0) as u16,
+                        channels: u16::try_from(info.channelCount).map_err(|_| {
+                            HostError::UnsupportedBusConfig("invalid bus width".into())
+                        })?,
                         is_aux: info.busType == BusTypes_::kAux as i32,
                     })
                 })
@@ -815,28 +820,7 @@ impl SubPluginMain for Vst3Plugin {
             return Err(HostError::InvalidState("plugin is already active".into()));
         }
 
-        let declared = setup_buses(
-            &self.instance.get().component,
-            &self.instance.get().processor,
-            &config,
-        )?;
-        self.io = self.read_io_layout()?;
-
-        let mut setup = ProcessSetup {
-            processMode: if config.offline {
-                vst3::Steinberg::Vst::ProcessModes_::kOffline as i32
-            } else {
-                vst3::Steinberg::Vst::ProcessModes_::kRealtime as i32
-            },
-            symbolicSampleSize: vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32 as i32,
-            maxSamplesPerBlock: config.max_block_size as i32,
-            sampleRate: config.sample_rate,
-        };
-        check(
-            unsafe { self.instance.get().processor.setupProcessing(&mut setup) },
-            "IAudioProcessor::setupProcessing",
-        )?;
-
+        let declared = setup_buses(self, &config)?;
         check(
             unsafe { self.instance.get().component.setActive(1) },
             "IComponent::setActive(true)",
@@ -987,10 +971,6 @@ pub struct Vst3Processor {
     input_events: ComWrapper<EventList>,
     output_events: ComWrapper<EventList>,
 
-    /// Channel pointer arrays rebuilt each block from the caller's flat
-    /// buffers. Sized once, never grown.
-    input_ptrs: Vec<*mut f32>,
-    output_ptrs: Vec<*mut f32>,
     buses: DeclaredBuses,
 
     /// Plain→normalised conversion captured at activate.
@@ -1030,8 +1010,6 @@ impl Vst3Processor {
             output_changes: ParameterChanges::new(MAX_PARAM_QUEUES, MAX_POINTS_PER_PARAM),
             input_events: EventList::new(config.max_input_events as usize),
             output_events: EventList::new(MAX_EVENTS_PER_BLOCK),
-            input_ptrs: vec![std::ptr::null_mut(); config.total_input_channels() as usize],
-            output_ptrs: vec![std::ptr::null_mut(); config.total_output_channels() as usize],
             buses: declared,
             param_map,
             midi_map,
@@ -1102,32 +1080,17 @@ impl SubPluginProcessor for Vst3Processor {
             pending.clear();
         }
         drop(pending);
-        // Channel pointers into the caller's flat planar storage.
-        let frame_len = frames as usize;
-        let input_raw = buffers.raw_input().as_ptr();
-        for (channel, slot) in self.input_ptrs.iter_mut().enumerate() {
-            // Cast away const: VST3 declares input buffers mutable but the
-            // contract forbids writing them.
-            *slot = unsafe { input_raw.add(channel * frame_len) as *mut f32 };
-        }
-        let output_raw = buffers.raw_output_mut().as_mut_ptr();
-        for (channel, slot) in self.output_ptrs.iter_mut().enumerate() {
-            *slot = unsafe { output_raw.add(channel * frame_len) };
-        }
-
-        for (buses, channels) in [
-            (&mut self.buses.inputs, &mut self.input_ptrs),
-            (&mut self.buses.outputs, &mut self.output_ptrs),
-        ] {
-            let mut at = 0;
-            for bus in buses {
-                bus.silenceFlags = 0;
-                if bus.numChannels > 0 {
-                    bus.__field0.channelBuffers32 = channels[at..].as_mut_ptr();
-                    at += bus.numChannels as usize;
-                }
-            }
-        }
+        // VST3 uses mutable pointers even for read-only input samples.
+        self.buses.inputs.bind(
+            buffers.raw_input().as_ptr().cast_mut(),
+            frames as usize,
+            true,
+        );
+        self.buses.outputs.bind(
+            buffers.raw_output_mut().as_mut_ptr(),
+            frames as usize,
+            false,
+        );
         let mut process_context = vst_events::to_process_context(context, self.config.sample_rate);
 
         let mut data = ProcessData {
@@ -1138,10 +1101,10 @@ impl SubPluginProcessor for Vst3Processor {
             },
             symbolicSampleSize: vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
-            numInputs: self.buses.inputs.len() as i32,
-            numOutputs: self.buses.outputs.len() as i32,
-            inputs: self.buses.inputs.as_mut_ptr(),
-            outputs: self.buses.outputs.as_mut_ptr(),
+            numInputs: self.buses.inputs.descriptors.len() as i32,
+            numOutputs: self.buses.outputs.descriptors.len() as i32,
+            inputs: self.buses.inputs.descriptors.as_mut_ptr(),
+            outputs: self.buses.outputs.descriptors.as_mut_ptr(),
             inputParameterChanges: com_ref_ptr::<_, IParameterChanges>(&self.input_changes),
             outputParameterChanges: com_ref_ptr::<_, IParameterChanges>(&self.output_changes),
             inputEvents: com_ref_ptr::<_, IEventList>(&self.input_events),
@@ -1192,29 +1155,89 @@ impl SubPluginProcessor for Vst3Processor {
     }
 }
 
-/// A descriptor for one declared bus, with no buffer attached yet.
-fn empty_bus(channels: usize) -> AudioBusBuffers {
-    AudioBusBuffers {
-        numChannels: channels as i32,
-        silenceFlags: 0,
-        __field0: vst3::Steinberg::Vst::AudioBusBuffers__type0 {
-            channelBuffers32: std::ptr::null_mut(),
-        },
+/// Bus indices and widths cover the entire negotiated layout. Only the
+/// connected prefix consumes channels in the caller's planar buffer.
+struct BusBuffers {
+    descriptors: Vec<AudioBusBuffers>,
+    pointers: Vec<*mut f32>,
+    wired_channels: usize,
+    scratch: Vec<f32>,
+}
+
+impl BusBuffers {
+    fn new(
+        widths: impl Iterator<Item = u16>,
+        wired_channels: u32,
+        max_frames: u32,
+    ) -> Result<Self> {
+        let wired_channels = wired_channels as usize;
+        let mut channels = 0usize;
+        let mut descriptors = Vec::new();
+        for width in widths {
+            if u32::from(width) > SpeakerArrangement::BITS {
+                return Err(HostError::UnsupportedBusConfig(
+                    "bus exceeds VST3 speaker mask".into(),
+                ));
+            }
+            channels = channels
+                .checked_add(usize::from(width))
+                .ok_or_else(|| HostError::UnsupportedBusConfig("too many audio channels".into()))?;
+            descriptors.push(AudioBusBuffers {
+                numChannels: i32::from(width),
+                silenceFlags: 0,
+                __field0: vst3::Steinberg::Vst::AudioBusBuffers__type0 {
+                    channelBuffers32: std::ptr::null_mut(),
+                },
+            });
+        }
+        // Inactive buses still require channel arrays. Supply real, disjoint
+        // samples for plugins that dereference even inactive channels.
+        let samples = channels
+            .checked_sub(wired_channels)
+            .and_then(|count| count.checked_mul(max_frames as usize))
+            .ok_or_else(|| {
+                HostError::UnsupportedBusConfig("invalid inactive bus dimensions".into())
+            })?;
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(samples).map_err(|_| {
+            HostError::UnsupportedBusConfig("inactive bus storage too large".into())
+        })?;
+        scratch.resize(samples, 0.0);
+        Ok(Self {
+            descriptors,
+            pointers: vec![std::ptr::null_mut(); channels],
+            wired_channels,
+            scratch,
+        })
+    }
+
+    fn bind(&mut self, caller: *mut f32, frames: usize, input: bool) {
+        let (wired, unused) = self.pointers.split_at_mut(self.wired_channels);
+        for (channels, base) in [(wired, caller), (unused, self.scratch.as_mut_ptr())] {
+            for (i, pointer) in channels.iter_mut().enumerate() {
+                *pointer = base.wrapping_add(i * frames);
+            }
+        }
+        let mut at = 0;
+        for bus in &mut self.descriptors {
+            let width = bus.numChannels as usize;
+            bus.silenceFlags = if input && at >= self.wired_channels && width > 0 {
+                u64::MAX >> (u64::BITS as usize - width)
+            } else {
+                0
+            };
+            bus.__field0.channelBuffers32 = self.pointers[at..at + width].as_mut_ptr();
+            at += width;
+        }
     }
 }
 
-/// Every bus of a plugin, in declaration order, after negotiation.
 struct DeclaredBuses {
-    inputs: Vec<AudioBusBuffers>,
-    outputs: Vec<AudioBusBuffers>,
+    inputs: BusBuffers,
+    outputs: BusBuffers,
 }
 
-/// Negotiate bus arrangements and activate the buses we intend to use.
-fn setup_buses(
-    component: &ComPtr<IComponent>,
-    processor: &ComPtr<IAudioProcessor>,
-    config: &AudioConfig,
-) -> Result<DeclaredBuses> {
+fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<DeclaredBuses> {
     use vst3::Steinberg::Vst::{BusDirections_, MediaTypes_, SpeakerArr};
 
     let arrangements =
@@ -1236,6 +1259,8 @@ fn setup_buses(
                 })
                 .collect()
         };
+    let component = &plugin.instance.get().component;
+    let processor = &plugin.instance.get().processor;
     let mut inputs = arrangements(config.input_channels, config.aux_inputs)?;
     let mut outputs = arrangements(config.output_channels, config.aux_outputs)?;
     // Native negotiation is advisory; the resulting buses are the authority even on success.
@@ -1248,48 +1273,68 @@ fn setup_buses(
         );
     }
 
-    let mut declared = DeclaredBuses {
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-    };
-    for (dir, wanted, buses) in [
-        (BusDirections_::kInput as i32, &inputs, &mut declared.inputs),
-        (
-            BusDirections_::kOutput as i32,
-            &outputs,
-            &mut declared.outputs,
-        ),
-    ] {
-        let count = unsafe { component.getBusCount(MediaTypes_::kAudio as i32, dir) };
-        if count < 0 || (count as usize) < wanted.len() {
-            return Err(HostError::UnsupportedBusConfig(
-                "requested audio buses are missing".into(),
-            ));
-        }
-        for index in 0..count {
-            let arrangement = wanted.get(index as usize);
-            let channels = if let Some(&wanted) = arrangement {
+    let io = plugin.read_io_layout()?;
+    let prepare =
+        |dir, wanted: &[SpeakerArrangement], buses: &[plugin_host_api::BusInfo], channels: u32| {
+            if buses.len() < wanted.len() {
+                return Err(HostError::UnsupportedBusConfig(
+                    "requested audio buses are missing".into(),
+                ));
+            }
+            let mut wired_channels = 0;
+            for (index, (&expected, bus)) in wanted.iter().zip(buses).enumerate() {
                 let mut actual = 0;
-                let mut info = unsafe { std::mem::zeroed() };
-                if unsafe { processor.getBusArrangement(dir, index, &mut actual) } != kResultOk
-                    || unsafe {
-                        component.getBusInfo(MediaTypes_::kAudio as i32, dir, index, &mut info)
-                    } != kResultOk
-                    || actual != wanted
-                    || info.channelCount != channel_count(wanted) as i32
+                if unsafe { processor.getBusArrangement(dir, index as i32, &mut actual) }
+                    != kResultOk
+                    || actual != expected
+                    || actual.count_ones() != u32::from(bus.channels)
                 {
                     return Err(HostError::UnsupportedBusConfig(format!(
                         "audio bus {dir}:{index} differs from its requested arrangement"
                     )));
                 }
-                channel_count(actual)
-            } else {
-                0
-            };
-            buses.push(empty_bus(channels));
-        }
-    }
-    // Validate both directions before changing which buses are active.
+                wired_channels += u32::from(bus.channels);
+            }
+            if wired_channels != channels {
+                return Err(HostError::UnsupportedBusConfig(
+                    "connected bus width mismatch".into(),
+                ));
+            }
+            BusBuffers::new(
+                buses.iter().map(|bus| bus.channels),
+                channels,
+                config.max_block_size,
+            )
+        };
+    let declared = DeclaredBuses {
+        inputs: prepare(
+            BusDirections_::kInput as i32,
+            &inputs,
+            &io.inputs,
+            config.total_input_channels(),
+        )?,
+        outputs: prepare(
+            BusDirections_::kOutput as i32,
+            &outputs,
+            &io.outputs,
+            config.total_output_channels(),
+        )?,
+    };
+    let mut setup = ProcessSetup {
+        processMode: if config.offline {
+            vst3::Steinberg::Vst::ProcessModes_::kOffline as i32
+        } else {
+            vst3::Steinberg::Vst::ProcessModes_::kRealtime as i32
+        },
+        symbolicSampleSize: vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32 as i32,
+        maxSamplesPerBlock: config.max_block_size as i32,
+        sampleRate: config.sample_rate,
+    };
+    check(
+        unsafe { processor.setupProcessing(&mut setup) },
+        "IAudioProcessor::setupProcessing",
+    )?;
+
     for (media, dir, active) in [
         (MediaTypes_::kAudio, BusDirections_::kInput, inputs.len()),
         (MediaTypes_::kAudio, BusDirections_::kOutput, outputs.len()),
@@ -1311,12 +1356,8 @@ fn setup_buses(
             )?;
         }
     }
+    plugin.io = io;
     Ok(declared)
-}
-
-/// How many channels a speaker arrangement's bits stand for.
-fn channel_count(arrangement: SpeakerArrangement) -> usize {
-    arrangement.count_ones() as usize
 }
 
 /// Read the controller's parameter list into the core's plain-valued model.
@@ -1410,5 +1451,61 @@ fn check(result: i32, context: &str) -> Result<()> {
             context: context.to_string(),
             code: result,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inactive channels have their own storage and do not widen the caller's buffer.
+    #[test]
+    fn inactive_buses_keep_their_indices_and_channel_widths() {
+        let mut buses = BusBuffers::new([2, 1, 2].into_iter(), 2, 8).unwrap();
+        let mut caller = [1.0; 16];
+        for frames in [8, 3] {
+            buses.bind(caller.as_mut_ptr(), frames, true);
+            let [main, mono, stereo] = buses.descriptors.as_slice() else {
+                panic!()
+            };
+            assert_eq!(
+                [main.numChannels, mono.numChannels, stereo.numChannels],
+                [2, 1, 2]
+            );
+            assert_eq!(
+                [main.silenceFlags, mono.silenceFlags, stereo.silenceFlags],
+                [0, 1, 3]
+            );
+            let pointers = buses.pointers.as_mut_ptr();
+            for (bus, at) in [(main, 0), (mono, 2), (stereo, 3)] {
+                assert_eq!(
+                    unsafe { bus.__field0.channelBuffers32 },
+                    pointers.wrapping_add(at)
+                );
+            }
+            let input = caller.as_mut_ptr();
+            let scratch = buses.scratch.as_mut_ptr();
+            assert_eq!(
+                buses.pointers,
+                [
+                    input,
+                    input.wrapping_add(frames),
+                    scratch,
+                    scratch.wrapping_add(frames),
+                    scratch.wrapping_add(frames * 2)
+                ]
+            );
+        }
+        buses.bind(caller.as_mut_ptr(), 2, false);
+        assert!(buses.descriptors.iter().all(|bus| bus.silenceFlags == 0));
+    }
+
+    /// An invalid speaker mask cannot turn into an unbounded scratch allocation.
+    #[test]
+    fn inactive_widths_must_fit_a_speaker_arrangement() {
+        assert!(BusBuffers::new([65].into_iter(), 0, 8).is_err());
+        let mut buses = BusBuffers::new([64].into_iter(), 0, 8).unwrap();
+        buses.bind(std::ptr::null_mut(), 8, true);
+        assert_eq!(buses.descriptors[0].silenceFlags, u64::MAX);
     }
 }
