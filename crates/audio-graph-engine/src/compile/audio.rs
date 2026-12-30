@@ -8,7 +8,7 @@
 //! runs.
 
 use super::resolve::ResolvedGraph as Graph;
-use crate::compile::stages::Plan;
+use crate::compile::stages::PlannedStage;
 use crate::graph::NodeId;
 use crate::ir::{AudioOp, CustomAudio, RingOwner, Span};
 use subhost_adapter::InstanceIo;
@@ -45,7 +45,7 @@ pub(super) struct Audio {
 pub(super) fn compile_audio(
     graph: &Graph,
     order: &[NodeId],
-    plan: &Plan,
+    plan: &[PlannedStage],
     lines: &[Line],
     audio_lanes: &[((NodeId, u8), u16)],
     latches: &[NodeId],
@@ -56,12 +56,8 @@ pub(super) fn compile_audio(
     // are emitted in has to be the order they will run in. See
     // [`AudioCx::close_stage`].
     let mut cx = AudioCx::new(graph, lines, order, audio_lanes, latches, notes);
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
+    for stage in plan {
+        for node in &stage.nodes {
             cx.begin(node);
             node.kind.compile_audio(&mut cx)?;
         }

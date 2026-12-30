@@ -893,8 +893,7 @@ impl<'a> AudioCx<'a> {
     /// Ends the run of ops that share a granularity, and any writes it held
     /// back. See [`Stage`].
     ///
-    /// The compiler walks the order once per stage rather than emitting
-    /// everything and sorting afterwards, because the buffer pool hands a
+    /// The compiler emits operations in stage order because the pool hands a
     /// buffer out again the moment its last reader has been *compiled*.
     /// Emitting in an order the audio thread will not follow lets a buffer be
     /// reused while something still to run is holding it, which reads as a

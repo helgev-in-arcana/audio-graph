@@ -148,23 +148,18 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     let mut notes = notes::compile_notes(graph, &order, &plan)?;
 
     let mut cx = ParamCx::new(graph, &lines, slot_count, &notes);
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
-            cx.begin(id);
+    for stage in &plan {
+        for node in &stage.nodes {
+            cx.begin(node.id);
             node.kind.compile(&mut cx)?;
         }
         cx.close_stage();
     }
-    let param = cx.finish();
+    let mut param = cx.finish();
 
     // The gates and generators booked their lanes during the pass above.
-    notes::resolve_lanes(&mut notes, plan.stages.len(), &param.audio_lanes);
+    notes::resolve_lanes(&mut notes, plan.len(), &param.audio_lanes);
 
-    let mut param = param;
     let audio = audio::compile_audio(
         graph,
         &order,
@@ -182,10 +177,9 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     // Dropped when all three of a stage's lists are empty, which is most of
     // them, most of the time.
     let program_stages: Vec<Stage> = plan
-        .stages
         .iter()
         .enumerate()
-        .map(|(index, &chunking)| Stage {
+        .map(|(index, stage)| Stage {
             params: param.spans[index],
             notes: notes.spans[index],
             audio: audio.spans[index],
@@ -201,7 +195,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
                     | NoteOp::Tremolo { out, .. } => 1u16 << (out as usize % MAX_NOTE_BUFS),
                 })
                 .fold(0, |mask, bit| mask | bit),
-            chunking,
+            chunking: stage.chunking,
         })
         .filter(|stage| {
             !(stage.params.is_empty() && stage.notes.is_empty() && stage.audio.is_empty())

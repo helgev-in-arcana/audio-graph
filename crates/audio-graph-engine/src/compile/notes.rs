@@ -16,7 +16,7 @@
 //! second traversal.
 
 use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
-use crate::compile::stages::Plan;
+use crate::compile::stages::PlannedStage;
 use crate::graph::NodeId;
 use crate::ir::{
     ALL_CHANNELS, ALL_CONTROLLERS, CustomNote, KernelKind, MAX_MERGE_INPUTS, MAX_NOTE_BUFS,
@@ -165,7 +165,7 @@ impl Notes {
 pub(super) fn compile_notes(
     graph: &Graph,
     order: &[NodeId],
-    plan: &Plan,
+    plan: &[PlannedStage],
 ) -> Result<Notes, CompileError> {
     let mut notes = Notes {
         ops: Vec::new(),
@@ -181,19 +181,11 @@ pub(super) fn compile_notes(
         tremolo_nodes: Vec::new(),
     };
 
-    // Once per stage rather than once through: a stage's ops have to be
-    // contiguous for the engine to slice rather than filter, and walking the
-    // order this way gets that without a sort. It stays a topological order
-    // because no edge points from a later stage to an earlier one.
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
+    for (index, stage) in plan.iter().enumerate() {
+        for node in &stage.nodes {
             route(graph, order, &mut notes, node)?;
-            notes.stages.resize(notes.ops.len(), stage);
         }
+        notes.stages.resize(notes.ops.len(), index);
     }
     Ok(notes)
 }
@@ -593,10 +585,6 @@ mod tests {
         }
 
         let (graph, source, node) = delay_graph(true, true);
-        let plan = Plan {
-            stages: vec![Chunking::WholeBlock],
-            of: vec![0],
-        };
         let resolved = super::super::resolve::ResolvedGraph::new(
             &graph,
             crate::CompileEnv {
@@ -605,6 +593,10 @@ mod tests {
             },
         )
         .unwrap();
+        let plan = [PlannedStage {
+            chunking: Chunking::WholeBlock,
+            nodes: vec![resolved.node(source).unwrap()],
+        }];
         let mut notes = compile_notes(&resolved, &[source], &plan).unwrap();
         let mut cx = NoteCx {
             graph: &resolved,
