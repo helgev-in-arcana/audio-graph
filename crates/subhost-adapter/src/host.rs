@@ -819,10 +819,19 @@ impl SubHostProcessor {
         }
         self.scratch.clear();
         let mut complete = true;
-        // Everything before the chunk was sent on an earlier call;
-        // everything after it belongs to a later one.
-        let events = slice(events, &chunk);
-        let mut next_note = 0;
+        // At equal offsets automation precedes incoming events, including
+        // the final point of a linear ramp.
+        let mut incoming = slice(events, &chunk).iter().peekable();
+        let mut append_before = |scratch: &mut Vec<Event>, boundary: u32| {
+            let mut complete = true;
+            while let Some(event) = incoming.next_if(|e| e.sample_offset() < boundary) {
+                complete &= push(
+                    scratch,
+                    event.at_offset(event.sample_offset() - chunk.start),
+                );
+            }
+            complete
+        };
 
         // The rows starting inside this chunk; the rest are another call's
         // business. Worked out rather than filtered for, because at a fine
@@ -844,21 +853,9 @@ impl SubHostProcessor {
             .then(|| slots.end_row())
             .flatten();
         for index in first..end {
-            let offset = slots.offset(index) - chunk.start;
-
-            // Anything the DAW sent that lands before this boundary goes
-            // first, so the stream stays sorted.
-            while next_note < events.len()
-                && events[next_note].sample_offset() - chunk.start < offset
-            {
-                let event = events[next_note];
-                complete &= push(
-                    &mut self.scratch,
-                    event.at_offset(event.sample_offset() - chunk.start),
-                );
-                next_note += 1;
-            }
-
+            let boundary = slots.offset(index);
+            complete &= append_before(&mut self.scratch, boundary);
+            let offset = boundary - chunk.start;
             let values = slots.row(index);
             // What comes after this row within this same call: the next row,
             // or for the block's last row, the block's end. See the anchor
@@ -909,14 +906,7 @@ impl SubHostProcessor {
             let from = slots.offset(last);
             let at = slots.frames() - 1;
             let fraction = f64::from(at - from) / f64::from(slots.frames() - from);
-            while next_note < events.len() && events[next_note].sample_offset() < at {
-                let event = events[next_note];
-                complete &= push(
-                    &mut self.scratch,
-                    event.at_offset(event.sample_offset() - chunk.start),
-                );
-                next_note += 1;
-            }
+            complete &= append_before(&mut self.scratch, at);
             let values = slots.row(last);
             for target in &mut self.targets {
                 let slot = target.lane;
@@ -931,12 +921,7 @@ impl SubHostProcessor {
             }
         }
 
-        for &event in &events[next_note..] {
-            complete &= push(
-                &mut self.scratch,
-                event.at_offset(event.sample_offset() - chunk.start),
-            );
-        }
+        complete &= append_before(&mut self.scratch, chunk.end);
 
         let status = if complete {
             let context = chunk_context(*context, chunk.start, self.config.sample_rate);
@@ -1780,6 +1765,36 @@ mod tests {
             1,
             "four identical rows are one event"
         );
+    }
+
+    /// Incoming events at a row boundary or the last ramp sample follow the scheduled parameter.
+    #[test]
+    fn automation_precedes_simultaneous_notes() {
+        let target = ResolvedTarget {
+            instance: 0,
+            id: ParamId(3),
+        };
+        let (mut processor, seen) = harness(vec![(0, target)]);
+        processor.interpolation = ParamInterpolation::Linear;
+        let mut schedule = SlotSchedule::new(LANES, 8, 4).unwrap();
+        schedule.begin(8).unwrap();
+        schedule.row_mut(1)[0] = 0.5;
+        schedule.end_row_mut()[0] = 1.0;
+        let notes = [0, 4, 7].map(|sample_offset| {
+            Event::Note(NoteEvent::Midi {
+                port: 0,
+                data: [0xc0, 1, 0],
+                sample_offset,
+            })
+        });
+        run_scheduled(&mut processor, &schedule, &notes);
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 6);
+        for ([param, incoming], note) in events.as_chunks::<2>().0.iter().zip(notes) {
+            assert!(matches!(param, Event::Param(_)));
+            assert_eq!(param.sample_offset(), note.sample_offset());
+            assert_eq!(*incoming, note);
+        }
     }
 
     #[test]
