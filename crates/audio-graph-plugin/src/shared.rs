@@ -1709,7 +1709,7 @@ impl Shared {
             }
         };
         let ChildCapture { updates, failures } = self.capture_children(None)?;
-        if !snapshot.apply_snapshots(revision, updates.clone()) {
+        if !snapshot.apply_snapshots(revision, updates) {
             return None;
         }
         let result = snapshot.encode();
@@ -1718,7 +1718,12 @@ impl Shared {
             return None;
         }
         let document = patch.content.editable_mut()?;
-        document.apply_snapshots(revision, updates);
+        // The snapshot differs only in captured child states. A concurrent
+        // edit keeps the live document, while the save still reflects its
+        // starting revision. Drop the displaced copy outside the patch lock.
+        if document.revision() == revision && snapshot.revision() != revision {
+            std::mem::swap(document, &mut snapshot);
+        }
         if !failures.is_empty() {
             let errors: Vec<_> = failures.into_iter().map(|(_, message)| message).collect();
             patch
