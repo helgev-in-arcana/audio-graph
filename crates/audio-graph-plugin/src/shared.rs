@@ -51,7 +51,9 @@ use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPu
 use audio_graph_engine::{NodeKind, PluginPorts};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
-use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubHostProcessors};
+use subhost_adapter::{
+    DEFAULT_RESOLUTION, InstanceIo, ParamTarget, ResolvedTarget, SubHost, SubHostProcessors,
+};
 
 use crate::params::WrapperParams;
 use crate::view::View;
@@ -112,7 +114,15 @@ pub struct MainState {
     /// activate, like the slot bindings, so a new socket only reaches audio
     /// after a restart.
     pub graph_params: Vec<ParamTarget>,
+    /// The running processors can still use the previous bindings while the canvas has a cycle.
+    bound_slots: [Option<ResolvedTarget>; SLOT_COUNT],
     rebind_required: bool,
+}
+
+impl MainState {
+    fn slot_targets(&self) -> [Option<ResolvedTarget>; SLOT_COUNT] {
+        array::from_fn(|slot| self.host.slots().resolved(slot))
+    }
 }
 
 /// The graph being edited, reachable from whichever thread the editor is on.
@@ -319,6 +329,7 @@ impl Shared {
                 config: None,
                 instance_io: Vec::new(),
                 graph_params: Vec::new(),
+                bound_slots: [None; SLOT_COUNT],
                 rebind_required: false,
             })),
             patch: Mutex::new(Patch::new(0, DocumentState::Editable(Document::new()))),
@@ -890,13 +901,17 @@ impl Shared {
             }
             GraphEdit::Publish => {}
         }
+        self.publish_edit().map(|()| true)
+    }
+
+    fn publish_edit(&self) -> Result<(), String> {
         // The edit survives even when the graph cannot currently compile.
         self.params.state.edited();
         self.configure_slots();
         let result = self.publish(false);
         self.changed();
         self.store_state();
-        result.map(|_| true)
+        result
     }
 
     /// Tell the editor its cached view of the sub-plugin is out of date.
@@ -988,6 +1003,7 @@ impl Shared {
                 || state.rebind_required
                 || state.instance_io != program.instances()
                 || state.graph_params != program.param_targets()
+                || state.bound_slots != state.slot_targets()
                 || state.host.resolution() != resolution
         };
         if !rebuild {
@@ -1041,6 +1057,7 @@ impl Shared {
             let mut state = self.main();
             state.instance_io = program.instances().to_vec();
             state.graph_params = program.param_targets().to_vec();
+            state.bound_slots = state.slot_targets();
             state.rebind_required = false;
         }
         self.latency.store(program.latency(), Ordering::Relaxed);
@@ -1242,9 +1259,8 @@ impl Shared {
                     param_name: name,
                 }),
             )?;
-            self.params.state.edited();
         }
-        self.publish_slot_bindings()
+        self.publish_edit()
     }
 
     pub fn clear_slot(&self, slot: usize) -> Result<(), String> {
@@ -1253,16 +1269,7 @@ impl Shared {
             .editable_mut()
             .ok_or("document is retained")?
             .bind_slot(slot, None)?;
-        self.params.state.edited();
-        self.publish_slot_bindings()
-    }
-
-    fn publish_slot_bindings(&self) -> Result<(), String> {
-        self.configure_slots();
-        self.rebind()?;
-        self.changed();
-        self.store_state();
-        Ok(())
+        self.publish_edit()
     }
 
     pub fn rename_slot(&self, slot: usize, name: Option<String>) -> Result<(), String> {
