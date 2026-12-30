@@ -87,6 +87,18 @@ fn native_state_capture_is_fallible_and_retryable() {
     assert!(host.reference(0).is_none());
 }
 
+/// An out-of-range unload must not clear the bindings of a different, live instance.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn unload_does_not_truncate_the_instance_index() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut host = host();
+    host.load(0, &fixture("invalid-unload"), None).unwrap();
+    host.bind_slot(0, 0, ParamId(0)).unwrap();
+    host.unload(u32::MAX as usize + 1);
+    assert_eq!(host.slots().resolved(0).unwrap().id, ParamId(0));
+}
+
 /// A rejected replacement restores its exact native occupant and cannot roll back a different host or generation.
 #[test]
 fn replacement_rollback_is_bound_to_the_installed_lifetime() {

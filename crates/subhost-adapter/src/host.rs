@@ -384,18 +384,11 @@ impl SubHost {
 
     /// Releases native resources and clears their resolved parameter targets.
     pub fn unload(&mut self, instance: usize) {
-        self.detach(instance);
-    }
-
-    fn detach(&mut self, instance: usize) {
-        // Dropping the entry tears down editor, instance and module in that
-        // order — see the note on `Loaded`.
-        if let Some(slot) = self.instances.get_mut(instance) {
-            *slot = None;
-        }
-        if let Some(latency) = self.latencies.get_mut(instance) {
-            *latency = 0;
-        }
+        let Some(slot) = self.instances.get_mut(instance) else {
+            return;
+        };
+        *slot = None;
+        self.latencies[instance] = 0;
         // Bindings stay; only this instance's resolutions go. The other
         // instances are still loaded and still being driven.
         self.slots.unresolve(instance as u32);
