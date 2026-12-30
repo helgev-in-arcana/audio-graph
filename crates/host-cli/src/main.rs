@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use audio_graph_engine::{
     AudioIn, AudioOut, DelayRead, EnvelopeFollower, Mix, NodeKind, RangeMap, SlotIn,
 };
-use plugin_host::{Format, Plugin};
+use plugin_host::{AudioConfig, Format, Plugin};
 use plugin_host::{SubPluginMain, SubPluginProcessor};
 use subhost_adapter::SubHostConfig;
 
@@ -744,22 +744,22 @@ fn state_round_trip(
     ))
 }
 
+fn probe_config(inputs: u32, outputs: u32) -> AudioConfig {
+    AudioConfig {
+        input_channels: inputs.min(2),
+        output_channels: if outputs == 0 { 2 } else { outputs.min(2) },
+        offline: true,
+        ..Default::default()
+    }
+}
+
 /// Activate, process one silent block, deactivate.
 fn run_one_block(plugin: &mut Plugin) -> Result<(), String> {
-    use plugin_host::{AudioBuffers, AudioConfig, BufferLayout, EventSink, TimeContext};
+    use plugin_host::{AudioBuffers, BufferLayout, EventSink, TimeContext};
 
     render::prefer_stereo(plugin)?;
     let (ins, outs) = render::bus_widths(plugin);
-    let config = AudioConfig {
-        sample_rate: 48_000.0,
-        max_block_size: 512,
-        input_channels: ins.min(2),
-        output_channels: if outs == 0 { 2 } else { outs.min(2) },
-        aux_inputs: Default::default(),
-        aux_outputs: Default::default(),
-        offline: true,
-        ..Default::default()
-    };
+    let config = probe_config(ins, outs);
     let frames = 64u32;
     let mut processor = plugin.activate(config).map_err(|e| e.to_string())?;
 
@@ -991,18 +991,8 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
             render::prefer_stereo(&mut plugin)?;
             let params = SubPluginMain::params(&plugin).len();
             let (ins, outs) = render::bus_widths(&plugin);
-            let config = plugin_host::AudioConfig {
-                sample_rate: 48_000.0,
-                max_block_size: 512,
-                input_channels: ins.min(2),
-                output_channels: if outs == 0 { 2 } else { outs.min(2) },
-                aux_inputs: Default::default(),
-                aux_outputs: Default::default(),
-                offline: true,
-                ..Default::default()
-            };
             let processor = plugin
-                .activate(config)
+                .activate(probe_config(ins, outs))
                 .map_err(|e| format!("{}: activate: {e}", class.name))?;
             processor.deactivate();
             if round == 1 {
@@ -1030,17 +1020,7 @@ fn probe_editor(path: &str, class_id: &str, name: &str, reverse: bool) -> Result
     let mut sub = SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
     sub.load(0, Path::new(path), Some(class_id))?;
 
-    let config = plugin_host::AudioConfig {
-        sample_rate: 48_000.0,
-        max_block_size: 512,
-        input_channels: 2,
-        output_channels: 2,
-        aux_inputs: Default::default(),
-        aux_outputs: Default::default(),
-        offline: false,
-        ..Default::default()
-    };
-    let processor = sub.activate(config, &[], &[])?;
+    let processor = sub.activate(AudioConfig::default(), &[], &[])?;
 
     match sub.open_editor(0, std::ptr::null_mut()) {
         Ok(()) => {}
@@ -2980,20 +2960,7 @@ fn cmd_editor(args: &[String]) -> Result<(), String> {
     // loaded at the sample rate they are about to be given. Without this the
     // editor opens on the default patch and the whole point of the injection —
     // one node of every kind on screen — is lost.
-    let processors = sub.activate(
-        plugin_host::AudioConfig {
-            sample_rate: 48_000.0,
-            max_block_size: 512,
-            input_channels: 2,
-            output_channels: 2,
-            aux_inputs: Default::default(),
-            aux_outputs: Default::default(),
-            offline: false,
-            ..Default::default()
-        },
-        &[],
-        &[],
-    )?;
+    let processors = sub.activate(AudioConfig::default(), &[], &[])?;
     sub.open_editor(0, std::ptr::null_mut())?;
     println!("opened the wrapper's editor with a {} node", short(plugin));
     match hold {
@@ -3078,11 +3045,8 @@ fn cmd_resolution(args: &[String]) -> Result<(), String> {
         sub.tick_editors();
         sub.refresh_metadata()?;
         let mut processors = sub.activate(
-            plugin_host::AudioConfig {
-                sample_rate: 48_000.0,
+            AudioConfig {
                 max_block_size: MAX_BLOCK,
-                input_channels: 2,
-                output_channels: 2,
                 offline: true,
                 ..Default::default()
             },
@@ -3182,21 +3146,9 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
     let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
     sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
     sub.load_sub_state(0, &state)?;
-    let frames = 512u32;
-    let mut processors = sub.activate(
-        plugin_host::AudioConfig {
-            sample_rate: 48_000.0,
-            max_block_size: frames,
-            input_channels: 2,
-            output_channels: 2,
-            aux_inputs: Default::default(),
-            aux_outputs: Default::default(),
-            offline: false,
-            ..Default::default()
-        },
-        &[],
-        &[],
-    )?;
+    let config = AudioConfig::default();
+    let frames = config.max_block_size;
+    let mut processors = sub.activate(config, &[], &[])?;
     sub.open_editor(0, std::ptr::null_mut())?;
     println!("opened the wrapper's editor on a patch of LFO-driven controls");
     match hold {
