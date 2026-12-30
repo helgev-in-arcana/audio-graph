@@ -40,6 +40,9 @@ pub fn fill_inputs(
     for event in events {
         match event {
             ApiEvent::Param(p) => fill_param(p, map, changes),
+            // Only event bus zero is active. A note or CC for another port
+            // must never control its counterpart on bus zero.
+            ApiEvent::Note(n) if n.port() > 0 => continue,
             ApiEvent::Note(n) => {
                 if let Some((controller, channel, value)) = as_controller(n) {
                     fill_controller(n, midi, controller, channel, value, changes);
@@ -425,6 +428,40 @@ mod tests {
         );
         assert_eq!(changes.points(), vec![(900, 8, 1.0), (901, 9, 0.5)]);
         assert_eq!(list.len(), 0, "controllers are not VST3 events");
+    }
+
+    /// An inactive port cannot trigger either notes or mapped CCs on the first bus.
+    #[test]
+    fn an_inactive_port_is_not_an_alias_for_bus_zero() {
+        let changes = InputChanges::new(4, 4);
+        let list = EventList::new(4);
+        let midi = MidiMap::from_assignments(&[(0, 64, 900)]);
+        let note = |port| {
+            ApiEvent::Note(NoteEvent::NoteOn {
+                note_id: Some(2),
+                port,
+                channel: 0,
+                key: 48,
+                velocity: 1.0,
+                sample_offset: 0,
+            })
+        };
+        let cc = ApiEvent::Note(NoteEvent::Cc {
+            port: 1,
+            channel: 0,
+            cc: 64,
+            value: 1.0,
+            sample_offset: 0,
+        });
+        fill_inputs(
+            &[note(1), cc, note(0)],
+            &unit_map(3),
+            &midi,
+            &changes,
+            &list,
+        );
+        assert_eq!(list.len(), 1);
+        assert!(changes.points().is_empty());
     }
 
     /// An unmapped controller has nowhere else to go, and inventing a
