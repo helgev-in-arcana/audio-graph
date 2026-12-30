@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       # These checks do not link the native plugin hosts, so they do not need
       # the window-system libraries installed by the build jobs.
@@ -52,7 +53,7 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Check immutable compatibility records
+      - name: Check the append-only node ledger and released fixtures
         env:
           COMPAT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: cargo xtask check-node-ids --base "$COMPAT_BASE"

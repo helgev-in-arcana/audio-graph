@@ -46,10 +46,10 @@
 | `cargo test --workspace --locked --offline --no-fail-fast` | 671件成功、失敗0。doctestを含む |
 | `cargo test -p audio-graph-engine --locked --offline` | UIを有効にしない構成で288件成功、失敗0 |
 | release版のpluginライブラリと `audio_path`、`daw_state_contract`、`document_fixtures`、`exported_contract`、`external_files`、`graph_lifecycle`、`layout_validation`、`reactivation`、`recovery`、`state_reload` | 139件成功、失敗0。上のworkspace試験と重複する |
-| `cargo xtask check-node-ids` | 29種類、廃止0。比較元の `main` との共通祖先 `68a8fe1` に保存例がないため、不変性の比較対象は0件 |
+| `cargo xtask check-node-ids` | 29種類、廃止0。`v0.1.*` の8タグには保存例がなく、変更禁止の対象は0件 |
 | `cargo xtask bundle audio-graph-plugin --release --locked --offline` | `target/beta-work/bundled` にCLAP・VST3を生成。各バイナリと試験したrelease DLLのSHA-256が一致 |
 
-作業ツリーのJSONは36件。ノード29件、文書2件、境界2件、DAW・ポート・単体プリセット各1件。開発中の例を初版に合わせ、行数や時間の範囲を超えた値を異常入力として検査する。型UUID台帳とCIの比較規則は維持した。初版がmainに入った後は、既存例を残して次の版の例を追加する。
+作業ツリーのJSONは36件。ノード29件、文書2件、境界2件、DAW・ポート・単体プリセット各1件。開発中の例を初版に合わせ、行数や時間の範囲を超えた値を異常入力として検査する。[履歴検査](../../xtask/src/node_ids.rs)では型UUID台帳を比較元コミットから追記専用とし、保存例はリリースタグに含まれた時点でパスと内容を固定する。初回Betaに向けた調整はmainへのマージ後も可能。
 
 ### 保存サイズと処理時間（実装レビュー前の測定）
 

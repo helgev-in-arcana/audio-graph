@@ -158,11 +158,11 @@ P2ではノードと、それを参照する配線・割当・CLIを同時に切
 
 ## 7. P8　初版を固定し、公開前に実環境で確認する
 
-### mainに入れる前の保存例の整理
+### 初回Betaのタグを付ける前の保存例の整理
 
 基準の `main`（`68a8fe1`）にはまだ `compatibility/` がない。開発版の[境界例](../../compatibility/fixtures/boundaries/nodes-v1.json)、[ノード例](../../compatibility/fixtures/nodes)、[文書例](../../compatibility/fixtures/projects/document-v2)は、それぞれの実装段階で新しい初版に合わせる。変更理由と期待結果の差をレビューできるようにする。例えばMixの9・128行やDelayの15秒は、正常例から異常入力の保全試験へ移す。公開済みのデータの意味を変える手段にはしない。
 
-P8で29種類の正常例、代表的な文書、単体ファイル、境界、ポートとDAWの契約を突き合わせる。[CSV台帳](../../compatibility/node-type-ids.csv)の既存行や[CIの比較規則](../../.github/workflows/ci.yml)は維持する。mainに入った固定データは次の変更から保護し、以後の形式変更では該当する版と移行処理、保存例を追加する。
+P8で29種類の正常例、代表的な文書、単体ファイル、境界、ポートとDAWの契約を突き合わせる。[CI](../../.github/workflows/ci.yml)では比較元コミットにある[CSV台帳](../../compatibility/node-type-ids.csv)の既存行を保護する。保存例はmainへのマージ後もリリースタグに含まれるまで調整できる。タグに含まれた例は保持し、以後の形式変更では該当する版と移行処理、保存例を追加する。
 
 [保存互換性](../../docs/compatibility.md)、[ノード操作](../../docs/nodes-usage.md)、[構成](../../docs/architecture.md)、各クレートのREADMEと[進捗](progress.md)を更新する。復旧できる範囲、原文退避と通常保存の違い、DAW外側の情報、未対応環境を明記する。
 

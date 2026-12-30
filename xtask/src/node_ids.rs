@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -24,30 +24,67 @@ pub fn check(root: &Path, base: &str) -> Result<()> {
     };
     let current = std::fs::read(root.join(LEDGER)).context("reading the node type ledger")?;
     let entries = validate(&current, previous.as_deref())?;
-    let fixtures = git(
-        root,
-        &["ls-tree", "-r", "--name-only", "-z", commit, "--", FIXTURES],
-    )?;
-    let mut checked = 0;
-    for name in fixtures
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-    {
-        let name = std::str::from_utf8(name).context("fixture path is not UTF-8")?;
-        let expected = git(root, &["show", &format!("{commit}:{name}")])?;
-        let actual = std::fs::read(root.join(name))
-            .with_context(|| format!("reading immutable fixture {name}"))?;
-        if actual != expected {
-            bail!("published fixture changed: {name}; add a new fixture instead");
-        }
-        checked += 1;
-    }
+    let checked = check_released_fixtures(root, commit)?;
     let active = entries.values().filter(|retired| !**retired).count();
     println!(
-        "Node type ledger: {active} active, {} retired; {checked} immutable fixtures verified",
+        "Node type ledger: {active} active, {} retired; {checked} released fixtures verified",
         entries.len() - active
     );
     Ok(())
+}
+
+fn is_release_tag(tag: &str) -> bool {
+    let Some(version) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let core = version.split_once('-').map_or(version, |(core, _)| core);
+    let parts: Vec<_> = core.split('.').collect();
+    !tag.contains('/')
+        && parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn check_released_fixtures(root: &Path, commit: &str) -> Result<usize> {
+    if git(root, &["rev-parse", "--is-shallow-repository"])?.trim_ascii() != b"false" {
+        bail!("checking released fixtures requires full history and release tags");
+    }
+    let tags = git(root, &["tag", "--merged", commit, "--list", "v[0-9]*"])?;
+    let mut checked = BTreeSet::new();
+    for tag in std::str::from_utf8(&tags)?
+        .lines()
+        .filter(|tag| is_release_tag(tag))
+    {
+        let fixtures = git(
+            root,
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--format=%(objectname)%x09%(path)",
+                &format!("refs/tags/{tag}"),
+                "--",
+                FIXTURES,
+            ],
+        )?;
+        for entry in std::str::from_utf8(&fixtures)?.split_terminator('\0') {
+            let (blob, name) = entry
+                .split_once('\t')
+                .context("invalid fixture tree entry")?;
+            // A later tag may omit a path or carry different bytes at the same path.
+            if !checked.insert((name.to_owned(), blob.to_owned())) {
+                continue;
+            }
+            let expected = git(root, &["cat-file", "blob", blob])?;
+            let actual = std::fs::read(root.join(name))
+                .with_context(|| format!("reading fixture {name} released in {tag}"))?;
+            if actual != expected {
+                bail!("fixture released in {tag} changed: {name}; add a new fixture instead");
+            }
+        }
+    }
+    Ok(checked.len())
 }
 
 fn validate_files(root: &Path) -> Result<()> {
@@ -219,9 +256,42 @@ mod tests {
         assert!(validate(valid.as_bytes(), Some(b"not a baseline")).is_err());
     }
 
-    /// Published fixture bytes cannot be replaced or removed alongside a valid ledger append.
+    /// Release tags cover both final and prerelease builds with a three-part version.
     #[test]
-    fn fixture_history_is_read_from_the_baseline_commit() {
+    fn release_tag_names_match_the_release_workflow() {
+        for tag in ["v0.2.0-beta", "v0.1.5-alpha-test", "v12.10.123"] {
+            assert!(is_release_tag(tag), "{tag}");
+        }
+        for tag in [
+            "v0.2",
+            "0.2.0",
+            "v1..3",
+            "v1.2.3.4",
+            "v1.2.3dev",
+            "v1.2.3-a/b",
+        ] {
+            assert!(!is_release_tag(tag), "{tag}");
+        }
+    }
+
+    fn record(root: &Path) {
+        git(root, &["add", "--", "compatibility"]).unwrap();
+        git(
+            root,
+            &["commit", "--no-gpg-sign", "-q", "-m", "Record fixtures"],
+        )
+        .unwrap();
+    }
+
+    #[track_caller]
+    fn assert_rejected(root: &Path, reason: &str) {
+        let error = check(root, "HEAD").unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:#}");
+    }
+
+    /// The ledger is append-only even while untagged fixtures are still editable.
+    #[test]
+    fn only_reachable_releases_freeze_fixtures() {
         let temporary = std::env::temp_dir();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -235,34 +305,47 @@ mod tests {
         let initial = ledger(&[("register", A)]);
         std::fs::write(root.join(LEDGER), &initial).unwrap();
         let fixture = root.join(FIXTURES).join("v1.json");
-        std::fs::write(&fixture, b"{\"version\":1}\n").unwrap();
+        let original = b"{\"version\":1}\n";
+        std::fs::write(&fixture, original).unwrap();
         git(&root, &["init", "-q"]).unwrap();
-        git(&root, &["add", "--", "compatibility"]).unwrap();
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Compatibility Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "-m",
-                "Record baseline",
-            ],
-        )
-        .unwrap();
+        git(&root, &["config", "user.name", "Compatibility Test"]).unwrap();
+        git(&root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&root, &["config", "tag.gpgSign", "false"]).unwrap();
+        record(&root);
+        std::fs::write(root.join(LEDGER), ledger(&[("register", B)])).unwrap();
+        assert_rejected(&root, "append-only");
         std::fs::write(root.join(LEDGER), ledger(&[("register", A), ("retire", A)])).unwrap();
-        assert!(check(&root, "HEAD").is_ok());
-        std::fs::write(&fixture, b"{\"version\":2}\n").unwrap();
-        assert!(check(&root, "HEAD").is_err());
+        std::fs::write(&fixture, b"draft").unwrap();
+        check(&root, "HEAD").unwrap();
+        git(&root, &["tag", "v0.2-preview"]).unwrap();
         std::fs::remove_file(&fixture).unwrap();
-        assert!(check(&root, "HEAD").is_err());
+        check(&root, "HEAD").unwrap();
+
+        git(&root, &["tag", "-a", "v0.2.0-beta", "-m", "Beta"]).unwrap();
+        assert_rejected(&root, "v0.2.0-beta");
+        std::fs::write(&fixture, b"{\"version\":2}\n").unwrap();
+        assert_rejected(&root, "v1.json");
+        std::fs::write(&fixture, original).unwrap();
+
+        let next = root.join(FIXTURES).join("v2.json");
+        std::fs::write(&next, b"second").unwrap();
+        record(&root);
+        std::fs::write(&next, b"draft").unwrap();
+        check(&root, "HEAD").unwrap();
+        git(&root, &["tag", "v0.2.0"]).unwrap();
+        check(&root, "HEAD^").unwrap();
+        assert_rejected(&root, "v2.json");
+        std::fs::write(&next, b"second").unwrap();
+        assert_eq!(check_released_fixtures(&root, "HEAD").unwrap(), 2);
+
+        std::fs::remove_file(&fixture).unwrap();
+        record(&root);
+        git(&root, &["tag", "v0.2.1"]).unwrap();
+        assert_rejected(&root, "v1.json");
         assert!(check(&root, "missing-baseline").is_err());
         #[cfg(unix)]
         {
+            std::fs::remove_file(&next).unwrap();
             std::os::unix::fs::symlink(root.join(LEDGER), &fixture).unwrap();
             assert!(validate_files(&root).is_err());
             std::fs::remove_file(&fixture).unwrap();
