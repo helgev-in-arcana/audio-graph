@@ -43,7 +43,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -81,25 +81,16 @@ pub struct Config {
 
 /// The process-wide copy, and what it was read from.
 struct Cache {
-    config: Config,
+    config: Option<Config>,
     /// The modification time the file had when it was last read; `None` when
     /// there is no file, so that one appearing later is noticed too.
     stamp: Option<SystemTime>,
-    /// Whether the file has ever been read. Distinguishes "no file" from "not
-    /// looked yet", which otherwise look identical.
-    read: bool,
 }
 
-fn cache() -> &'static RwLock<Cache> {
-    static CACHE: OnceLock<RwLock<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        RwLock::new(Cache {
-            config: Config::default(),
-            stamp: None,
-            read: false,
-        })
-    })
-}
+static CACHE: RwLock<Cache> = RwLock::new(Cache {
+    config: None,
+    stamp: None,
+});
 
 /// The directory the config file lives in, or `None` if the platform will not
 /// say where that is.
@@ -233,9 +224,11 @@ fn read_file() -> Option<Config> {
     let stamp = stamp_of(&path);
 
     {
-        let cache = cache().read().unwrap();
-        if cache.read && cache.stamp == stamp {
-            return Some(cache.config.clone());
+        let cache = CACHE.read().unwrap();
+        if cache.stamp == stamp
+            && let Some(config) = &cache.config
+        {
+            return Some(config.clone());
         }
     }
 
@@ -248,10 +241,10 @@ fn read_file() -> Option<Config> {
         Config::default()
     });
 
-    let mut cache = cache().write().unwrap();
-    cache.config = config.clone();
+    let mut cache = CACHE.write().unwrap();
+    cache.config = Some(config.clone());
     cache.stamp = stamp;
-    cache.read = true;
+
     Some(config)
 }
 
@@ -311,11 +304,7 @@ fn keep_unreadable(path: &Path) -> Result<(), String> {
 /// long as the DAW stays open — and is told, by the returned error, that it
 /// will not outlive it.
 pub fn store(config: &Config) -> Result<(), String> {
-    {
-        let mut cache = cache().write().unwrap();
-        cache.config = config.clone();
-        cache.read = true;
-    }
+    CACHE.write().unwrap().config = Some(config.clone());
 
     let path = config_path().ok_or_else(|| "no config directory on this platform".to_string())?;
     if let Some(parent) = path.parent() {
@@ -342,7 +331,7 @@ pub fn store(config: &Config) -> Result<(), String> {
 
     // The file just written is the newest one; record its stamp so the next
     // read does not fetch it back for nothing.
-    let mut cache = cache().write().unwrap();
+    let mut cache = CACHE.write().unwrap();
     cache.stamp = stamp_of(&path);
     Ok(())
 }
