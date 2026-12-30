@@ -14,11 +14,8 @@ impl Children {
     pub fn insert(&mut self, node: NodeId, source: InstanceId) {
         self.instances.insert(node, source);
     }
-    pub fn list(&self) -> Vec<(NodeId, InstanceId)> {
-        self.instances
-            .iter()
-            .map(|(&node, &source)| (node, source))
-            .collect()
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, InstanceId)> + '_ {
+        self.instances.iter().map(|(&node, &source)| (node, source))
     }
     pub fn source(&self, node: NodeId) -> Option<InstanceId> {
         self.instances.get(&node).copied()

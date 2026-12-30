@@ -447,7 +447,7 @@ impl Shared {
             for (index, _, resolved) in &mut slots {
                 *resolved = state.host.slots().resolved(*index).is_some();
             }
-            view.instances_by_node = state.children.list();
+            view.instances_by_node = state.children.iter().collect();
             view.plugin_names = names;
             view.slots = slots;
         }
@@ -724,7 +724,7 @@ impl Shared {
     }
 
     pub fn child_instances(&self) -> Vec<(NodeId, subhost_adapter::InstanceId)> {
-        self.main().children.list()
+        self.main().children.iter().collect()
     }
     pub fn graph(&self) -> Graph {
         self.patch().graph().cloned().unwrap_or_default()
@@ -921,8 +921,7 @@ impl Shared {
 
     fn compile_graph(graph: &Graph, children: &Children) -> Result<Program, String> {
         let instances: Vec<_> = children
-            .list()
-            .into_iter()
+            .iter()
             .map(|(node, source)| (node, source.index))
             .collect();
         compile(
@@ -1392,8 +1391,7 @@ impl Shared {
         let layouts: Vec<_> = {
             let main = self.main();
             main.children
-                .list()
-                .into_iter()
+                .iter()
                 .map(|(node, source)| (node, main.host.io_layout(source.index as usize)))
                 .collect()
         };
@@ -1467,8 +1465,7 @@ impl Shared {
     fn read_latencies(host: &mut SubHost, children: &Children) -> Vec<(NodeId, u32)> {
         host.reread_latencies();
         children
-            .list()
-            .into_iter()
+            .iter()
             .map(|(node, source)| (node, host.sub_latency(source.index as usize)))
             .collect()
     }
@@ -1532,12 +1529,7 @@ impl Shared {
     }
 
     pub fn unload(&self) {
-        let nodes: Vec<_> = self
-            .child_instances()
-            .iter()
-            .map(|(node, _)| *node)
-            .collect();
-        for node in nodes {
+        for (node, _) in self.child_instances() {
             self.unload_instance(node);
         }
     }
@@ -1675,28 +1667,27 @@ impl Shared {
 
     fn capture_children(&self, selected: Option<NodeId>) -> Option<ChildCapture> {
         let mut capture = ChildCapture::default();
-        let mut main = self.try_main()?;
-        let children = main.children.list();
-        for &(node, source) in &children {
+        let MainState { host, children, .. } = &mut *self.try_main()?;
+        for (node, source) in children.iter() {
             if selected.is_some_and(|id| id != node) {
                 continue;
             }
             let index = source.index as usize;
-            if main.host.source(index) != Some(source) {
+            if host.source(index) != Some(source) {
                 return None;
             }
-            match main.host.save_instance_state(index) {
+            match host.save_instance_state(index) {
                 Ok(bytes) => capture.updates.push((node, bytes)),
                 Err(error) => {
-                    let name = &main.host.reference(index)?.display_name;
+                    let name = &host.reference(index)?.display_name;
                     capture.failures.push((node, format!("{name}: {error}")));
                 }
             }
         }
-        if children.iter().any(|&(node, source)| {
-            main.children.source(node) != Some(source)
-                || main.host.source(source.index as usize) != Some(source)
-        }) {
+        if children
+            .iter()
+            .any(|(_, source)| host.source(source.index as usize) != Some(source))
+        {
             return None;
         }
         Some(capture)
