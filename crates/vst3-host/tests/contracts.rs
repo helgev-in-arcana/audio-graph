@@ -110,13 +110,24 @@ fn parameter_values_cross_both_native_threads() {
         })
     };
     let mut sink = EventSink::with_capacity(8);
+    let initial = plugin.snapshot().get(ParamId(0));
     assert_eq!(run(&mut processor, &[event(2.5)], &mut sink), 0.25);
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert_eq!(plugin.snapshot().get(ParamId(0)), initial);
     plugin.tick();
     assert_eq!(plugin.snapshot().get(ParamId(0)), Some(2.5));
     assert!(context.0.lock().unwrap().is_empty());
     unsafe {
         edit(0.75);
     }
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert!(context.0.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*context.0.lock().unwrap(), [7.5]);
     assert_eq!(run(&mut processor, &[], &mut sink), 0.75);

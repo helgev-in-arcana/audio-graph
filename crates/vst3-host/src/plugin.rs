@@ -109,29 +109,9 @@ pub struct Vst3Plugin {
 impl Vst3Plugin {
     /// Deliver recorded requests outside native callbacks, on the owning thread.
     pub fn tick(&mut self) {
-        use plugin_host_api::RestartReason;
-        use vst3::Steinberg::Vst::RestartFlags_::{
-            kIoChanged, kIoTitlesChanged, kLatencyChanged, kParamTitlesChanged, kParamValuesChanged,
-        };
-        let mut flags = self.instance.get()._handler.take_restart_requests();
+        self.apply_restart_requests();
         if self.instance.get()._handler.take_dirty() {
             self.context.state_changed();
-        }
-        // Some plugins announce a latency change from every activation, with
-        // the latency they already had. Believing it means deactivating to
-        // read the new number, and reactivating announces it again: a restart
-        // of the whole plugin on every tick for as long as it is loaded. So an
-        // active plugin is asked first, and a latency that has not moved is not
-        // a change. An inactive one is asked at its next activation anyway.
-        if flags & kLatencyChanged != 0
-            && self.instance.get().active.get()
-            && unsafe { self.instance.get().processor.getLatencySamples() } == self.latency
-        {
-            flags &= !kLatencyChanged;
-        }
-        if flags & kParamValuesChanged != 0 {
-            // Native value invalidation supersedes feedback collected before the notification.
-            self.feedback.drain(|_, _| {});
         }
         if let Some(controller) = self.instance.get().controller.as_ref() {
             self.feedback.drain(|id, value| {
@@ -147,6 +127,30 @@ impl Vst3Plugin {
                 let plain = self.to_plain(controller, id, normalized);
                 self.context.param_edited(id, plain);
             }
+        }
+    }
+
+    fn apply_restart_requests(&mut self) {
+        use plugin_host_api::RestartReason;
+        use vst3::Steinberg::Vst::RestartFlags_::{
+            kIoChanged, kIoTitlesChanged, kLatencyChanged, kParamTitlesChanged, kParamValuesChanged,
+        };
+        let mut flags = self.instance.get()._handler.take_restart_requests();
+        // Some plugins announce a latency change from every activation, with
+        // the latency they already had. Believing it means deactivating to
+        // read the new number, and reactivating announces it again: a restart
+        // of the whole plugin on every tick for as long as it is loaded. So an
+        // active plugin is asked first, and a latency that has not moved is not
+        // a change. An inactive one is asked at its next activation anyway.
+        if flags & kLatencyChanged != 0
+            && self.instance.get().active.get()
+            && unsafe { self.instance.get().processor.getLatencySamples() } == self.latency
+        {
+            flags &= !kLatencyChanged;
+        }
+        if flags & kParamValuesChanged != 0 {
+            // Native value invalidation supersedes feedback collected before the notification.
+            self.feedback.drain(|_, _| {});
         }
         self.metadata_dirty |=
             flags & (kIoChanged | kIoTitlesChanged | kLatencyChanged | kParamTitlesChanged) != 0;
@@ -595,7 +599,7 @@ impl SubPluginMain for Vst3Plugin {
     fn refresh_metadata(&mut self) -> Result<plugin_host_api::MetadataUpdate> {
         use plugin_host_api::MetadataUpdate;
         reclaim_main_thread();
-        self.tick();
+        self.apply_restart_requests();
         if !self.metadata_dirty {
             return Ok(MetadataUpdate::Unchanged);
         }
@@ -621,7 +625,7 @@ impl SubPluginMain for Vst3Plugin {
         }
         self.metadata_dirty = false;
         self.metadata_structural = false;
-        self.tick();
+        self.apply_restart_requests();
         if self.metadata_dirty {
             return Err(HostError::InvalidState(
                 "metadata changed during refresh; retry".into(),
