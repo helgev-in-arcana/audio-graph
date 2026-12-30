@@ -69,7 +69,7 @@ impl Children {
         refresh(plugin)?;
         let mut layout = plugin.io_layout();
         let input = layout.main_input_channels();
-        let output = layout.outputs.first().map_or(0, |bus| bus.channels);
+        let output = layout.main_output_channels();
         if input == 1 || output == 1 {
             let _ = plugin.request_main_bus_channels(
                 if input == 1 { 2 } else { input },

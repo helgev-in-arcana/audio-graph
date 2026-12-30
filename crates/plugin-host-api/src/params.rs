@@ -267,6 +267,29 @@ mod tests {
         assert_eq!(NoteDialects::NONE.names().count(), 0);
     }
 
+    /// Native bus zero can be auxiliary, and a second VST3 main bus stays main.
+    #[test]
+    fn native_roles_are_independent_of_slot_numbers() {
+        let bus = |is_aux| BusInfo {
+            is_aux,
+            name: String::new(),
+            channels: 2,
+        };
+        let mut layout = IoLayout {
+            inputs: vec![bus(true)],
+            outputs: vec![bus(true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            (layout.main_input_channels(), layout.main_output_channels()),
+            (0, 0)
+        );
+        assert_eq!(layout.aux_inputs(), layout.inputs);
+        layout.inputs = vec![bus(false), bus(false), bus(true)];
+        assert_eq!(layout.main_input_channels(), 2);
+        assert_eq!(layout.aux_inputs(), &layout.inputs[2..]);
+    }
+
     #[test]
     fn flags_compose() {
         let f = ParamFlags::STEPPED | ParamFlags::AUTOMATABLE;
@@ -281,8 +304,8 @@ pub struct BusInfo {
     /// The plugin's own name for it: "Main", "Sidechain", "Key".
     pub name: String,
     pub channels: u16,
-    /// True for everything the format marks auxiliary. A sidechain is aux; the
-    /// bus a plugin actually processes is not.
+    /// Native role, independent of wiring. CLAP has at most one main port per
+    /// direction, VST3 can declare multiple main buses before the auxiliaries.
     pub is_aux: bool,
 }
 
@@ -295,6 +318,7 @@ pub struct BusInfo {
 /// per-bus getter anywhere.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IoLayout {
+    /// Indices in both arrays are native bus numbers, including inactive buses.
     pub inputs: Vec<BusInfo>,
     pub outputs: Vec<BusInfo>,
     pub accepts_notes: bool,
@@ -302,13 +326,22 @@ pub struct IoLayout {
 }
 
 impl IoLayout {
-    /// Channel width of the main input bus, or zero for an instrument.
+    /// The first declared main bus is the one a width request can change.
     pub fn main_input_channels(&self) -> u16 {
-        self.inputs.first().map_or(0, |b| b.channels)
+        self.inputs
+            .first()
+            .filter(|bus| !bus.is_aux)
+            .map_or(0, |bus| bus.channels)
     }
 
-    /// The aux input buses, in order. These are the sidechain sockets.
+    pub fn main_output_channels(&self) -> u16 {
+        self.outputs
+            .first()
+            .filter(|bus| !bus.is_aux)
+            .map_or(0, |bus| bus.channels)
+    }
+
     pub fn aux_inputs(&self) -> &[BusInfo] {
-        self.inputs.get(1..).unwrap_or(&[])
+        &self.inputs[self.inputs.partition_point(|bus| !bus.is_aux)..]
     }
 }

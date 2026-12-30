@@ -113,9 +113,7 @@ pub trait SubPluginMain {
     /// Auxiliary buses keep their declared widths until activation.
     fn request_main_bus_channels(&mut self, input: u16, output: u16) -> Result<()> {
         let layout = self.io_layout();
-        if layout.main_input_channels() == input
-            && layout.outputs.first().map_or(0, |bus| bus.channels) == output
-        {
+        if layout.main_input_channels() == input && layout.main_output_channels() == output {
             Ok(())
         } else {
             Err(crate::HostError::UnsupportedBusConfig(

@@ -8,11 +8,8 @@
 //!   -> stop_processing() -> deactivate() -> destroy()
 //! ```
 //!
-//! What CLAP does *not* have is bus negotiation. A plugin's audio ports are
-//! whatever it declares; there is no `setBusArrangements` to argue with. That
-//! moves the work from persuading the plugin to matching what it already is,
-//! which is why [`PortLayout`] is read once at load and treated as authority
-//! from then on.
+//! CLAP audio ports have fixed widths until a rescan. Keep the native order
+//! so that activation and processing address the same buses.
 
 use std::cell::Cell;
 use std::ffi::{CString, c_char};
@@ -82,14 +79,6 @@ const MAX_EVENTS_PER_BLOCK: usize = 2048;
 /// value that needs more than this to display is not one a knob can show.
 const PARAM_TEXT_CAPACITY: usize = 256;
 
-/// One audio port a plugin declares.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Port {
-    name: String,
-    channels: u16,
-    is_main: bool,
-}
-
 /// Every audio port of one plugin, in declaration order.
 ///
 /// Read once at load and never re-read while an instance is active: CLAP allows
@@ -97,8 +86,8 @@ struct Port {
 /// through `clap.audio-ports` when it happens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PortLayout {
-    inputs: Vec<Port>,
-    outputs: Vec<Port>,
+    inputs: Vec<BusInfo>,
+    outputs: Vec<BusInfo>,
 }
 
 #[derive(Default)]
@@ -318,16 +307,9 @@ impl ClapPlugin {
 
     /// The plugin's declared audio buses and note capability.
     pub fn io_layout(&self) -> IoLayout {
-        let bus = |p: &Port| BusInfo {
-            name: p.name.clone(),
-            channels: p.channels,
-            // CLAP marks the bus a plugin actually processes; everything else
-            // is auxiliary, which is exactly the core's distinction.
-            is_aux: !p.is_main,
-        };
         IoLayout {
-            inputs: self.ports.inputs.iter().map(bus).collect(),
-            outputs: self.ports.outputs.iter().map(bus).collect(),
+            inputs: self.ports.inputs.clone(),
+            outputs: self.ports.outputs.clone(),
             accepts_notes: self.notes.accepts,
             emits_notes: self.notes.emits,
         }
@@ -1033,7 +1015,7 @@ struct BindingPlan {
 /// papered over. Silently adapting a width is how a compressor ends up ducking
 /// against half a sidechain.
 fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
-    let bind = |ports: &[Port], main: u32, aux: plugin_host_api::AuxBuses, direction: &str| {
+    let bind = |ports: &[BusInfo], main: u32, aux: plugin_host_api::AuxBuses, direction: &str| {
         let mut bindings = Vec::with_capacity(ports.len());
         let mut caller = 0;
         let mut scratch = 0;
@@ -1595,7 +1577,7 @@ unsafe fn read_ports(
         ));
     };
 
-    let side = |is_input: bool| -> Result<Vec<Port>> {
+    let side = |is_input: bool| -> Result<Vec<BusInfo>> {
         let total = unsafe { count(plugin, is_input) };
         (0..total)
             .map(|index| {
@@ -1605,12 +1587,10 @@ unsafe fn read_ports(
                         "audio port enumeration failed".into(),
                     ));
                 }
-                Ok(Port {
+                Ok(BusInfo {
                     name: from_char_array(&raw.name[..CLAP_NAME_SIZE]),
                     channels: raw.channel_count.min(u32::from(u16::MAX)) as u16,
-                    // Port 0 is the main bus by convention even when the flag is
-                    // absent; plugins that only have one often do not set it.
-                    is_main: raw.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 || index == 0,
+                    is_aux: raw.flags & CLAP_AUDIO_PORT_IS_MAIN == 0,
                 })
             })
             .collect()
@@ -1749,11 +1729,11 @@ mod tests {
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 3);
     }
 
-    fn port(name: &str, channels: u16, is_main: bool) -> Port {
-        Port {
+    fn port(name: &str, channels: u16, is_main: bool) -> BusInfo {
+        BusInfo {
             name: name.into(),
             channels,
-            is_main,
+            is_aux: !is_main,
         }
     }
 

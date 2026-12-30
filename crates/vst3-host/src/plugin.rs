@@ -347,8 +347,13 @@ impl Vst3Plugin {
         };
         let mut inputs = current(BusDirections_::kInput as i32);
         let mut outputs = current(BusDirections_::kOutput as i32);
-        for (buses, channels) in [(&mut inputs, input), (&mut outputs, output)] {
-            if let Some(main) = buses.first_mut() {
+        for (buses, declared, channels) in [
+            (&mut inputs, &self.io.inputs, input),
+            (&mut outputs, &self.io.outputs, output),
+        ] {
+            if declared.first().is_some_and(|bus| !bus.is_aux)
+                && let Some(main) = buses.first_mut()
+            {
                 *main = match channels {
                     0 => 0,
                     1 => SpeakerArr::kMono,
@@ -367,9 +372,7 @@ impl Vst3Plugin {
         self.metadata_dirty = true;
         self.metadata_structural = true;
         self.refresh_metadata()?;
-        if self.io.main_input_channels() == input
-            && self.io.outputs.first().map_or(0, |bus| bus.channels) == output
-        {
+        if self.io.main_input_channels() == input && self.io.main_output_channels() == output {
             Ok(())
         } else {
             Err(HostError::UnsupportedBusConfig(
