@@ -42,7 +42,16 @@ pub fn fill_inputs(
             ApiEvent::Param(p) => fill_param(p, map, changes),
             // Only event bus zero is active. A note or CC for another port
             // must never control its counterpart on bus zero.
-            ApiEvent::Note(n) if n.port() > 0 => continue,
+            ApiEvent::Note(n)
+                if n.port() != 0
+                    && !matches!(
+                        n,
+                        NoteEvent::NoteOff { port: -1, .. }
+                            | NoteEvent::Expression { port: -1, .. }
+                    ) =>
+            {
+                continue;
+            }
             ApiEvent::Note(n) => {
                 if let Some((controller, channel, value)) = as_controller(n) {
                     fill_controller(n, midi, controller, channel, value, changes);
@@ -446,15 +455,17 @@ mod tests {
                 sample_offset: 0,
             })
         };
-        let cc = ApiEvent::Note(NoteEvent::Cc {
-            port: 1,
-            channel: 0,
-            cc: 64,
-            value: 1.0,
-            sample_offset: 0,
-        });
+        let cc = |port| {
+            ApiEvent::Note(NoteEvent::Cc {
+                port,
+                channel: 0,
+                cc: 64,
+                value: 1.0,
+                sample_offset: 0,
+            })
+        };
         fill_inputs(
-            &[note(1), cc, note(0)],
+            &[note(1), cc(1), note(-1), cc(-1), note(0)],
             &unit_map(3),
             &midi,
             &changes,
