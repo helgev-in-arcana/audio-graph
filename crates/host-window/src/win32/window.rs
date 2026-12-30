@@ -26,26 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::window::{Size, WindowState};
 
-const CLASS_NAME: &[u16] = &[
-    b'A' as u16,
-    b'u' as u16,
-    b'd' as u16,
-    b'i' as u16,
-    b'o' as u16,
-    b'G' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'p' as u16,
-    b'h' as u16,
-    b'S' as u16,
-    b'u' as u16,
-    b'b' as u16,
-    b'V' as u16,
-    b'i' as u16,
-    b'e' as u16,
-    b'w' as u16,
-    0,
-];
+const CLASS_NAME: windows_sys::core::PCWSTR = windows_sys::w!("AudioGraphSubView");
 
 static CLASS_USERS: Mutex<usize> = Mutex::new(0);
 
@@ -85,7 +66,7 @@ impl WindowClass {
                 hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
                 hbrBackground: COLOR_WINDOW as HBRUSH,
                 lpszMenuName: std::ptr::null(),
-                lpszClassName: CLASS_NAME.as_ptr(),
+                lpszClassName: CLASS_NAME,
                 hIconSm: std::ptr::null_mut(),
             };
             if unsafe { RegisterClassExW(&class) } == 0 {
@@ -104,7 +85,7 @@ impl Drop for WindowClass {
     fn drop(&mut self) {
         let mut users = CLASS_USERS.lock().unwrap();
         *users -= 1;
-        if *users == 0 && unsafe { UnregisterClassW(CLASS_NAME.as_ptr(), self.0) } == 0 {
+        if *users == 0 && unsafe { UnregisterClassW(CLASS_NAME, self.0) } == 0 {
             log::error!(
                 "unregistering window class: {}",
                 std::io::Error::last_os_error()
@@ -167,7 +148,7 @@ impl Window {
                 // window that also insists on its own taskbar button is a
                 // dialog pretending to be an application.
                 if owner.is_null() { WS_EX_APPWINDOW } else { 0 },
-                CLASS_NAME.as_ptr(),
+                CLASS_NAME,
                 wide.as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 x,
