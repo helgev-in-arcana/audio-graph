@@ -102,6 +102,22 @@ pub(crate) struct Window {
     _class: WindowClass,
 }
 
+fn outer_size(size: Size) -> Size {
+    // The requested size is the *client* area the plugin wants; the
+    // window has to be larger by its frame or the editor is cropped.
+    let mut rect = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: size.width,
+        bottom: size.height,
+    };
+    unsafe {
+        AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW);
+    }
+
+    Size::new(rect.right - rect.left, rect.bottom - rect.top)
+}
+
 impl Window {
     pub(crate) fn new(
         title: &str,
@@ -114,24 +130,12 @@ impl Window {
         let mut wide: Vec<u16> = title.encode_utf16().collect();
         wide.push(0);
 
-        // The requested size is the *client* area the plugin wants; the
-        // window has to be larger by its frame or the editor is cropped.
-        let mut rect = windows_sys::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: size.width,
-            bottom: size.height,
-        };
-        unsafe {
-            AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW);
-        }
+        let Size { width, height } = outer_size(size);
 
         // Roughly centred. A window that opens under the DAW's own is worse
         // than one that opens in a slightly odd place.
         let (screen_w, screen_h) =
             unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
         let (x, y) = if screen_w > 0 && screen_h > 0 {
             (
                 ((screen_w - width) / 2).max(0),
@@ -190,21 +194,15 @@ impl Window {
         if hwnd.is_null() {
             return;
         }
-        let mut rect = windows_sys::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: size.width,
-            bottom: size.height,
-        };
+        let Size { width, height } = outer_size(size);
         unsafe {
-            AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
                 0,
                 0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                width,
+                height,
                 SWP_NOMOVE | SWP_NOZORDER,
             );
         }
