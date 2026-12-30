@@ -119,6 +119,8 @@ pub fn run(shared: &Arc<Shared>, context: &Arc<WrapperHostContext>, state: &Tick
         };
         main.host.any_loaded()
     };
+    // Leave latency pending on failure. Publishing the graph would try to
+    // reactivate suspended children before their descriptors are ready.
     if let Err(error) = shared.tick_children() {
         shared.report_error(
             shared.document_generation(),
@@ -126,13 +128,7 @@ pub fn run(shared: &Arc<Shared>, context: &Arc<WrapperHostContext>, state: &Tick
             &error,
         );
         shared.patch().compile_error = Some(error);
-    }
-
-    // After the editors, because a plugin says its latency has moved from its
-    // own main-thread callback and that is what turns one. Recompiling is what
-    // makes the new number the graph's; `Wrapper::process` is what tells the
-    // DAW, being the only place the wrapper is handed something that can.
-    if context.take_latency_change() && shared.refresh_latencies() {
+    } else if context.take_latency_change() && shared.refresh_latencies() {
         shared.publish_graph();
     }
 

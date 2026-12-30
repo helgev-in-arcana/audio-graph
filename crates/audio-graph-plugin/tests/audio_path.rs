@@ -42,6 +42,44 @@ fn playing(name: &str) -> Wrapper {
     wrapper
 }
 
+/// A latency notification must not republish a suspended graph before its descriptor retry succeeds.
+#[test]
+fn latency_waits_for_a_successful_metadata_retry() {
+    use plugin_host::ParamId;
+
+    // The fixture and wrapper export the same CLAP entry, so only load the fixture dynamically.
+    const PARAM_LATENCY: ParamId = ParamId(3);
+    const PARAM_ASK: ParamId = ParamId(5);
+    const LATENCY_CHANGED: f64 = 4.0;
+    const REQUEUE_METADATA: f64 = 10.0;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing("latency-during-refresh");
+    let shared = wrapper.shared().clone();
+    let (_, instance) = child(&shared);
+    let mut daw = Daw::playing();
+    let set = |id, value| {
+        shared
+            .main()
+            .host
+            .set_sub_param(instance, id, value)
+            .unwrap()
+    };
+    set(PARAM_LATENCY, f64::from(LATENCY));
+    // The first callback announces latency for the turn that also refreshes descriptors.
+    for request in [LATENCY_CHANGED, REQUEUE_METADATA] {
+        set(PARAM_ASK, request);
+        Block::silent(64).process(&mut wrapper, &mut daw);
+        wrapper.tick();
+    }
+    assert_eq!(shared.latency(), 0);
+    assert!(shared.patch().compile_error.is_some());
+
+    wrapper.tick();
+    assert_eq!(shared.latency(), LATENCY);
+    assert!(shared.patch().compile_error.is_none());
+    assert!(shared.has_processors());
+}
+
 /// Output-only main channels never displace the sidechain at bus one in either wrapper.
 #[test]
 fn saved_input_buses_keep_their_roles_across_wrappers() {
