@@ -172,7 +172,7 @@ pub fn cached(path: &Path) -> Vec<Module> {
 /// # Threading
 ///
 /// **This loads third-party code.** Call it off the UI thread, on a thread
-/// that has had [`crate::init_thread`] called on it.
+/// that has had [`plugin_host::init_thread`] called on it.
 pub fn refresh(directories: &[PathBuf], cache_path: Option<&Path>) -> Vec<Module> {
     let known = cache_path.map_or_else(Vec::new, cached);
     let mut cache = Cache::default();

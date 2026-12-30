@@ -74,10 +74,8 @@ pub const PARAM_LATENCY: clap_id = 3;
 pub const PARAM_ACTIVE_PORTS: clap_id = 4;
 /// Write-only, and the only way a test can make the plugin call the host.
 ///
-/// Setting it from the main thread while the plugin is inactive — the one
-/// moment all three of these are legal — makes the fixture ask the host for
-/// the thing named by [`Ask`]. Nothing else in the fixture ever calls back, so
-/// a host that drops one of these has nowhere to hide.
+/// Tests use the values in [`ask`] to trigger host requests through the
+/// same parameter path as a plugin edit.
 pub const PARAM_ASK: clap_id = 5;
 /// Read-only, and the only way a test can see which render mode the host
 /// asked for.

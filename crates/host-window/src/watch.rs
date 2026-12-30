@@ -7,9 +7,9 @@
 //! bookkeeping does not, so it is written once here and each backend keeps only
 //! its own vocabulary.
 //!
-//! [`TimerWheel`] is every platform's; [`FdWatch`] is Linux's alone, because
-//! nowhere else does a plugin reach its own event source through a descriptor.
-//!
+//! [`TimerWheel`] runs on every platform. Linux plugins can also register
+//! file descriptors through `FdWatch`.
+
 //! Two rules are the reason this is shared rather than copied. Both are the
 //! kind that is easy to write correctly once and easy to forget the second
 //! time:
@@ -237,7 +237,7 @@ impl<K> Default for TimerWheel<K> {
 impl<K: Copy + PartialEq> TimerWheel<K> {
     /// Start a timer, or re-time one already running under `key`.
     ///
-    /// The period is clamped: see [`MIN_PERIOD`] and [`MAX_PERIOD`].
+    /// Periods are clamped to 8 ms through one hour to bound UI work and avoid timer overflow.
     pub fn arm(&self, key: K, period: Duration) -> bool {
         let Ok(mut timers) = self.timers.lock() else {
             return false;

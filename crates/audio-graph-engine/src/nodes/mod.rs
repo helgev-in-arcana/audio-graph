@@ -512,19 +512,19 @@ impl NodeKind {
         for_kind!(self, node => node.controls(ui, cx))
     }
 
-    /// The title as the canvas shows it — see [`Node::ui_title`].
+    /// The canvas title can include the loaded plugin name supplied by the host.
     #[cfg(feature = "ui")]
     pub fn ui_title(&self, cx: &widgets::NodeUi<'_>) -> String {
         for_kind!(self, node => node.ui_title(cx))
     }
 
-    /// This node's title-bar controls — see [`Node::title_controls`].
+    /// Returns whether the title-bar controls changed the node.
     #[cfg(feature = "ui")]
     pub fn title_controls(&mut self, ui: &mut egui::Ui, cx: &mut widgets::NodeUi<'_>) -> bool {
         for_kind!(self, node => node.title_controls(ui, cx))
     }
 
-    /// The control on one input socket's row — see [`Node::input_control`].
+    /// Connected inputs disable fallback values but still allow choosing a plugin parameter.
     #[cfg(feature = "ui")]
     pub fn input_control(
         &mut self,
@@ -536,7 +536,7 @@ impl NodeKind {
         for_kind!(self, node => node.input_control(ui, port, connected, cx))
     }
 
-    /// The control on one output socket's row — see [`Node::output_control`].
+    /// Returns whether the control beside this output socket changed the node.
     #[cfg(feature = "ui")]
     pub fn output_control(
         &mut self,
@@ -616,10 +616,7 @@ impl NodeGroup {
 
 /// What the editor's "add a node" menu offers, in the order it offers it.
 ///
-/// A free function rather than a method: `catalogue_defaults` returns `Self`,
-/// which would make [`Node`] un-object-safe, and it is not one entry per node
-/// anyway — both halves of a delay arrive together through `Graph::add_delay`
-/// and so are offered here not at all.
+/// Delay endpoints are absent because [`crate::Graph::add_delay`] creates them together.
 #[cfg(feature = "ui")]
 pub fn catalogue() -> Vec<(NodeGroup, &'static str, NodeKind)> {
     let mut out = Vec::new();

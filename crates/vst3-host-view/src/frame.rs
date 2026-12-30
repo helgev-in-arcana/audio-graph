@@ -114,7 +114,7 @@ impl PlugFrame {
     /// Service whatever the plugin registered with the run loop.
     ///
     /// Call once per UI tick, on the thread the editor was opened from. Does
-    /// nothing where there is no run loop to be — see [`run_loop`].
+    /// nothing on platforms where the host does not provide a run loop.
     pub fn tick_run_loop(&self) {
         #[cfg(all(unix, not(target_os = "macos")))]
         self.0.run_loop.dispatch();

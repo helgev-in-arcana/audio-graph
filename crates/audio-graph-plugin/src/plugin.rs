@@ -133,7 +133,7 @@ impl Wrapper {
         &self.shared
     }
 
-    /// What runs a [`Task`] once it has reached the main thread.
+    /// Runs the wrapper's periodic work on the host's main thread.
     ///
     /// Queried once, at instance creation, before [`Wrapper::start_ticking`].
     pub fn task_executor(&mut self) -> impl Fn(Task) + Send + 'static {

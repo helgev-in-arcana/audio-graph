@@ -72,7 +72,7 @@ pub struct BlockContext {
     pub offset: u32,
     /// Frames in the whole DAW block, which is how the audio buffers are
     /// packed. Only [`Op::Follow`] needs it — it is the one parameter op that
-    /// reads one. See [`Window`].
+    /// reads one.
     pub block: u32,
     /// Which row this is, counting from the start of the DAW's block.
     ///
@@ -453,7 +453,7 @@ impl Engine {
     /// in a timeline is not a way of asking to undo it.
     ///
     /// The DAW is told nothing about the notes dropped here, because it is the
-    /// one that jumped. See [`NoteLedger::clear`].
+    /// one that jumped.
     pub fn reset(&mut self) {
         self.ledger.clear();
         self.reset_custom(ResetReason::Transport);
@@ -684,7 +684,7 @@ impl Engine {
     /// The finest granularity anything in the active program runs at.
     ///
     /// A summary: the program is cut into stages and only the one holding a
-    /// delay line's two ends runs a sub-block at a time. See [`Stage`].
+    /// delay line's two ends runs a sub-block at a time.
     pub fn chunking(&self) -> Chunking {
         let looped = self.program.as_ref().is_some_and(|program| {
             program
