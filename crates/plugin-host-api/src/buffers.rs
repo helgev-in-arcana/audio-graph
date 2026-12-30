@@ -299,6 +299,25 @@ impl<'a> AudioBuffers<'a> {
             && self.aux_outputs == config.aux_outputs
     }
 
+    /// Return the status to report immediately when no native call should be made.
+    /// Check capacity even on empty blocks, but leave pending edits for the next real block.
+    pub fn prepare_input<'e>(
+        &mut self,
+        config: &AudioConfig,
+        events: &'e [crate::Event],
+    ) -> std::ops::ControlFlow<crate::ProcessStatus, crate::BlockEvents<'e>> {
+        if self.matches_config(config) && events.len() <= config.max_input_events as usize {
+            if self.frame_count == 0 {
+                return std::ops::ControlFlow::Break(crate::ProcessStatus::Continue);
+            }
+            if let Some(batch) = crate::BlockEvents::new(events, self.frame_count) {
+                return std::ops::ControlFlow::Continue(batch);
+            }
+        }
+        self.clear_output();
+        std::ops::ControlFlow::Break(crate::ProcessStatus::Error)
+    }
+
     /// Contiguous input channel, only available in planar layout.
     pub fn input_channel(&self, channel: u32) -> Option<&[f32]> {
         if self.layout != BufferLayout::Planar || channel >= self.input_channels {
@@ -417,6 +436,29 @@ mod tests {
             u32::MAX,
             BufferLayout::Planar,
         );
+    }
+
+    /// A zero-length call never enters DSP, and bad offsets silence the whole block.
+    #[test]
+    fn validation_finishes_before_native_delivery() {
+        use crate::{Event, ParamEvent, ParamId, ProcessStatus};
+        let config = AudioConfig::default();
+        let late = Event::Param(ParamEvent::GestureEnd {
+            id: ParamId(1),
+            sample_offset: 4,
+        });
+        let mut empty = AudioBuffers::new(&[], &mut [], 2, 2, 0, BufferLayout::Planar);
+        assert_eq!(
+            empty.prepare_input(&config, &[late]).break_value(),
+            Some(ProcessStatus::Continue)
+        );
+        let mut output = [1.; 8];
+        let mut buffers = AudioBuffers::new(&[0.; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+        assert_eq!(
+            buffers.prepare_input(&config, &[late]).break_value(),
+            Some(ProcessStatus::Error)
+        );
+        assert_eq!(output, [0.; 8]);
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub use buffers::{
     AudioBuffers, AudioConfig, AuxBuses, BufferLayout, DEFAULT_MAX_INPUT_EVENTS, MAX_AUX_BUSES,
 };
 pub use events::{
-    Event, EventSink, NoteEvent, NoteExpression, NoteId, ParamEvent, Target, TimeContext,
-    note_id_from_wire, note_id_to_wire,
+    BlockEvents, Event, EventSink, NoteEvent, NoteExpression, NoteId, ParamEvent, Target,
+    TimeContext, note_id_from_wire, note_id_to_wire,
 };
 pub use ownership::{MainThread, Processor, reclaim_main_thread};
 pub use params::{

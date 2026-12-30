@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::schedule::{ScheduleView, clamp_resolution, rows_for};
 use plugin_host::{
-    AudioBuffers, AudioConfig, ClassInfo, Event, EventSink, MainThread, ParamEvent, ParamId,
-    ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
+    AudioBuffers, AudioConfig, BlockEvents, ClassInfo, Event, EventSink, MainThread, ParamEvent,
+    ParamId, ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
     SubPluginProcessor, Target, TimeContext,
 };
 
@@ -794,23 +794,22 @@ impl SubHostProcessor {
         context: &TimeContext,
         out_events: &mut EventSink,
     ) -> ProcessStatus {
-        if chunk.end.checked_sub(chunk.start) != Some(buffers.frame_count())
-            || chunk.end > slots.frames()
-            || slots.frames() > self.config.max_block_size
-            || slots.lanes() != self.lanes
-            || slots.resolution() < self.resolution
-            || !events.is_sorted_by_key(Event::sample_offset)
-            || events.iter().any(|e| e.sample_offset() >= slots.frames())
-        {
+        let Some(events) = BlockEvents::new(events, slots.frames()).filter(|_| {
+            chunk.end.checked_sub(chunk.start) == Some(buffers.frame_count())
+                && chunk.end <= slots.frames()
+                && slots.frames() <= self.config.max_block_size
+                && slots.lanes() == self.lanes
+                && slots.resolution() >= self.resolution
+        }) else {
             buffers.clear_output();
             self.forget_values();
             return ProcessStatus::Error;
-        }
+        };
         self.scratch.clear();
         let mut complete = true;
         // At equal offsets automation precedes incoming events, including
         // the final point of a linear ramp.
-        let mut incoming = slice(events, &chunk).iter().peekable();
+        let mut incoming = events.in_range(chunk.clone()).iter().peekable();
         let mut append_before = |scratch: &mut Vec<Event>, boundary: u32| {
             let mut complete = true;
             while let Some(event) = incoming.next_if(|e| e.sample_offset() < boundary) {
@@ -1062,18 +1061,6 @@ impl crate::instances::AudioInstances for BoundInstances<'_> {
         self.processors.failed |= status == ProcessStatus::Error;
         self.out_events.collect(processor.source, chunk.offset);
     }
-}
-
-/// Returns the slice of events falling within the sample offset range of
-/// `chunk`.
-///
-/// The stream is sorted, so this is a range rather than a filter — which is
-/// what makes it free of allocation, and free of any per-event work at all on
-/// the blocks where every event falls in the first chunk.
-fn slice<'a>(events: &'a [Event], chunk: &Range<u32>) -> &'a [Event] {
-    let start = events.partition_point(|e| e.sample_offset() < chunk.start);
-    let end = events.partition_point(|e| e.sample_offset() < chunk.end);
-    &events[start..end.max(start)]
 }
 
 fn chunk_context(mut context: TimeContext, offset: u32, sample_rate: f64) -> TimeContext {

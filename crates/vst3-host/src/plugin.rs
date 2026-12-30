@@ -1065,18 +1065,11 @@ impl SubPluginProcessor for Vst3Processor {
         context: &TimeContext,
         out_events: &mut EventSink,
     ) -> ProcessStatus {
-        // More events than the caller said it would send would not fit, and
-        // a prefix of them is not what the caller asked for either.
-        if !buffers.matches_config(&self.config)
-            || events.len() > self.config.max_input_events as usize
-        {
-            buffers.clear_output();
-            return ProcessStatus::Error;
-        }
+        let events = match buffers.prepare_input(&self.config, events) {
+            std::ops::ControlFlow::Continue(events) => events.as_slice(),
+            std::ops::ControlFlow::Break(status) => return status,
+        };
         let frames = buffers.frame_count();
-        if frames == 0 {
-            return ProcessStatus::Continue;
-        }
 
         self.input_changes.clear();
         self.output_changes.clear();
@@ -1099,11 +1092,7 @@ impl SubPluginProcessor for Vst3Processor {
             &self.input_changes,
             &self.input_events,
         );
-        if self.input_changes.overflowed()
-            || self.input_events.overflowed()
-            || !events.is_sorted_by_key(Event::sample_offset)
-            || events.iter().any(|event| event.sample_offset() >= frames)
-        {
+        if self.input_changes.overflowed() || self.input_events.overflowed() {
             buffers.clear_output();
             return ProcessStatus::Error;
         }

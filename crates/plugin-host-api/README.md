@@ -120,7 +120,9 @@ blocks return `Error` with cleared audio; zero-frame blocks do not call native D
 `AudioConfig::max_input_events` is the caller's bound on the events one
 `process` call is handed. Backends reserve their input buffers for it at
 activation and reject a longer batch whole, before any of it reaches the plugin.
-Input events must be ordered by their sample offsets and fall inside the block.
+A borrowed `BlockEvents` checks order and offsets once for each input slice.
+`AudioBuffers::prepare_input` also checks activation bounds before either
+backend can convert events or consume pending edits.
 After `ProcessStatus::Error`, reset held-note state before resuming processing.
 
 Prepare `EventSink::with_capacity` off the audio thread. `push` never grows it;
