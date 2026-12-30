@@ -842,6 +842,8 @@ impl SubPluginMain for Vst3Plugin {
         config.validate()?;
         reclaim_main_thread();
         self.tick();
+        // A controller can invalidate its mapping while receiving DSP feedback.
+        self.apply_restart_requests();
         if self.metadata_dirty {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),

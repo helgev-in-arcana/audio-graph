@@ -221,6 +221,7 @@ const ASK_RESTART: f64 = 1.0;
 const ASK_AUDIO_PORTS_RESCAN: f64 = 2.0;
 const ASK_NOTE_PORTS_RESCAN: f64 = 3.0;
 const ASK_LATENCY_CHANGED: f64 = 4.0;
+const ASK_RESTART_ON_CALLBACK: f64 = 6.0;
 /// What the fixture is told to claim before it says its latency moved.
 const NEW_LATENCY: u32 = 128;
 
@@ -588,7 +589,9 @@ fn refreshing_descriptors_does_not_pump_callbacks() {
     )
     .unwrap();
     plugin.set_param(PARAM_ASK, 8.0).unwrap();
-    plugin.set_param(PARAM_ASK, 6.0).unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
     assert_eq!(
         plugin.refresh_metadata().unwrap(),
         plugin_host_api::MetadataUpdate::Refreshed
@@ -607,13 +610,37 @@ fn callback_requests_are_not_lost_while_servicing() {
     let host = Arc::new(RecordingHost::default());
     let mut plugin =
         ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", host.clone()).unwrap();
-    plugin.set_param(PARAM_ASK, 6.0).unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
     plugin.tick();
     assert!(host.reasons.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*host.reasons.lock().unwrap(), [RestartReason::IoConfig]);
     plugin.tick();
     assert_eq!(host.reasons.lock().unwrap().len(), 1);
+}
+
+/// An activation cannot proceed with a layout invalidated by its own main-thread callback.
+#[test]
+fn activation_observes_a_restart_from_the_callback() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
+    assert!(plugin.activate(lifecycle_config()).is_err());
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        plugin_host_api::MetadataUpdate::Refreshed
+    );
+    plugin.activate(lifecycle_config()).unwrap().deactivate();
 }
 
 /// Descriptors change atomically, and only structural changes require giving back the processor.

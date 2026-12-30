@@ -904,8 +904,9 @@ impl SubPluginMain for ClapPlugin {
             }
         }
 
-        let requests = self.instance.get().host.take_requests();
-        self.apply(requests);
+        // A callback or flush may have requested a restart. Leave any new
+        // callbacks queued until the next main-thread turn.
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
         if self.rescan != Rescan::None {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),
