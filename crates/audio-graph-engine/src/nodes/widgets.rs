@@ -164,6 +164,29 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
     }
 }
 
+/// Five milliseconds soften abrupt gain changes while using only 4% of a
+/// sixteenth note at 120 bpm.
+pub(super) const DEFAULT_FADE_MS: f64 = 5.0;
+
+pub(super) fn fade_controls(
+    ui: &mut egui::Ui,
+    fade_in_ms: &mut f64,
+    fade_out_ms: &mut f64,
+    hint: &str,
+) -> bool {
+    let mut changed = false;
+    for (label, value) in [("fade in (ms)", fade_in_ms), ("fade out (ms)", fade_out_ms)] {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            changed |= ui
+                .add(bounded_drag(value, super::persistence::FADE_MS).speed(0.1))
+                .on_hover_text(hint)
+                .changed();
+        });
+    }
+    changed
+}
+
 pub(super) fn gate_controls(ui: &mut egui::Ui, threshold: &mut f64, invert: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {

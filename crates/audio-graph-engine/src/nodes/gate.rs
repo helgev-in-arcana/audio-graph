@@ -4,22 +4,13 @@ use crate::compile::{AudioCx, CompileError, ParamCx};
 use crate::ir::{AudioOp, MixIn, Op, Operand};
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
-use crate::nodes::widgets::NodeUi;
+use crate::nodes::widgets::{DEFAULT_FADE_MS, NodeUi, fade_controls};
 use crate::port::{Port, PortKey, PortType};
 
 /// Gain level in decibels when the gate is closed (-100 dB represents mute).
 const CLOSED_DB: f64 = -100.0;
 /// Gain level in decibels when the gate is open (0 dB represents unity gain).
 const OPEN_DB: f64 = 0.0;
-
-/// How long the gain takes to travel between shut and open, in milliseconds.
-///
-/// Long enough that gating a loud signal does not click — a step of full scale
-/// is a click whatever the material — and short enough that a gate used
-/// rhythmically still sounds like it opens on the beat: 5 ms is under a
-/// hundredth of a sixteenth note at 120 bpm.
-#[cfg(feature = "ui")]
-const FADE_MS: f64 = 5.0;
 
 /// Gates an audio signal based on whether a parameter control value meets a threshold.
 ///
@@ -51,18 +42,12 @@ crate::nodes::persistence::impl_codec!(
     |node: &Gate| {
         super::persistence::audio_channels(node.channels)?;
         super::persistence::finite([node.threshold])?;
-        super::persistence::bounded("fade in (ms)", node.fade_in_ms, super::persistence::FADE_MS)?;
-        super::persistence::bounded(
-            "fade out (ms)",
-            node.fade_out_ms,
-            super::persistence::FADE_MS,
-        )
+        super::persistence::fade_times(node.fade_in_ms, node.fade_out_ms)
     },
-    |node: &mut Gate| {
-        use super::persistence::{FADE_MS, clamp};
-        node.fade_in_ms = clamp(node.fade_in_ms, FADE_MS);
-        node.fade_out_ms = clamp(node.fade_out_ms, FADE_MS);
-    }
+    |node: &mut Gate| super::persistence::clamp_fade_times(
+        &mut node.fade_in_ms,
+        &mut node.fade_out_ms
+    )
 );
 
 impl Gate {
@@ -178,20 +163,12 @@ impl Node for Gate {
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
         let mut changed = super::widgets::gate_controls(ui, &mut self.threshold, &mut self.invert);
-        for (label, value) in [
-            ("fade in (ms)", &mut self.fade_in_ms),
-            ("fade out (ms)", &mut self.fade_out_ms),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                changed |= ui
-                    .add(
-                        super::widgets::bounded_drag(value, super::persistence::FADE_MS).speed(0.1),
-                    )
-                    .on_hover_text("zero switches hard, which clicks on anything loud")
-                    .changed();
-            });
-        }
+        changed |= fade_controls(
+            ui,
+            &mut self.fade_in_ms,
+            &mut self.fade_out_ms,
+            "zero switches hard, which clicks on anything loud",
+        );
         changed
     }
 }
@@ -205,8 +182,8 @@ impl Gate {
                 channels: 2,
                 threshold: 0.5,
                 invert: false,
-                fade_in_ms: FADE_MS,
-                fade_out_ms: FADE_MS,
+                fade_in_ms: DEFAULT_FADE_MS,
+                fade_out_ms: DEFAULT_FADE_MS,
             },
         )]
     }
