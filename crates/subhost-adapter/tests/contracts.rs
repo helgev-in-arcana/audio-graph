@@ -150,6 +150,28 @@ fn rollback_to_an_empty_instance_leaves_the_slot_unresolved() {
     assert_eq!(host.slots().resolved(0).unwrap().id, ParamId(0));
 }
 
+/// A later child's rejected layout releases earlier activations, even across a vacant slot.
+#[test]
+fn partial_activation_can_be_retried() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("activation-retry");
+    let mut host = host();
+    host.load(0, &path, None).unwrap();
+    host.load(2, &path, None).unwrap();
+    let mono = subhost_adapter::InstanceIo {
+        instance: 2,
+        input_channels: 2,
+        output_channels: 1,
+        aux_inputs: vec![],
+        aux_outputs: vec![],
+    };
+    assert!(host.activate(audio_config(), &[mono], &[]).is_err());
+    let mut processors = host.activate(audio_config(), &[], &[]).unwrap();
+    assert!(processors.get_mut(0).is_some());
+    assert!(processors.get_mut(1).is_none());
+    assert!(processors.get_mut(2).is_some());
+}
+
 /// Invalid preparation is rejected before native activation and remains retryable.
 #[test]
 fn activation_validates_lanes_and_instance_io() {

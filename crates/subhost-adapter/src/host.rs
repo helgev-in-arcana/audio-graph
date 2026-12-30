@@ -72,6 +72,65 @@ struct Loaded {
     reference: SubPluginRef,
 }
 
+impl Loaded {
+    /// Resolves all parameter targets for a given instance into
+    /// `(lane_index, ResolvedTarget)` pairs.
+    ///
+    /// Two sources, one shape: the slot table is the DAW's automation lanes,
+    /// and the lanes past it are whatever else the caller drives directly. The
+    /// merge in `SubHostProcessor::process` does not care which is which.
+    fn targets_for(
+        &self,
+        slots: &SlotTable,
+        priority: TargetPriority,
+        direct: &[ParamTarget],
+    ) -> Result<Vec<(usize, ResolvedTarget)>, String> {
+        // Only the slots bound against *this* instance. Handing every
+        // instance the whole table would make one slot drive the same
+        // parameter on every copy.
+        let instance = self.source.index;
+        let mut targets = slots.active_targets(instance);
+        let bound = targets.len();
+        let params = self.plugin.params();
+        for (lane, target) in direct.iter().enumerate() {
+            if target.instance != instance {
+                continue;
+            }
+            let Some(info) = params.iter().find(|p| p.id.0 == target.param) else {
+                // The parameter went away with a plugin update. The socket
+                // stays in the graph, the same way an unresolved binding
+                // stays in the slot table.
+                continue;
+            };
+            targets.push((
+                slots.count() + lane,
+                ResolvedTarget {
+                    instance: target.instance,
+                    id: info.id,
+                },
+            ));
+        }
+        if priority == TargetPriority::PreferSlots {
+            targets.rotate_left(bound);
+        }
+        let mut resolved: Vec<(usize, ResolvedTarget)> = Vec::new();
+        for candidate in targets {
+            if let Some(previous) = resolved.iter_mut().find(|(_, t)| t.id == candidate.1.id) {
+                if priority == TargetPriority::RejectConflicts {
+                    return Err(format!(
+                        "multiple lanes target parameter {} on instance {instance}",
+                        candidate.1.id.0
+                    ));
+                }
+                *previous = candidate;
+            } else {
+                resolved.push(candidate);
+            }
+        }
+        Ok(resolved)
+    }
+}
+
 /// Holds the previous occupant until the caller accepts the new one's configuration.
 #[must_use = "drop to accept the installed instance, or roll it back"]
 pub struct Replacement {
@@ -529,72 +588,6 @@ impl SubHost {
         Ok(())
     }
 
-    /// Resolves all parameter targets for a given instance into
-    /// `(lane_index, ResolvedTarget)` pairs.
-    ///
-    /// Two sources, one shape: the slot table is the DAW's automation lanes,
-    /// and the lanes past it are whatever else the caller drives directly. The
-    /// merge in `SubHostProcessor::process` does not care which is which.
-    fn targets_for(
-        &self,
-        instance: usize,
-        direct: &[ParamTarget],
-    ) -> Result<Vec<(usize, ResolvedTarget)>, String> {
-        // Only the slots bound against *this* instance. Handing every
-        // instance the whole table would make one slot drive the same
-        // parameter on every copy.
-        let mut targets = self.slots.active_targets(instance as u32);
-        let slots = targets.len();
-        let params = self.params(instance);
-        for (lane, target) in direct.iter().enumerate() {
-            if target.instance as usize != instance {
-                continue;
-            }
-            let Some(info) = params.iter().find(|p| p.id.0 == target.param) else {
-                // The parameter went away with a plugin update. The socket
-                // stays in the graph, the same way an unresolved binding
-                // stays in the slot table.
-                continue;
-            };
-            targets.push((
-                self.slots.count() + lane,
-                ResolvedTarget {
-                    instance: target.instance,
-                    id: info.id,
-                },
-            ));
-        }
-        if self.config.target_priority == TargetPriority::PreferSlots {
-            targets.rotate_left(slots);
-        }
-        let mut resolved: Vec<(usize, ResolvedTarget)> = Vec::new();
-        for candidate in targets {
-            if let Some(previous) = resolved.iter_mut().find(|(_, t)| t.id == candidate.1.id) {
-                if self.config.target_priority == TargetPriority::RejectConflicts {
-                    return Err(format!(
-                        "multiple lanes target parameter {} on instance {instance}",
-                        candidate.1.id.0
-                    ));
-                }
-                *previous = candidate;
-            } else {
-                resolved.push(candidate);
-            }
-        }
-        Ok(resolved)
-    }
-
-    /// Activates all loaded sub-plugins for audio processing.
-    ///
-    /// All or nothing: if one instance refuses the configuration, the ones
-    /// already activated are wound back rather than left running, because a
-    /// half-activated set is a state no later call knows how to handle.
-    ///
-    /// `io` specifies per-instance audio bus configurations (main and aux
-    /// channels). It comes from the caller rather than from the plugin,
-    /// because whether a sidechain is switched on depends on whether anything
-    /// was wired to it. An instance `io` does not mention is activated with
-    /// `config` as it stands.
     /// The finest parameter resolution the processors of the next
     /// [`activate`][Self::activate] will be driven at.
     ///
@@ -615,6 +608,17 @@ impl SubHost {
         self.resolution
     }
 
+    /// Activates all loaded sub-plugins for audio processing.
+    ///
+    /// All or nothing: if one instance refuses the configuration, the ones
+    /// already activated are wound back rather than left running, because a
+    /// half-activated set is a state no later call knows how to handle.
+    ///
+    /// `io` specifies per-instance audio bus configurations (main and aux
+    /// channels). It comes from the caller rather than from the plugin,
+    /// because whether a sidechain is switched on depends on whether anything
+    /// was wired to it. An instance `io` does not mention is activated with
+    /// `config` as it stands.
     pub fn activate(
         &mut self,
         config: AudioConfig,
@@ -661,20 +665,15 @@ impl SubHost {
                 .ok_or("event capacity overflow")
         };
 
-        let mut processors: Vec<Option<SubHostProcessor>> = Vec::new();
-        for instance in 0..self.instances.len() {
-            if self.at(instance).is_none() {
+        let mut processors = Vec::with_capacity(self.instances.len());
+        for (instance, loaded) in self.instances.iter_mut().enumerate() {
+            let Some(loaded) = loaded else {
                 processors.push(None);
                 continue;
-            }
-            // Before the plugin is borrowed for activation, because this
-            // reads both the slot table and the plugin's parameter list.
-            let targets = self.targets_for(instance, direct)?;
-            let capacity = capacity(targets.len())?;
-            let Some(loaded) = self.at_mut(instance) else {
-                unreachable!("checked just above")
             };
-            // Apply per-instance bus configuration overrides if specified.
+            let loaded = loaded.get_mut();
+            let targets = loaded.targets_for(&self.slots, self.config.target_priority, direct)?;
+            let capacity = capacity(targets.len())?;
             let config = AudioConfig {
                 max_input_events: capacity as u32,
                 ..match io.iter().find(|e| e.instance as usize == instance) {
@@ -682,38 +681,24 @@ impl SubHost {
                     None => config,
                 }
             };
-            match loaded.plugin.activate(config) {
-                Ok(processor) => {
-                    let latency = loaded.plugin.latency_samples();
-                    let note_end_ports = loaded.plugin.note_end_ports();
-                    let interpolation = loaded.plugin.capabilities().param_interpolation;
-                    let source = loaded.source;
-                    self.latencies[instance] = latency;
-                    processors.push(Some(SubHostProcessor {
-                        source,
-                        config,
-                        lanes: self.config.lanes,
-                        processor,
-                        note_end_ports,
-                        last_sent: vec![f64::NAN; targets.len()],
-                        targets,
-                        interpolation,
-                        resolution: self.resolution,
-                        scratch: Vec::with_capacity(capacity),
-                    }));
-                }
-                Err(e) => {
-                    let message = e.to_string();
-                    SubHostProcessors {
-                        entries: processors,
-                        failed: false,
-                    }
-                    .deactivate();
-                    return Err(message);
-                }
-            }
+            let processor = loaded.plugin.activate(config).map_err(|e| e.to_string())?;
+            let latency = loaded.plugin.latency_samples();
+            let note_end_ports = loaded.plugin.note_end_ports();
+            let interpolation = loaded.plugin.capabilities().param_interpolation;
+            self.latencies[instance] = latency;
+            processors.push(Some(SubHostProcessor {
+                source: loaded.source,
+                config,
+                lanes: self.config.lanes,
+                processor,
+                note_end_ports,
+                last_sent: vec![f64::NAN; targets.len()],
+                targets,
+                interpolation,
+                resolution: self.resolution,
+                scratch: Vec::with_capacity(capacity),
+            }));
         }
-
         Ok(SubHostProcessors {
             entries: processors,
             failed: false,
