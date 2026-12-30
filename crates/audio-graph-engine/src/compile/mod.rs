@@ -117,7 +117,6 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     let graph = &resolved;
     let mut order: Vec<NodeId> = Vec::new();
     let mut mark = vec![Mark::New; graph.nodes.len()];
-    let index: Vec<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
 
     // Only what feeds an output matters: a node the user has dropped on the
     // canvas but not wired up yet must cost the audio thread nothing.
@@ -125,19 +124,18 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     // Every sink is a root. `DelayWrite` is one even though nothing reads it —
     // that is exactly what makes a delay line a graph cut rather than an edge.
     // So is anything the user has marked always-on.
-    let sinks: Vec<NodeId> = graph
+    let sinks = graph
         .nodes
         .iter()
         .filter(|n| n.always_on || n.kind.is_sink())
-        .map(|n| n.id)
-        .collect();
+        .map(|n| n.id);
 
     // Delay lines, numbered in the order their endpoints appear. Done before the
     // walk so that a `DelayRead` compiled early already knows its line index.
     let lines = collect_lines(graph)?;
 
-    for &root in &sinks {
-        visit(graph, &index, root, &mut mark, &mut order)?;
+    for root in sinks {
+        visit(graph, root, &mut mark, &mut order)?;
     }
 
     // Where the graph has to be cut, and what each piece runs at. All three
@@ -317,12 +315,11 @@ enum Mark {
 /// finishes: a node is appended only once everything it reads is already in.
 fn visit(
     graph: &ResolvedGraph,
-    index: &[NodeId],
     id: NodeId,
     mark: &mut [Mark],
     order: &mut Vec<NodeId>,
 ) -> Result<(), CompileError> {
-    let Some(pos) = index.iter().position(|&n| n == id) else {
+    let Some(pos) = graph.nodes.iter().position(|n| n.id == id) else {
         return Ok(());
     };
     match mark[pos] {
@@ -333,10 +330,10 @@ fn visit(
     mark[pos] = Mark::Open;
 
     let node = &graph.nodes[pos];
-    for port in 0..node.kind.input_ports().len() {
+    for port in 0..node.inputs.len() {
         let port = u8::try_from(port).expect("resolved port count");
         if let Some((from, _)) = graph.source_of(id, port) {
-            visit(graph, index, from, mark, order)?;
+            visit(graph, from, mark, order)?;
         }
     }
 

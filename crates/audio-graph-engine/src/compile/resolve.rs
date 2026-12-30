@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::graph::{Endpoint, Graph, Node, NodeId};
+use crate::graph::{Endpoint, Graph, NodeId};
 use crate::ir::{MAX_CHANNELS, UnresolvedLink, UnresolvedReason};
 use crate::nodes::NodeKind;
 use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType};
@@ -21,17 +21,18 @@ pub(super) struct LocalLink {
     pub to_port: u8,
 }
 
-struct NodePorts {
-    id: NodeId,
-    inputs: Vec<Port>,
-    outputs: Vec<Port>,
+pub(super) struct ResolvedNode<'a> {
+    pub id: NodeId,
+    pub kind: &'a NodeKind,
+    pub always_on: bool,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
 }
 
 pub(super) struct ResolvedGraph<'a> {
-    pub nodes: Vec<&'a Node>,
+    pub nodes: Vec<ResolvedNode<'a>>,
     pub links: Vec<LocalLink>,
     pub unresolved: Vec<UnresolvedLink>,
-    ports: Vec<NodePorts>,
     instances: &'a [(NodeId, u32)],
 }
 
@@ -57,7 +58,6 @@ impl<'a> ResolvedGraph<'a> {
         let mut ids = HashSet::new();
         let mut detached = HashSet::new();
         let mut nodes = Vec::with_capacity(graph.nodes.len());
-        let mut ports = Vec::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
             if !ids.insert(node.id) {
                 return Err(invalid("duplicate node identity"));
@@ -78,7 +78,6 @@ impl<'a> ResolvedGraph<'a> {
                     }
                 }
             }
-            nodes.push(node);
             let inputs = node.kind.input_ports();
             let outputs = node.kind.output_ports();
             for direction in [&inputs, &outputs] {
@@ -106,7 +105,9 @@ impl<'a> ResolvedGraph<'a> {
                     }
                 }
             }
-            ports.push(NodePorts {
+            nodes.push(ResolvedNode {
+                kind: &node.kind,
+                always_on: node.always_on,
                 id: node.id,
                 inputs,
                 outputs,
@@ -116,7 +117,6 @@ impl<'a> ResolvedGraph<'a> {
             nodes,
             links: Vec::new(),
             unresolved: Vec::new(),
-            ports,
             instances: env.instances,
         };
         for (link_index, link) in graph.links.iter().enumerate() {
@@ -162,7 +162,7 @@ impl<'a> ResolvedGraph<'a> {
     }
 
     fn local(&self, endpoint: Endpoint, input: bool) -> Option<(u8, PortType)> {
-        let ports = self.ports.iter().find(|ports| ports.id == endpoint.node)?;
+        let ports = self.node(endpoint.node)?;
         let ports = if input { &ports.inputs } else { &ports.outputs };
         let (index, port) = ports
             .iter()
@@ -172,16 +172,11 @@ impl<'a> ResolvedGraph<'a> {
     }
 
     pub fn output_key(&self, node: NodeId, port: u8) -> PortKey {
-        self.ports
-            .iter()
-            .find(|ports| ports.id == node)
-            .expect("resolved node ports")
-            .outputs[usize::from(port)]
-        .key
+        self.node(node).expect("resolved node ports").outputs[usize::from(port)].key
     }
 
-    pub fn node(&self, id: NodeId) -> Option<&'a Node> {
-        self.nodes.iter().find(|node| node.id == id).copied()
+    pub fn node(&self, id: NodeId) -> Option<&ResolvedNode<'a>> {
+        self.nodes.iter().find(|node| node.id == id)
     }
 
     pub fn instance(&self, node: NodeId) -> u32 {

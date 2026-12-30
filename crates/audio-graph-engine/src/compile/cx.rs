@@ -17,7 +17,7 @@
 //! each node.
 
 use super::audio::Audio;
-use super::resolve::ResolvedGraph as Graph;
+use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
 use super::{CompileError, Line};
 use crate::ir::{
     AudioKernel, AudioOp, Buf, CustomAudio, CustomParam, MAX_AUDIO_DELAY_LINES, MAX_AUDIO_LANES,
@@ -41,7 +41,6 @@ pub(crate) const MAX_GATED_OUTPUTS: usize =
     crate::port::MAX_PORTS_PER_DIRECTION - OUTPUT_SOCKET as usize;
 
 use crate::compile::notes::Notes;
-use crate::nodes::NodeKind;
 use crate::port::PortType;
 use subhost_adapter::{InstanceIo, ParamTarget};
 
@@ -630,40 +629,34 @@ impl<'a> AudioCx<'a> {
     /// Audio lines are numbered among themselves: their rings are a scarcer
     /// resource than a param line's, so they get their own ceiling and their
     /// own index space.
-    pub(super) fn begin(&mut self, id: NodeId, kind: &NodeKind) {
+    pub(super) fn begin(&mut self, node: &ResolvedNode<'_>) {
+        let id = node.id;
         self.id = id;
-        let ports = kind.input_ports();
-        let audio = || {
-            ports
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| matches!(p.ty, PortType::Audio { .. }))
-        };
-        self.source_widths = audio()
-            .map(|(_, p)| match p.ty {
-                PortType::Audio { channels } => channels,
-                _ => 0,
-            })
-            .collect();
-        self.sources = audio()
-            .map(|(port, _)| {
-                self.graph
-                    .source_of(id, port as u8)
-                    .and_then(|(from, from_port)| {
-                        self.produced
-                            .iter()
-                            .find(|p| p.node == from && p.port == from_port)
-                    })
-                    .map(|p| (p.buf, p.latency))
-            })
-            .collect();
+        self.source_widths.clear();
+        self.sources.clear();
+        for (port, input) in node.inputs.iter().enumerate() {
+            let PortType::Audio { channels } = input.ty else {
+                continue;
+            };
+            let source = self
+                .graph
+                .source_of(id, port as u8)
+                .and_then(|(from, from_port)| {
+                    self.produced
+                        .iter()
+                        .find(|p| p.node == from && p.port == from_port)
+                })
+                .map(|p| (p.buf, p.latency));
+            self.source_widths.push(channels);
+            self.sources.push(source);
+        }
         self.readers = self
             .graph
             .links
             .iter()
             .filter(|l| l.from == id && self.runs(l.to))
             .count();
-        self.out_width = match kind.output_ports().first().map(|p| p.ty) {
+        self.out_width = match node.outputs.first().map(|p| p.ty) {
             Some(PortType::Audio { channels }) => channels,
             _ => 0,
         };

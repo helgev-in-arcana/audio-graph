@@ -62,7 +62,7 @@ pub(super) fn compile_audio(
                 continue;
             }
             let node = graph.node(id).expect("ordering only contains real nodes");
-            cx.begin(id, &node.kind);
+            cx.begin(node);
             node.kind.compile_audio(&mut cx)?;
         }
         cx.close_stage();

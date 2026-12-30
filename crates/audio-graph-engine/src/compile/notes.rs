@@ -15,7 +15,7 @@
 //! parameter pass needs buffers — down to one deferred field rather than a
 //! second traversal.
 
-use super::resolve::ResolvedGraph as Graph;
+use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
 use crate::compile::stages::Plan;
 use crate::graph::NodeId;
 use crate::ir::{
@@ -23,7 +23,6 @@ use crate::ir::{
     MAX_NOTE_EMITS, MAX_TREMOLOS, NoteBuf, NoteKernel, NoteOp, NoteParamBinding, NoteStream,
     NoteStreamKind, Span,
 };
-use crate::nodes::NodeKind;
 
 use super::CompileError;
 
@@ -192,7 +191,7 @@ pub(super) fn compile_notes(
                 continue;
             }
             let node = graph.node(id).expect("ordering only contains real nodes");
-            route(graph, order, &mut notes, id, &node.kind)?;
+            route(graph, order, &mut notes, node)?;
             notes.stages.resize(notes.ops.len(), stage);
         }
     }
@@ -276,9 +275,10 @@ fn route(
     graph: &Graph,
     order: &[NodeId],
     notes: &mut Notes,
-    id: NodeId,
-    kind: &NodeKind,
+    node: &ResolvedNode<'_>,
 ) -> Result<(), CompileError> {
+    let id = node.id;
+    let kind = node.kind;
     if let Some(bus) = kind.note_source() {
         let out = alloc_buf(
             notes,
@@ -294,7 +294,7 @@ fn route(
         return Ok(());
     }
 
-    for port in 0..kind.output_ports().len() {
+    for port in 0..node.outputs.len() {
         let port = u8::try_from(port).expect("resolved port count");
         // A socket nobody reads gets no buffer. A key switch offers one output
         // per destination and a patch usually leaves some of them empty;
@@ -508,7 +508,7 @@ mod tests {
     use super::*;
     use crate::Graph;
     use crate::ir::{Chunking, Stateful};
-    use crate::nodes::{Beats, Constant, MidiDelay, Plugin};
+    use crate::nodes::{Beats, Constant, MidiDelay, NodeKind, Plugin};
     use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
     fn delay_graph(wired: bool, read: bool) -> (Graph, NodeId, NodeId) {

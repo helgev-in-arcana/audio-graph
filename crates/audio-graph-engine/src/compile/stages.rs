@@ -115,16 +115,10 @@ pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
 fn rate_cut(graph: &Graph, from: NodeId, from_port: u8, to: NodeId) -> bool {
     let carries_audio = graph
         .node(from)
-        .and_then(|node| {
-            node.kind
-                .output_ports()
-                .get(from_port as usize)
-                .map(|p| p.ty)
-        })
+        .and_then(|node| node.outputs.get(from_port as usize).map(|p| p.ty))
         .is_some_and(|ty| matches!(ty, PortType::Audio { .. }));
     let makes_something_else = graph.node(to).is_some_and(|node| {
-        node.kind
-            .output_ports()
+        node.outputs
             .iter()
             .any(|port| !matches!(port.ty, PortType::Audio { .. }))
     });
@@ -154,7 +148,7 @@ fn components(
             .iter()
             .enumerate()
             .filter(|&(_, &id)| {
-                matches!(graph.node(id).map(|node| &node.kind),
+                matches!(graph.node(id).map(|node| node.kind),
                     Some(NodeKind::DelayRead(read)) if read.line == line.id)
             })
             .map(|(index, _)| index)
