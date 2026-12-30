@@ -7,7 +7,6 @@ mod editor;
 mod frame;
 
 pub use editor::{EditorWindow, can_resize};
-pub use frame::PlugFrame;
 
 // The container window and the key forwarder are both format-agnostic and live
 // in `host-window`, where the CLAP backend can reach them without depending on

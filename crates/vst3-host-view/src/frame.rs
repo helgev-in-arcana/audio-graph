@@ -1,52 +1,28 @@
-//! Host-side `IPlugFrame` implementation.
+//! The host's `IPlugFrame`, also queried as `IRunLoop` on Linux.
 //!
-//! Receives plugin-initiated resize requests via `IPlugFrame::resizeView` and records
-//! them to be applied during the next UI tick. Resizing a window synchronously from a
-//! plugin callback re-enters the plugin while it is mid-call, which would crash.
-//!
-//! On Linux the same object is also the host's `IRunLoop` — see [`run_loop`].
-//!
-//! # Why the state lives in the COM object
-//!
-//! Everything the frame remembers is a field of [`FrameImpl`], which is what
-//! `ComWrapper` refcounts, rather than of a `PlugFrame` the wrapper points back
-//! into. A plugin that queries `IRunLoop` holds it for its own lifetime —
-//! unregistering is the last thing it does with it — so it can outlive the
-//! `EditorWindow` that set the frame. Held this way it cannot outlive the state
-//! it calls into, because they are the same allocation.
+//! The plugin can retain the run loop beyond the editor's lifetime. Its
+//! registrations live in the COM object, which must not keep the window or
+//! the view (and thus a reference back to itself) alive.
 
 use std::cell::Cell;
+use std::rc::{Rc, Weak};
 
-use vst3::Steinberg::{IPlugFrame, IPlugFrameTrait, IPlugView, ViewRect, kResultOk, tresult};
-use vst3::{Class, ComWrapper};
+use host_window::{ContainerWindow, Size};
+use vst3::Steinberg::{
+    IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, ViewRect, kInvalidArgument,
+    kResultFalse, kResultOk, kResultTrue, tresult,
+};
+use vst3::{Class, ComRef, ComWrapper};
 
-use host_window::Size;
+pub(crate) struct PlugFrame(ComWrapper<FrameImpl>);
 
-/// Host-side `IPlugFrame`, and on Linux the host's `IRunLoop` with it.
-///
-/// A handle, not the object: what the plugin holds references to is the
-/// `FrameImpl` inside, and it outlives this if the plugin kept one.
-///
-/// The frame's UI state cannot be shared with another thread.
-///
-/// ```compile_fail
-/// fn require_sync<T: Sync>() {}
-/// require_sync::<vst3_host_view::PlugFrame>();
-/// ```
-///
-/// ```compile_fail
-/// let frame = vst3_host_view::PlugFrame::new();
-/// std::thread::spawn(move || frame.take_requested_size());
-/// ```
-pub struct PlugFrame(ComWrapper<FrameImpl>);
-
-/// The COM object, and everything the frame remembers.
-pub struct FrameImpl {
-    /// A size the plugin asked for and the host has not applied yet.
-    requested: Cell<Option<Size>>,
-    /// The last size we told the plugin about, so a user-driven resize is only
-    /// reported when it actually changed.
-    last_reported: Cell<Size>,
+#[derive(Default)]
+struct FrameImpl {
+    window: Weak<ContainerWindow>,
+    // Identity only. Each call borrows a live view from its caller.
+    view: Cell<*mut IPlugView>,
+    reported: Cell<Size>,
+    resizing: Cell<bool>,
     #[cfg(all(unix, not(target_os = "macos")))]
     run_loop: run_loop::RunLoop,
 }
@@ -56,75 +32,154 @@ impl Class for FrameImpl {
     type Interfaces = (IPlugFrame,);
 }
 
-/// On Linux a plugin reaches its file descriptors and timers only through the
-/// frame, so the two interfaces are one object — see [`run_loop`].
 #[cfg(all(unix, not(target_os = "macos")))]
 impl Class for FrameImpl {
     type Interfaces = (IPlugFrame, vst3::Steinberg::Linux::IRunLoop);
 }
 
 impl IPlugFrameTrait for FrameImpl {
-    unsafe fn resizeView(&self, _view: *mut IPlugView, new_size: *mut ViewRect) -> tresult {
-        if new_size.is_null() {
-            return kResultOk;
+    unsafe fn resizeView(&self, view: *mut IPlugView, new_size: *mut ViewRect) -> tresult {
+        if view.is_null() || view != self.view.get() || new_size.is_null() {
+            return kInvalidArgument;
         }
-        let rect = unsafe { *new_size };
-        let size = Size::new(rect.right - rect.left, rect.bottom - rect.top);
-        // Recorded for the next UI tick; see the module comment on why this is
-        // not applied inline.
-        self.requested.set(Some(size));
-        kResultOk
+        let Some(size) = rect_size(unsafe { *new_size }) else {
+            return kInvalidArgument;
+        };
+        let Some(window) = self.window.upgrade() else {
+            return kResultFalse;
+        };
+        // VST3 requires onSize before resizeView returns, even inside attached.
+        let view = unsafe { ComRef::from_raw(view) }.unwrap();
+        self.resize(view, &window, size)
+    }
+}
+
+impl FrameImpl {
+    fn resize(&self, view: ComRef<'_, IPlugView>, window: &ContainerWindow, size: Size) -> tresult {
+        // Both the native window operation and onSize can re-enter resizeView.
+        if self.resizing.replace(true) {
+            return kResultFalse;
+        }
+        let previous = self.reported.get();
+        if window.client_size() != size {
+            window.set_client_size(size);
+        }
+        let result = if self.view.get().is_null() {
+            kResultFalse
+        } else if previous == size {
+            kResultOk
+        } else {
+            let result = unsafe { view.onSize(&mut to_rect(size)) };
+            if result == kResultOk {
+                self.reported.set(size);
+            } else {
+                window.set_client_size(previous);
+            }
+            result
+        };
+        self.resizing.set(false);
+        result
     }
 }
 
 impl PlugFrame {
-    pub fn new() -> PlugFrame {
-        PlugFrame(ComWrapper::new(FrameImpl {
-            requested: Cell::new(None),
-            last_reported: Cell::new(Size::default()),
-            #[cfg(all(unix, not(target_os = "macos")))]
-            run_loop: run_loop::RunLoop::default(),
+    pub(crate) fn new(
+        view: ComRef<'_, IPlugView>,
+        window: &Rc<ContainerWindow>,
+        size: Size,
+    ) -> Self {
+        Self(ComWrapper::new(FrameImpl {
+            view: Cell::new(view.as_ptr()),
+            window: Rc::downgrade(window),
+            reported: Cell::new(size),
+            ..Default::default()
         }))
     }
 
-    /// Borrowed interface pointer to hand to `IPlugView::setFrame`.
-    ///
-    /// Borrowed, not owned: the plugin does not release what it is given here.
-    /// What it *does* release is anything it queries off it, and that keeps the
-    /// object alive on its own — see the module comment.
-    pub fn com_ptr(&self) -> *mut IPlugFrame {
-        self.0
-            .as_com_ref::<IPlugFrame>()
-            .map_or(std::ptr::null_mut(), |r| r.as_ptr())
+    pub(crate) fn com_ptr(&self) -> *mut IPlugFrame {
+        self.0.as_com_ref::<IPlugFrame>().unwrap().as_ptr()
     }
 
-    /// Take a pending resize request, if the plugin made one.
-    pub fn take_requested_size(&self) -> Option<Size> {
-        self.0.requested.take()
+    pub(crate) fn detach(&self) -> bool {
+        !self.0.view.replace(std::ptr::null_mut()).is_null()
     }
 
-    pub fn last_reported_size(&self) -> Size {
-        self.0.last_reported.get()
+    pub(crate) fn finish_attach(
+        &self,
+        view: ComRef<'_, IPlugView>,
+        window: &ContainerWindow,
+        initial: Size,
+    ) {
+        // An accepted resize during attachment takes precedence over a stale getSize.
+        if self.0.reported.get() == initial
+            && let Some(size) = view_size(view)
+            && size != initial
+        {
+            self.0.reported.set(size);
+            window.set_client_size(size);
+        }
     }
 
-    pub fn set_last_reported_size(&self, size: Size) {
-        self.0.last_reported.set(size);
-    }
-
-    /// Service whatever the plugin registered with the run loop.
-    ///
-    /// Call once per UI tick, on the thread the editor was opened from. Does
-    /// nothing on platforms where the host does not provide a run loop.
-    pub fn tick_run_loop(&self) {
+    pub(crate) fn sync_size(&self, view: ComRef<'_, IPlugView>, window: &ContainerWindow) {
+        if self.0.view.get().is_null() {
+            return;
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
+        self.tick_run_loop();
+
+        let current = window.client_size();
+        let previous = self.0.reported.get();
+        if current == previous || current.width <= 0 || current.height <= 0 {
+            return;
+        }
+        let target = constrained_size(view, current).unwrap_or(previous);
+        self.0.resize(view, window, target);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn tick_run_loop(&self) {
         self.0.run_loop.dispatch();
     }
 }
 
-impl Default for PlugFrame {
-    fn default() -> PlugFrame {
-        PlugFrame::new()
+fn to_rect(size: Size) -> ViewRect {
+    ViewRect {
+        left: 0,
+        top: 0,
+        right: size.width,
+        bottom: size.height,
     }
+}
+
+fn rect_size(rect: ViewRect) -> Option<Size> {
+    // Win32 WM_SIZE and X11 window dimensions are unsigned 16-bit values.
+    let dimension = |end: i32, start: i32| {
+        end.checked_sub(start)
+            .filter(|n| (1..=i32::from(u16::MAX)).contains(n))
+    };
+    Some(Size::new(
+        dimension(rect.right, rect.left)?,
+        dimension(rect.bottom, rect.top)?,
+    ))
+}
+
+pub(crate) fn view_size(view: ComRef<'_, IPlugView>) -> Option<Size> {
+    let mut rect = to_rect(Size::default());
+    if unsafe { view.getSize(&mut rect) } != kResultOk {
+        return None;
+    }
+    rect_size(rect)
+}
+
+fn constrained_size(view: ComRef<'_, IPlugView>, current: Size) -> Option<Size> {
+    if unsafe { view.canResize() } != kResultTrue {
+        return None;
+    }
+    let mut rect = to_rect(current);
+    let result = unsafe { view.checkSizeConstraint(&mut rect) };
+    let adjusted = rect_size(rect)?;
+    // A view may reject the proposed dimensions and supply a supported size instead.
+    (result == kResultTrue || (result == kResultFalse && adjusted != current)).then_some(adjusted)
 }
 
 /// The host's `IRunLoop`, which on Linux only the plugin frame can provide.
@@ -279,41 +334,193 @@ mod run_loop {
 mod tests {
     use super::*;
 
+    /// Native windows cannot represent a zero extent, an inverted rect or a truncated width.
     #[test]
-    fn a_resize_request_is_recorded_for_the_next_tick() {
-        let frame = PlugFrame::new();
-        assert!(frame.take_requested_size().is_none());
-
-        let mut rect = ViewRect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 480,
-        };
-        let ptr = frame.com_ptr();
-        assert!(!ptr.is_null());
-        unsafe {
-            let com = vst3::ComRef::<IPlugFrame>::from_raw(ptr).expect("frame pointer");
-            com.resizeView(std::ptr::null_mut(), &mut rect);
-        }
-
-        assert_eq!(frame.take_requested_size(), Some(Size::new(640, 480)));
-        // Taken means taken: applying the same resize twice would fight a user
-        // who dragged the window in between.
-        assert!(frame.take_requested_size().is_none());
-    }
-
-    #[test]
-    fn a_null_rect_is_ignored_rather_than_dereferenced() {
-        let frame = PlugFrame::new();
-        unsafe {
-            let com = vst3::ComRef::<IPlugFrame>::from_raw(frame.com_ptr()).unwrap();
+    fn invalid_view_rectangles_are_rejected() {
+        for (left, right) in [(0, 0), (1, 0), (i32::MIN, 1), (0, 65536)] {
             assert_eq!(
-                com.resizeView(std::ptr::null_mut(), std::ptr::null_mut()),
-                kResultOk
+                rect_size(ViewRect {
+                    left,
+                    right,
+                    top: 0,
+                    bottom: 1
+                }),
+                None
             );
         }
-        assert!(frame.take_requested_size().is_none());
+    }
+
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    mod resize {
+        use super::*;
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        use vst3::Steinberg::{FIDString, char16, int16, kNotImplemented};
+
+        #[derive(Default)]
+        struct View {
+            ptr: Cell<*mut IPlugView>,
+            frame: Cell<*mut IPlugFrame>,
+            calls: Cell<usize>,
+            last: Cell<Option<Size>>,
+            nested: Cell<Option<tresult>>,
+            resizable: Cell<bool>,
+            reject: Cell<bool>,
+        }
+
+        impl Class for View {
+            type Interfaces = (IPlugView,);
+        }
+
+        impl View {
+            fn request(&self, size: Size) -> tresult {
+                unsafe {
+                    let frame = ComRef::from_raw(self.frame.get()).unwrap();
+                    frame.resizeView(self.ptr.get(), &mut to_rect(size))
+                }
+            }
+        }
+
+        impl IPlugViewTrait for View {
+            unsafe fn attached(&self, _: *mut c_void, _: FIDString) -> tresult {
+                self.request(Size::new(640, 480))
+            }
+
+            unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
+                self.frame.set(frame);
+                kResultOk
+            }
+
+            unsafe fn onSize(&self, rect: *mut ViewRect) -> tresult {
+                self.calls.set(self.calls.get() + 1);
+                if self.calls.get() == 1 {
+                    self.nested.set(Some(self.request(Size::new(800, 600))));
+                }
+                if self.reject.get() {
+                    return kResultFalse;
+                }
+                self.last.set(rect_size(unsafe { *rect }));
+                kResultOk
+            }
+
+            unsafe fn canResize(&self) -> tresult {
+                if self.resizable.get() {
+                    kResultTrue
+                } else {
+                    kResultFalse
+                }
+            }
+
+            unsafe fn checkSizeConstraint(&self, rect: *mut ViewRect) -> tresult {
+                unsafe {
+                    (*rect).right = 720;
+                }
+                kResultOk
+            }
+
+            unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
+                unsafe {
+                    *size = to_rect(Size::new(320, 240));
+                }
+                kResultOk
+            }
+
+            unsafe fn isPlatformTypeSupported(&self, _: FIDString) -> tresult {
+                kResultOk
+            }
+            unsafe fn removed(&self) -> tresult {
+                kResultOk
+            }
+            unsafe fn onWheel(&self, _: f32) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn onKeyDown(&self, _: char16, _: int16, _: int16) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn onKeyUp(&self, _: char16, _: int16, _: int16) -> tresult {
+                kNotImplemented
+            }
+            unsafe fn onFocus(&self, _: u8) -> tresult {
+                kNotImplemented
+            }
+        }
+
+        fn setup() -> (ComWrapper<View>, PlugFrame, Rc<ContainerWindow>) {
+            let view = ComWrapper::new(View::default());
+            let interface = view.as_com_ref::<IPlugView>().unwrap();
+            view.ptr.set(interface.as_ptr());
+            let size = view_size(interface).unwrap();
+            let window = Rc::new(ContainerWindow::new("test", size, null_mut()).unwrap());
+            let frame = PlugFrame::new(interface, &window, size);
+            unsafe {
+                interface.setFrame(frame.com_ptr());
+            }
+            (view, frame, window)
+        }
+
+        /// A request inside attached must complete inline, without recursion or a second onSize on tick.
+        #[test]
+        fn plugin_resize_is_synchronous_and_idempotent() {
+            let (view, frame, window) = setup();
+            let interface = view.as_com_ref::<IPlugView>().unwrap();
+            let initial = window.client_size();
+            let size = Size::new(640, 480);
+            assert_eq!(
+                unsafe { interface.attached(window.platform_handle(), c"test".as_ptr()) },
+                kResultOk
+            );
+            assert_eq!(view.last.get(), Some(size));
+            assert_eq!(view.nested.get(), Some(kResultFalse));
+            assert_eq!(window.client_size(), size);
+            frame.finish_attach(interface, &window, initial);
+            assert_eq!(view.request(size), kResultOk);
+            frame.sync_size(interface, &window);
+            assert_eq!(view.calls.get(), 1);
+            assert_eq!(window.client_size(), size);
+
+            view.reject.set(true);
+            assert_eq!(view.request(Size::new(560, 320)), kResultFalse);
+            assert_eq!(window.client_size(), size);
+        }
+
+        /// Stale frame references cannot resize a detached editor or an unrelated view.
+        #[test]
+        fn only_the_attached_view_can_resize() {
+            let (view, frame, window) = setup();
+            let com = unsafe { ComRef::from_raw(frame.com_ptr()) }.unwrap();
+            let other = ComWrapper::new(View::default());
+            let mut rect = to_rect(Size::new(640, 480));
+            unsafe {
+                assert_eq!(com.resizeView(null_mut(), &mut rect), kInvalidArgument);
+                assert_eq!(com.resizeView(view.ptr.get(), null_mut()), kInvalidArgument);
+                let foreign = other.as_com_ref::<IPlugView>().unwrap().as_ptr();
+                assert_eq!(com.resizeView(foreign, &mut rect), kInvalidArgument);
+            }
+            assert!(frame.detach());
+            assert!(!frame.detach());
+            assert_eq!(view.request(Size::new(640, 480)), kInvalidArgument);
+            assert_eq!(window.client_size(), Size::new(320, 240));
+            assert_eq!(view.calls.get(), 0);
+        }
+
+        /// User resizing must respect fixed views and plugin-adjusted dimensions.
+        #[test]
+        fn user_resize_applies_constraints_before_on_size() {
+            let (view, frame, window) = setup();
+            let interface = view.as_com_ref::<IPlugView>().unwrap();
+            let dragged = Size::new(800, 600);
+            window.set_client_size(dragged);
+            frame.sync_size(interface, &window);
+            assert_eq!(window.client_size(), Size::new(320, 240));
+            assert_eq!(view.calls.get(), 0);
+
+            view.resizable.set(true);
+            window.set_client_size(dragged);
+            frame.sync_size(interface, &window);
+            assert_eq!(window.client_size(), Size::new(720, 600));
+            assert_eq!(view.last.get(), Some(window.client_size()));
+            assert_eq!(view.calls.get(), 1);
+        }
     }
 
     /// nice-plug asserts on the result of `registerEventHandler`, and a plugin
@@ -327,7 +534,7 @@ mod tests {
     fn the_frame_is_also_the_run_loop() {
         use vst3::Steinberg::Linux::{IEventHandler, IRunLoop, IRunLoopTrait, ITimerHandler};
 
-        let frame = PlugFrame::new();
+        let frame = PlugFrame(ComWrapper::new(FrameImpl::default()));
         let plug_frame =
             unsafe { vst3::ComRef::<IPlugFrame>::from_raw(frame.com_ptr()) }.expect("frame");
         let run_loop = plug_frame
@@ -373,7 +580,7 @@ mod tests {
             }
         }
 
-        let frame = PlugFrame::new();
+        let frame = PlugFrame(ComWrapper::new(FrameImpl::default()));
         let run_loop = unsafe { vst3::ComRef::<IPlugFrame>::from_raw(frame.com_ptr()) }
             .expect("frame")
             .cast::<IRunLoop>()
@@ -403,7 +610,7 @@ mod tests {
     fn the_run_loop_outlives_the_handle_that_made_it() {
         use vst3::Steinberg::Linux::{IRunLoop, IRunLoopTrait, ITimerHandler};
 
-        let frame = PlugFrame::new();
+        let frame = PlugFrame(ComWrapper::new(FrameImpl::default()));
         let held = unsafe { vst3::ComRef::<IPlugFrame>::from_raw(frame.com_ptr()) }
             .expect("frame")
             .cast::<IRunLoop>()

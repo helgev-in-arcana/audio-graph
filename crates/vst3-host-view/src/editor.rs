@@ -11,27 +11,35 @@
 //! parent and take the child with it tells the plugin nothing — it keeps posting timers
 //! and calling `resizeView` against a dead window, and crashes.
 
+use std::rc::Rc;
+
 use vst3::ComRef;
-use vst3::Steinberg::{IPlugView, IPlugViewTrait, ViewRect, kResultOk, kResultTrue};
+use vst3::Steinberg::{IPlugView, IPlugViewTrait, kResultOk, kResultTrue};
 use vst3_host::Vst3View;
 
 use crate::PLATFORM_TYPE;
-use crate::frame::PlugFrame;
+use crate::frame::{PlugFrame, view_size};
 use host_window::{ContainerWindow, Size};
 
 /// A sub-plugin editor in its own top-level window.
 ///
 /// Dropping this runs the full teardown sequence, ensuring child views are properly
 /// released before the parent window handle is destroyed.
+///
+/// ```compile_fail
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<vst3_host_view::EditorWindow>();
+/// ```
+///
+/// ```compile_fail
+/// fn require_send<T: Send>() {}
+/// require_send::<vst3_host_view::EditorWindow>();
+/// ```
 pub struct EditorWindow {
-    /// Declared first so it is dropped first. `Drop` runs the sequence
-    /// explicitly anyway; the ordering here is the belt to that's braces.
+    // Field order releases the view before destroying its native parent.
     view: Vst3View,
-    window: ContainerWindow,
+    window: Rc<ContainerWindow>,
     frame: PlugFrame,
-    /// Guards against running the teardown twice, since `close` is public and
-    /// `Drop` calls it too.
-    closed: bool,
 }
 
 impl EditorWindow {
@@ -59,8 +67,8 @@ impl EditorWindow {
             ));
         }
 
-        let size = view_size(&view).unwrap_or(Size::new(800, 600));
-        let window = ContainerWindow::new(title, size, owner)?;
+        let size = view_size(interface).unwrap_or(Size::new(800, 600));
+        let window = Rc::new(ContainerWindow::new(title, size, owner)?);
 
         // Tell the plugin the display scale before it ever paints. Plugins
         // initialise this to zero and expect the host to supply it; one that
@@ -77,9 +85,8 @@ impl EditorWindow {
         // The frame goes in before attaching. A plugin may call resizeView
         // during `attached`, and a null frame at that moment means either a
         // dropped resize or a crash, depending on the plugin.
-        let frame = PlugFrame::new();
-        let frame_ptr = frame.com_ptr();
-        unsafe { interface.setFrame(frame_ptr) };
+        let frame = PlugFrame::new(interface, &window, size);
+        unsafe { interface.setFrame(frame.com_ptr()) };
 
         // Shown before attaching: a plugin that paints during `attached` needs
         // a parent that already has a valid device context and size.
@@ -89,26 +96,16 @@ impl EditorWindow {
         if res != kResultOk {
             // Undo in reverse. Leaving a frame set on a view we are about to
             // drop leaves the plugin holding a pointer to freed memory.
+            frame.detach();
             unsafe { interface.setFrame(std::ptr::null_mut()) };
             return Err(format!("IPlugView::attached failed ({res:#010x})"));
         }
 
-        // The plugin may have chosen a different size while attaching.
-        let attached_size = view_size(&view).unwrap_or(size);
-        if attached_size != size {
-            window.set_client_size(attached_size);
-        }
-        // Record what the plugin is already at. Without this the first tick
-        // sees a difference against a zero default and calls `onSize` for a
-        // resize that never happened — which Chroma answers by dividing by
-        // zero, and which is wrong regardless of how a given plugin reacts.
-        frame.set_last_reported_size(window.client_size());
-
+        frame.finish_attach(interface, &window, size);
         Ok(EditorWindow {
             view,
             window,
             frame,
-            closed: false,
         })
     }
 
@@ -121,44 +118,18 @@ impl EditorWindow {
         self.window.close_requested()
     }
 
-    /// Carry out any resize the plugin asked for, and any the user made, and
-    /// give the plugin its descriptors and timers.
-    ///
-    /// Call once per UI tick. The two resize directions are handled here
-    /// together because they are the same conversation: `resizeView` from the
-    /// plugin must be answered with `onSize`, and a user-driven resize must be
-    /// told to the plugin the same way.
+    /// Service the Linux run loop and reconcile user-driven window changes.
     pub fn sync_size(&mut self) {
-        // First, because a plugin that asks for a resize on Linux does it from
-        // one of these callbacks rather than from a paint.
-        self.frame.tick_run_loop();
-
-        if let Some(requested) = self.frame.take_requested_size() {
-            self.window.set_client_size(requested);
-            let mut rect = to_rect(requested);
-            // Complete the resize round-trip: the plugin requested a size, the host resized
-            // the container, and now we must tell the plugin what size it actually got.
-            unsafe { native(&self.view).onSize(&mut rect) };
-            return;
-        }
-
-        let current = self.window.client_size();
-        if current != self.frame.last_reported_size() && current.width > 0 && current.height > 0 {
-            let mut rect = to_rect(current);
-            if unsafe { native(&self.view).onSize(&mut rect) } == kResultOk {
-                self.frame.set_last_reported_size(current);
-            }
-        }
+        self.frame.sync_size(native(&self.view), &self.window);
     }
 
     /// Tear the editor down in the order the format requires.
     ///
     /// Safe to call more than once.
     pub fn close(&mut self) {
-        if self.closed {
+        if !self.frame.detach() {
             return;
         }
-        self.closed = true;
 
         unsafe {
             // 1. The plugin removes its child window from ours while both are
@@ -179,34 +150,9 @@ impl Drop for EditorWindow {
     }
 }
 
-fn to_rect(size: Size) -> ViewRect {
-    ViewRect {
-        left: 0,
-        top: 0,
-        right: size.width,
-        bottom: size.height,
-    }
-}
-
 fn native(view: &Vst3View) -> ComRef<'_, IPlugView> {
     // SAFETY: the owned view retains the interface and its native module for this borrow.
     unsafe { ComRef::from_raw(view.as_ptr()) }.unwrap()
-}
-
-fn view_size(view: &Vst3View) -> Option<Size> {
-    let mut rect = ViewRect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if unsafe { native(view).getSize(&mut rect) } != kResultOk {
-        return None;
-    }
-    let size = Size::new(rect.right - rect.left, rect.bottom - rect.top);
-    // Some plugins report nothing useful before being attached; a zero-sized
-    // window is worse than a default one.
-    (size.width > 0 && size.height > 0).then_some(size)
 }
 
 /// Whether a view can be resized by the user.
