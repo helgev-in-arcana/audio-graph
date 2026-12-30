@@ -46,13 +46,9 @@ clap-sys.workspace = true
 plugin-module.workspace = true
 
 [features]
-# Abort if anything allocates inside `process` (M5's DoD). Not on by default —
-# the check costs time on every block — so it is a deliberate run:
+# nice-plug guards the audio callback only with debug assertions enabled.
+# Set AUDIO_GRAPH_SUB to a child plugin path before running the nesting probe.
 #
-#   cargo xtask bundle audio-graph-plugin --release --features assert_process_allocs
-#   cargo run -p host-cli -- nest target/bundled/AudioGraph.vst3 <a sub-plugin>.vst3
-#
-# An allocation on the audio thread aborts the process rather than being
-# reported, which is the right severity: it is a bug that only shows up as an
-# occasional glitch on someone else's machine.
+#   cargo xtask bundle audio-graph-plugin --features assert_process_allocs
+#   cargo run -p host-cli -- nest target/bundled/AudioGraph.vst3
 assert_process_allocs = ["nice-plug/assert_process_allocs"]
