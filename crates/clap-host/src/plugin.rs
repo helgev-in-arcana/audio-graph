@@ -177,12 +177,26 @@ pub struct ClapPlugin {
 impl ClapPlugin {
     /// Create and fully initialise the plugin `id` from `module`.
     pub fn create(module: &Module, id: &str, context: Arc<dyn HostContext>) -> Result<ClapPlugin> {
-        let class = module
-            .classes()?
-            .into_iter()
-            .find(|c| c.id == id)
+        let index = module
+            .descriptors()
+            .iter()
+            .position(|c| c.id == id)
             .ok_or_else(|| HostError::ClassNotFound(format!("{id} is not in this module")))?;
+        Self::create_at(module, index, context)
+    }
 
+    /// The index belongs to this handle's filtered descriptor list, never to a saved project.
+    pub fn create_at(
+        module: &Module,
+        index: usize,
+        context: Arc<dyn HostContext>,
+    ) -> Result<ClapPlugin> {
+        let class = module
+            .descriptors()
+            .get(index)
+            .ok_or_else(|| HostError::ClassNotFound(format!("no descriptor at index {index}")))?
+            .clone();
+        let id = class.id.as_str();
         let host = HostShim::new(Arc::clone(&context));
         let c_id = CString::new(id)
             .map_err(|_| HostError::ClassNotFound("plugin id has an interior nul".into()))?;

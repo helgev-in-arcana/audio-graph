@@ -32,7 +32,8 @@ fn the_facade_loads_a_clap_by_path_alone() {
     let path = fixture_as_clap();
 
     // The extension is the only thing that says which backend answers.
-    let classes = scan_module(&path).expect("scans");
+    let module = plugin_host::Module::open(&path).unwrap();
+    let classes = module.classes();
     assert_eq!(classes.len(), 1);
     let class = classes[0].clone();
     assert_eq!(class.identity.format, Format::Clap);
@@ -40,8 +41,17 @@ fn the_facade_loads_a_clap_by_path_alone() {
     assert!(!class.is_instrument);
     assert!(class.category.contains("audio-effect"));
 
-    let mut plugin = Plugin::load(&path, Some(&class.identity.plugin_id), Arc::new(TestHost))
-        .expect("loads through the facade");
+    assert!(matches!(
+        module.create(Some("missing"), Arc::new(TestHost)),
+        Err(plugin_host::HostError::ClassNotFound(_))
+    ));
+    let mut plugin = module.create(None, Arc::new(TestHost)).unwrap();
+    let second = module
+        .create(Some(&class.identity.plugin_id), Arc::new(TestHost))
+        .unwrap();
+    drop(module);
+    assert_eq!(second.class(), &class);
+    drop(second);
     assert_eq!(plugin.format(), Format::Clap);
     assert_eq!(SubPluginMain::params(&plugin).len(), 8);
     assert_eq!(SubPluginMain::io_layout(&plugin).inputs.len(), 2);

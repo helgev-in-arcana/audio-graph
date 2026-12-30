@@ -68,6 +68,8 @@ pub struct FactoryInfo {
 /// another instance's native calls. Handles on that thread share one initialization.
 pub struct Module {
     inner: Rc<ModuleInner>,
+    // A fresh scan can see factory changes while live instances retain the same library.
+    classes: std::cell::OnceCell<Vec<ClassInfo>>,
 }
 
 /// Field order is the drop order, and the drop order is the contract: `deinit`
@@ -114,7 +116,10 @@ impl Module {
         let key = plugin_module::identity(binary.clone());
 
         if let Some(existing) = LOADED.with(|loaded| loaded.get(&key)) {
-            return Ok(Module { inner: existing });
+            return Ok(Module {
+                inner: existing,
+                classes: Default::default(),
+            });
         }
 
         let lease = ModuleLease::acquire(key.clone())?;
@@ -188,7 +193,10 @@ impl Module {
         });
         LOADED.with(|loaded| loaded.insert(key, &inner));
 
-        Ok(Module { inner })
+        Ok(Module {
+            inner,
+            classes: Default::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -213,13 +221,22 @@ impl Module {
 
     /// Every plugin the factory exports.
     pub fn classes(&self) -> Result<Vec<ClassInfo>> {
+        Ok(self.descriptors().to_vec())
+    }
+
+    /// Enumeration and creation through this handle see one factory snapshot.
+    pub fn descriptors(&self) -> &[ClassInfo] {
+        self.classes.get_or_init(|| self.enumerate())
+    }
+
+    fn enumerate(&self) -> Vec<ClassInfo> {
         let factory = self.inner.factory;
         let count = match unsafe { (*factory).get_plugin_count } {
             Some(f) => unsafe { f(factory) },
             None => 0,
         };
         let Some(get) = (unsafe { (*factory).get_plugin_descriptor }) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
 
         let mut out = Vec::with_capacity(count as usize);
@@ -232,7 +249,7 @@ impl Module {
                 out.push(info);
             }
         }
-        Ok(out)
+        out
     }
 
     /// Present for symmetry with `vst3-host`: every CLAP plugin is one.

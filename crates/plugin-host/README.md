@@ -12,6 +12,9 @@ its parameters", "open its editor" and never learns which format answered.
 
 - **Anything whose answer differs by format, for one module.** What classes it
   exports (`scan_module`), how an instance is created, how an editor is attached.
+- **`Module`** opens a native factory on its owning thread. Use
+  `module.classes()` and `module.create(id, context)` to select from a single
+  snapshot. The returned instance retains the library after the handle drops.
 - **`Plugin`** — one loaded sub-plugin, whichever format it came in, including
   module lifetime and the order things must be torn down in.
 - **`Format`** — the closed set of formats, and the stable tags a saved project
