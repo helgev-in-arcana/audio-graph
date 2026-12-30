@@ -1222,7 +1222,10 @@ impl Shared {
                 .find(|param| param.id == id)
                 .ok_or("parameter is unavailable")?;
             (
-                PluginReference::from_native(reference).identity(),
+                audio_graph_engine::PluginIdentity {
+                    format: reference.format,
+                    plugin_id: reference.id.clone(),
+                },
                 param.name.clone(),
             )
         };
@@ -1241,12 +1244,9 @@ impl Shared {
             )?;
             self.params.state.edited();
         }
-        self.configure_slots();
-        self.rebind()?;
-        self.changed();
-        self.store_state();
-        Ok(())
+        self.publish_slot_bindings()
     }
+
     pub fn clear_slot(&self, slot: usize) -> Result<(), String> {
         self.patch()
             .content
@@ -1254,12 +1254,17 @@ impl Shared {
             .ok_or("document is retained")?
             .bind_slot(slot, None)?;
         self.params.state.edited();
+        self.publish_slot_bindings()
+    }
+
+    fn publish_slot_bindings(&self) -> Result<(), String> {
         self.configure_slots();
         self.rebind()?;
         self.changed();
         self.store_state();
         Ok(())
     }
+
     pub fn rename_slot(&self, slot: usize, name: Option<String>) -> Result<(), String> {
         self.patch()
             .content
@@ -1304,7 +1309,9 @@ impl Shared {
                 binding: binding.and_then(|(node, binding)| {
                     let source = children.source(node)?;
                     let reference = host.reference(source.index as usize)?;
-                    if PluginReference::from_native(reference).identity() != binding.identity {
+                    if reference.format != binding.identity.format
+                        || reference.id != binding.identity.plugin_id
+                    {
                         return None;
                     }
                     Some(subhost_adapter::Binding {
