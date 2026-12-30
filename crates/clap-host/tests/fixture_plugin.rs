@@ -577,6 +577,38 @@ fn audio_requests_are_delivered_only_by_the_main_thread() {
     assert_eq!(host.reasons.lock().unwrap().len(), 1);
 }
 
+/// A pending GUI flush belongs to the owner once the audio thread has returned its processor.
+#[test]
+fn a_returned_processor_does_not_swallow_a_gui_flush() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut output = [0.0; 8];
+    let mut buffers = AudioBuffers::new(&[0.0; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+    let request = Event::Param(ParamEvent::SetValue {
+        id: PARAM_ASK,
+        target: Target::Global,
+        value: 12.0,
+        sample_offset: 0,
+    });
+    processor.process(
+        &mut buffers,
+        &[request],
+        &TimeContext::default(),
+        &mut EventSink::with_capacity(4),
+    );
+    plugin.tick();
+    std::thread::spawn(move || drop(processor)).join().unwrap();
+    plugin.tick_and_refresh().unwrap();
+    assert_eq!(plugin.snapshot().get(PARAM_GAIN), Some(0.375));
+}
+
 /// A metadata refresh must leave the native callback for the next main-thread tick.
 #[test]
 fn refreshing_descriptors_does_not_pump_callbacks() {

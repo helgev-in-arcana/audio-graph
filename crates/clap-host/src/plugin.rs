@@ -413,7 +413,8 @@ impl ClapPlugin {
             self.context.state_changed();
         }
         if requests.flush {
-            // Active plugins exchange these values in the next process call.
+            // A processor returned on another thread still appears active until reclaimed.
+            reclaim_main_thread();
             self.flush_params(true);
         }
         if requests.callback
