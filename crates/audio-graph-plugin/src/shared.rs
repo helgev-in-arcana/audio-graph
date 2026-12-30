@@ -818,7 +818,7 @@ impl Shared {
     }
     fn finish_child_edit<T>(&self, result: Result<T, String>) -> Result<T, String> {
         self.configure_slots();
-        let resumed = self.resume();
+        let resumed = self.rebind();
         self.changed();
         self.store_state();
         match result {
@@ -914,7 +914,7 @@ impl Shared {
     pub(crate) fn activate(&self, config: AudioConfig) -> Result<(), String> {
         self.main().config = Some(config);
         self.programs.reset();
-        let result = self.publish(true);
+        let result = self.rebind();
         if result.is_ok() {
             self.processing_error.store(0, Ordering::Release);
             self.clear_error(self.document_generation(), ErrorSource::Processing);
@@ -1399,7 +1399,7 @@ impl Shared {
         self.configure_slots();
         self.changed();
         prepared?;
-        self.resume()
+        self.rebind()
     }
 
     fn native_layout_changed(&self) -> bool {
@@ -1556,12 +1556,11 @@ impl Shared {
             let MainState { host, children, .. } = &mut *main;
             children.remove(node, host);
         }
-        let _ = self.resume();
+        let _ = self.rebind();
         self.changed();
     }
 
-    /// Re-activate after something the processor caches has changed — the slot
-    /// bindings, which are read once at activate.
+    /// Rebuild the processors after changing a child or a cached slot binding.
     pub fn rebind(&self) -> Result<(), String> {
         self.publish(true)
     }
@@ -1598,10 +1597,6 @@ impl Shared {
             state.processor.take()
         };
         drop(processor);
-    }
-
-    fn resume(&self) -> Result<(), String> {
-        self.publish(true)
     }
 
     pub fn restore_error(&self) -> Option<String> {
@@ -1915,7 +1910,7 @@ mod tests {
             .publish(shared.compile_program().unwrap(), 48_000.0);
         assert!(shared.begin_block(&mut engine).is_none());
         assert_eq!(engine.publication(), previous);
-        shared.resume().unwrap();
+        shared.rebind().unwrap();
         assert!(shared.begin_block(&mut engine).is_some());
         assert!(engine.publication() > previous);
     }
