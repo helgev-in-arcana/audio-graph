@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::{ptr, slice};
 
 use vst3::{Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
@@ -74,10 +74,14 @@ impl GainProcessor {
 
 impl IPluginBaseTrait for GainProcessor {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        if FAIL_COMPONENT_INIT.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         kResultOk
     }
 
     unsafe fn terminate(&self) -> tresult {
+        COMPONENT_TERMINATIONS.fetch_add(1, Ordering::Relaxed);
         kResultOk
     }
 }
@@ -370,10 +374,14 @@ impl GainController {
 
 impl IPluginBaseTrait for GainController {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        if FAIL_CONTROLLER_INIT.swap(false, Ordering::Relaxed) {
+            return kResultFalse;
+        }
         kResultOk
     }
 
     unsafe fn terminate(&self) -> tresult {
+        CONTROLLER_TERMINATIONS.fetch_add(1, Ordering::Relaxed);
         kResultOk
     }
 }
@@ -669,6 +677,31 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
         .to_com_ptr::<IPluginFactory>()
         .unwrap()
         .into_raw()
+}
+
+static FAIL_COMPONENT_INIT: AtomicBool = AtomicBool::new(false);
+static FAIL_CONTROLLER_INIT: AtomicBool = AtomicBool::new(false);
+static COMPONENT_TERMINATIONS: AtomicU32 = AtomicU32::new(0);
+static CONTROLLER_TERMINATIONS: AtomicU32 = AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn audit_vst_fail_init(controller: bool) {
+    let fail = if controller {
+        &FAIL_CONTROLLER_INIT
+    } else {
+        &FAIL_COMPONENT_INIT
+    };
+    fail.store(true, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn audit_vst_terminations(controller: bool) -> u32 {
+    let count = if controller {
+        &CONTROLLER_TERMINATIONS
+    } else {
+        &COMPONENT_TERMINATIONS
+    };
+    count.load(Ordering::Relaxed)
 }
 
 static AUDIT_HANDLER: std::sync::atomic::AtomicPtr<IComponentHandler> =

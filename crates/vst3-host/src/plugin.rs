@@ -3,8 +3,8 @@
 //! The VST3 lifecycle is sequence-sensitive:
 //!
 //! ```text
-//! createInstance(IComponent) -> initialize(host)
-//!   -> getControllerClassId -> createInstance(IEditController) -> initialize(host)
+//! createInstance(IComponent) -> getControllerClassId -> initialize(host)
+//!   -> createInstance(IEditController) -> initialize(host)
 //!   -> setComponentHandler -> connect(IConnectionPoint pair)
 //!   -> component.getState -> controller.setComponentState
 //!   -> setBusArrangements -> activateBus -> setupProcessing
@@ -173,10 +173,16 @@ impl Vst3Plugin {
         let host_unknown = com_ref_ptr::<_, FUnknown>(&host_app);
 
         let component = create_instance::<IComponent>(module, cid.to_tuid())?;
+        let mut controller_cid = [0; 16];
+        let controller_cid = (unsafe { component.getControllerClassId(&mut controller_cid) }
+            == kResultOk
+            && controller_cid != [0; 16])
+            .then_some(controller_cid);
         check(
             unsafe { component.initialize(host_unknown) },
             "IComponent::initialize",
         )?;
+        let component = InitializedComponent(component);
 
         let processor = component
             .cast::<IAudioProcessor>()
@@ -188,7 +194,7 @@ impl Vst3Plugin {
         let pending_edits = Arc::new(Mutex::new(Vec::with_capacity(MAX_PARAM_QUEUES)));
         let handler = ComponentHandler::new(Arc::clone(&pending_edits));
         let (controller, controller_is_separate) =
-            Self::create_controller(module, &component, host_unknown, &handler)?;
+            Self::create_controller(module, &component, controller_cid, host_unknown, &handler)?;
         // Only meaningful between two distinct objects. A single object
         // implementing both interfaces would be connected to itself, which
         // plugins do not expect and at least one corrupts its heap over.
@@ -248,17 +254,14 @@ impl Vst3Plugin {
     fn create_controller(
         module: &Module,
         component: &ComPtr<IComponent>,
+        controller_cid: Option<TUID>,
         host_unknown: *mut FUnknown,
         handler: &ComWrapper<ComponentHandler>,
     ) -> Result<(Option<ComPtr<IEditController>>, bool)> {
         // Two legal shapes: a separate controller class, or one object
         // implementing both interfaces. A host that handles only the first
         // fails on a large fraction of real plugins.
-        let mut controller_cid: TUID = [0; 16];
-        let separate = unsafe { component.getControllerClassId(&mut controller_cid) } == kResultOk
-            && controller_cid != [0; 16];
-
-        let (controller, is_separate) = if separate {
+        let (controller, is_separate) = if let Some(controller_cid) = controller_cid {
             match create_instance::<IEditController>(module, controller_cid) {
                 Ok(ctrl) => {
                     check(
@@ -909,11 +912,29 @@ impl Vst3View {
     }
 }
 
+/// Initialization succeeds before the processor or controller is known to be usable.
+/// Keep termination tied to that success even if no instance can be built.
+struct InitializedComponent(ComPtr<IComponent>);
+
+impl std::ops::Deref for InitializedComponent {
+    type Target = ComPtr<IComponent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for InitializedComponent {
+    fn drop(&mut self) {
+        unsafe { self.0.terminate() };
+    }
+}
+
 struct Vst3Instance {
     connection: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
     controller: Option<ComPtr<IEditController>>,
     processor: ComPtr<IAudioProcessor>,
-    component: ComPtr<IComponent>,
+    component: InitializedComponent,
     _handler: ComWrapper<ComponentHandler>,
     _host_app: ComWrapper<HostApplication>,
     // Every interface and host callback must be released before the library.
@@ -952,7 +973,6 @@ impl Drop for Vst3Instance {
                 unsafe { ctrl.terminate() };
             }
         }
-        unsafe { self.component.terminate() };
     }
 }
 

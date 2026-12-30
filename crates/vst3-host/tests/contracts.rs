@@ -15,6 +15,36 @@ fn fixture() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Only successfully initialized objects receive terminate, even when their peer fails.
+#[test]
+fn termination_pairs_with_successful_initialization() {
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let fail =
+        unsafe { observer.get::<unsafe extern "C" fn(bool)>(b"audit_vst_fail_init") }.unwrap();
+    let count =
+        unsafe { observer.get::<unsafe extern "C" fn(bool) -> u32>(b"audit_vst_terminations") }
+            .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let create = || Vst3Plugin::create(&module, cid, Arc::new(Host));
+    let counts = || unsafe { (count(false), count(true)) };
+    let (component, controller) = counts();
+
+    unsafe { fail(false) };
+    assert!(create().is_err());
+    assert_eq!(counts(), (component, controller));
+
+    unsafe { fail(true) };
+    assert!(create().is_err());
+    assert_eq!(counts(), (component + 1, controller));
+
+    drop(create().unwrap());
+    assert_eq!(counts(), (component + 2, controller + 1));
+}
+
 /// GUI edits, automation and native output converge in plain units without overriding newer edits.
 #[test]
 fn parameter_values_cross_both_native_threads() {
