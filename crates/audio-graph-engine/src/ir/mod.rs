@@ -131,7 +131,7 @@ impl RingOwner {
 /// that and the sample rate, because the audio thread may not allocate and
 /// only this side knows both.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct Rings<T> {
+pub(crate) struct Rings<T, const CHANNELS: usize> {
     /// A read with no writer still has a program index but owns no ring.
     pub(crate) nodes: Vec<Option<RingOwner>>,
     /// Line index → the furthest any read of it asked to reach, in seconds.
@@ -148,7 +148,7 @@ pub(crate) struct Rings<T> {
     pub(crate) rings: Vec<Vec<T>>,
 }
 
-impl<T: Copy + Default> Rings<T> {
+impl<T: Copy + Default, const CHANNELS: usize> Rings<T, CHANNELS> {
     /// Gives each line a ring of `len_of(seconds)` samples per channel, where
     /// `previous` — what the last call returned — does not already say it has
     /// one that long.
@@ -156,7 +156,6 @@ impl<T: Copy + Default> Rings<T> {
     /// Returns what it decided, for the next call to compare against.
     fn size(
         &mut self,
-        channels: usize,
         len_of: impl Fn(f64) -> usize,
         previous: &[(RingOwner, usize)],
         publication: u64,
@@ -184,7 +183,7 @@ impl<T: Copy + Default> Rings<T> {
                 if len == 0 || prior.is_some_and(|&(_, old_len)| old_len == len) {
                     Vec::new()
                 } else {
-                    vec![T::default(); channels * len]
+                    vec![T::default(); CHANNELS * len]
                 }
             })
             .collect();
@@ -194,7 +193,7 @@ impl<T: Copy + Default> Rings<T> {
     /// Takes over the rings a superseded, never-adopted program was carrying
     /// for the same owners at the same lengths, so replacing it does not throw
     /// them away.
-    fn carry(&mut self, pending: &mut Rings<T>) {
+    fn carry(&mut self, pending: &mut Self) {
         for line in 0..self.nodes.len() {
             let Some(owner) = self.nodes[line] else {
                 continue;
@@ -282,10 +281,10 @@ pub struct Program {
     /// writes them; what lands here is a parameter lane or an audio lane.
     pub(crate) outputs: Vec<(u16, Reg)>,
     /// The audio delay lines, numbered among themselves.
-    pub(crate) audio_lines: Rings<f32>,
+    pub(crate) audio_lines: Rings<f32, MAX_CHANNELS>,
     /// The parameter delay lines, numbered as the compiler numbered every
     /// line; an audio line's entry asks for no ring.
-    pub(crate) param_lines: Rings<f64>,
+    pub(crate) param_lines: Rings<f64, 1>,
     /// Audio processing operations in topological execution order.
     pub(crate) audio_ops: Vec<AudioOp>,
     pub(crate) custom_audio: Vec<CustomAudio>,
@@ -538,7 +537,6 @@ impl Program {
             // Four samples over what was asked for: the read pointer is
             // fractional and the interpolator looks two samples past it.
             audio: self.audio_lines.size(
-                MAX_CHANNELS,
                 |seconds| (samples(seconds) + 4).clamp(64, ceiling),
                 &previous.audio,
                 publication,
@@ -547,7 +545,6 @@ impl Program {
             // write is about to fill. A line no read asked anything of — an
             // audio line's entry among them — gets no ring at all.
             params: self.param_lines.size(
-                1,
                 |seconds| {
                     if seconds > 0.0 {
                         (samples(seconds) + 1).min(ceiling)

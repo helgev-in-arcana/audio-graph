@@ -50,7 +50,7 @@ mod tremolo;
 
 use audio::Window;
 pub(crate) use audio_context::{AudioEvalContext, AudioIo, AudioSamples};
-use lines::{AudioLine, DspState, Latch, Lfo, ParamLine, Peek, Ring, Slot, adopt_rings, reorder};
+use lines::{DelayLine, DspState, Latch, Lfo, Peek, Slot, adopt_rings, reorder};
 pub(crate) use note_context::NoteEvalContext;
 use notes::{NoteState, key_bit};
 pub(crate) use param_context::ParamEvalContext;
@@ -233,7 +233,7 @@ pub struct Engine {
     /// oscillator from restarting every time an unrelated control is dragged.
     lfos: Vec<Lfo>,
     /// One per parameter delay line.
-    lines: Vec<ParamLine>,
+    lines: Vec<DelayLine<f64>>,
     /// The audio buffer pool, one `MAX_CHANNELS * max_frames` region per buffer
     /// index. Sized by [`prepare`][Engine::prepare], which is the only place in
     /// this type that allocates.
@@ -272,7 +272,7 @@ pub struct Engine {
     /// activated.
     daw_inputs: Vec<u16>,
     /// One per audio delay line, each ring as long as its node asked for.
-    audio_lines: Vec<AudioLine>,
+    audio_lines: Vec<DelayLine<f32>>,
     /// Rings for latency compensation, one per compensated path.
     compensators: Vec<f32>,
     compensator_heads: Vec<usize>,
@@ -304,11 +304,11 @@ impl Engine {
             custom_audio: Vec::new(),
             registers: vec![0.0; MAX_REGISTERS],
             lfos: (0..MAX_LFOS).map(|_| Lfo::new()).collect(),
-            lines: (0..MAX_DELAY_LINES).map(|_| ParamLine::new()).collect(),
+            lines: (0..MAX_DELAY_LINES).map(|_| DelayLine::default()).collect(),
             // Empty until a program with a delay line in it arrives, and then
             // only as long as that line asked for.
             audio_lines: (0..MAX_AUDIO_DELAY_LINES)
-                .map(|_| AudioLine::new())
+                .map(|_| DelayLine::default())
                 .collect(),
             pool: Vec::new(),
             daw_inputs: Vec::new(),
@@ -419,20 +419,17 @@ impl Engine {
         reorder(&mut self.lfos, &mut self.order, &next.lfo_nodes);
         reorder(&mut self.latches, &mut self.order, &next.latch_nodes);
         reorder(&mut self.dsp, &mut self.order, &next.dsp_nodes);
-        reorder(&mut self.lines, &mut self.order, &next.param_lines.nodes);
-        reorder(
-            &mut self.audio_lines,
-            &mut self.order,
-            &next.audio_lines.nodes,
-        );
-        // When ring lengths change, new buffers provided by the main thread are swapped in.
         let next = self
             .program
             .as_mut()
             .expect("take reported a swap")
             .program_mut();
-        adopt_rings(&mut self.audio_lines, &mut next.audio_lines);
-        adopt_rings(&mut self.lines, &mut next.param_lines);
+        adopt_rings(
+            &mut self.audio_lines,
+            &mut self.order,
+            &mut next.audio_lines,
+        );
+        adopt_rings(&mut self.lines, &mut self.order, &mut next.param_lines);
         true
     }
 
@@ -530,7 +527,7 @@ impl Engine {
     /// Latches are not in it — see the two callers that differ over them.
     fn forget_params(&mut self) {
         self.lfos.iter_mut().for_each(Slot::clear);
-        self.lines.iter_mut().for_each(Ring::silence);
+        self.lines.iter_mut().for_each(DelayLine::silence);
     }
 
     /// The audio half: every sample still on its way somewhere.
@@ -546,7 +543,7 @@ impl Engine {
         // Emptied where they stand. An audio delay's ring is sized and
         // allocated on the main thread and rides in on the program, so there
         // is nothing to hand back and nothing to resize.
-        self.audio_lines.iter_mut().for_each(Ring::silence);
+        self.audio_lines.iter_mut().for_each(DelayLine::silence);
         // A filter's history is the sound it last heard, which is gone too.
         self.dsp.iter_mut().for_each(Slot::clear);
     }
