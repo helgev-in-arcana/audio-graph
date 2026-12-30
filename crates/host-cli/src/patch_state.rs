@@ -158,6 +158,30 @@ mod tests {
     use plugin_host::{Format, SubPluginMain};
     use std::sync::Arc;
 
+    /// Editing a nested, twice-encoded document preserves its encoding and the other opaque chunk.
+    #[test]
+    fn editing_the_controller_preserves_component_bytes() {
+        let original = r#"{"sub_block":32,"slots":[]}"#;
+        let edited = r#"{"sub_block":16,"slots":[]}"#;
+        let component = [0xff, 0, 1];
+        let controller =
+            json!({"fields": {"state": serde_json::to_string(original).unwrap()}}).to_string();
+        let mut blob = (component.len() as u32).to_le_bytes().to_vec();
+        blob.extend((controller.len() as u32).to_le_bytes());
+        blob.extend(component);
+        blob.extend(controller.bytes());
+        assert_eq!(crate::read_wrapper_state(&blob).unwrap(), original);
+        let result = crate::edit_wrapper_state(&blob, edited).unwrap();
+        let [first, second] = crate::halves(&result).unwrap();
+        assert_eq!(first, component);
+        let outer: Value = serde_json::from_slice(second).unwrap();
+        assert_eq!(
+            outer["fields"]["state"],
+            serde_json::to_string(edited).unwrap()
+        );
+        assert!(crate::halves(&result[..result.len() - 1]).is_err());
+    }
+
     fn block(plugin: &mut plugin_host::Plugin, level: f32) -> Vec<f32> {
         use plugin_host::{
             AudioBuffers, AudioConfig, AuxBuses, BufferLayout, EventSink, ProcessStatus,

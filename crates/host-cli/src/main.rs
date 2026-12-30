@@ -1350,129 +1350,75 @@ fn wrapper_baseline(wrapper: &str) -> Result<WrapperBaseline, String> {
 /// is a persisted string field inside that. Searching rather than assuming, so
 /// this check does not break the next time one of them changes shape.
 fn read_wrapper_state(blob: &[u8]) -> Result<String, String> {
-    for half in halves(blob)? {
-        if let Some((_, inner)) = locate(half) {
-            return Ok(inner);
-        }
-    }
-    Err("no wrapper state found inside the saved blob".into())
+    halves(blob)?
+        .into_iter()
+        .find_map(|half| {
+            let mut outer = serde_json::from_slice(half).ok()?;
+            let (text, _) = locate(&mut outer)?;
+            Some(std::mem::take(text))
+        })
+        .ok_or_else(|| "no wrapper state found inside the saved blob".into())
 }
 
 /// Rewrite the wrapper's JSON wherever it appears, and re-frame the result.
 fn edit_wrapper_state(blob: &[u8], edited: &str) -> Result<Vec<u8>, String> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for half in halves(blob)? {
-        out.push(match locate(half) {
-            Some((mut document, _)) => {
-                document.replace(edited);
-                document.emit()
-            }
-            None => half.to_vec(),
-        });
-    }
-
-    // The framing `vst3-host` expects: two lengths, then the two halves.
-    let mut framed = Vec::with_capacity(8 + out.iter().map(Vec::len).sum::<usize>());
-    framed.extend_from_slice(&(out[0].len() as u32).to_le_bytes());
-    framed.extend_from_slice(&(out.get(1).map_or(0, Vec::len) as u32).to_le_bytes());
-    for half in &out {
-        framed.extend_from_slice(half);
+    let mut framed = vec![0; 8];
+    for (header, half) in [0, 4].into_iter().zip(halves(blob)?) {
+        let start = framed.len();
+        if let Ok(mut outer) = serde_json::from_slice(half)
+            && let Some((text, doubled)) = locate(&mut outer)
+        {
+            *text = if doubled {
+                serde_json::to_string(edited).expect("a string always serialises")
+            } else {
+                edited.to_owned()
+            };
+            serde_json::to_writer(&mut framed, &outer).expect("a JSON value always serialises");
+        } else {
+            framed.extend_from_slice(half);
+        }
+        let len = (framed.len() - start) as u32;
+        framed[header..header + 4].copy_from_slice(&len.to_le_bytes());
     }
     Ok(framed)
 }
 
-fn halves(blob: &[u8]) -> Result<Vec<&[u8]>, String> {
-    if blob.len() < 8 {
-        return Err("the saved state is too short to be framed".into());
-    }
-    let component = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
-    let controller = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
-    if blob.len() < 8 + component + controller {
-        return Err("the saved state is truncated".into());
-    }
-    Ok(vec![
-        &blob[8..8 + component],
-        &blob[8 + component..8 + component + controller],
-    ])
+fn halves(blob: &[u8]) -> Result<[&[u8]; 2], String> {
+    let (header, data) = blob
+        .split_at_checked(8)
+        .ok_or("the saved state is too short to be framed")?;
+    let component = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let controller = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    let (component, rest) = data
+        .split_at_checked(component)
+        .ok_or("the saved state is truncated")?;
+    let controller = rest
+        .get(..controller)
+        .ok_or("the saved state is truncated")?;
+    Ok([component, controller])
 }
 
-/// One half of the blob, with the wrapper's state found inside it.
-struct Document {
-    outer: serde_json::Value,
-    path: Vec<String>,
-    /// Whether the framework stored the string by serialising it again, so what
-    /// comes back is a JSON string *containing* a JSON string.
-    doubled: bool,
-}
-
-impl Document {
-    fn replace(&mut self, edited: &str) {
-        let stored = if self.doubled {
-            serde_json::to_string(edited).expect("a string always serialises")
-        } else {
-            edited.to_string()
-        };
-        let mut cursor = &mut self.outer;
-        for key in &self.path {
-            cursor = &mut cursor[key];
-        }
-        *cursor = serde_json::Value::String(stored);
-    }
-
-    fn emit(&self) -> Vec<u8> {
-        self.outer.to_string().into_bytes()
-    }
-}
-
-fn locate(half: &[u8]) -> Option<(Document, String)> {
-    let outer: serde_json::Value = serde_json::from_slice(half).ok()?;
-    let mut found = None;
-    walk(&outer, &mut Vec::new(), &mut found);
-    let (path, stored) = found?;
-
-    let doubled = stored.trim_start().starts_with('"');
-    let inner = if doubled {
-        serde_json::from_str::<String>(&stored).ok()?
-    } else {
-        stored
-    };
-    Some((
-        Document {
-            outer,
-            path,
-            doubled,
-        },
-        inner,
-    ))
-}
-
-/// Depth-first search for a string that is itself the wrapper's state.
-fn walk(
-    value: &serde_json::Value,
-    path: &mut Vec<String>,
-    found: &mut Option<(Vec<String>, String)>,
-) {
-    if found.is_some() {
-        return;
-    }
-    match value {
-        serde_json::Value::String(text) => {
-            // Matched on the field names rather than on exact JSON, because how
-            // many times the framework has escaped this on the way in is its
-            // business and not something worth depending on.
-            if text.contains("sub_block") && text.contains("slots") {
-                *found = Some((path.clone(), text.clone()));
+/// Some wrappers JSON-encode the string twice. Remember the encoding so
+/// editing the document preserves the enclosing framework's representation.
+fn locate(outer: &mut serde_json::Value) -> Option<(&mut String, bool)> {
+    fn field(value: &mut serde_json::Value) -> Option<&mut String> {
+        match value {
+            serde_json::Value::String(text)
+                if text.contains("sub_block") && text.contains("slots") =>
+            {
+                Some(text)
             }
+            serde_json::Value::Object(map) => map.values_mut().find_map(field),
+            _ => None,
         }
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                path.push(key.clone());
-                walk(child, path, found);
-                path.pop();
-            }
-        }
-        _ => {}
     }
+
+    let text = field(outer)?;
+    let doubled = text.trim_start().starts_with('"');
+    if doubled {
+        *text = serde_json::from_str(text).ok()?;
+    }
+    Some((text, doubled))
 }
 
 /// Puts an LFO on the parameter `AUDIO_GRAPH_SUB_BIND` bound.
