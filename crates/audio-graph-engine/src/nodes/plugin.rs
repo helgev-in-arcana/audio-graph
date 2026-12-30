@@ -9,12 +9,7 @@ use crate::port::{MAX_PORTS_PER_DIRECTION, Port, PortKey, PortType, RowId, next_
 use serde::{Deserialize, Serialize};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginIdentity {
-    pub format: plugin_host::Format,
-    pub plugin_id: String,
-}
+pub use plugin_host::PluginIdentity;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

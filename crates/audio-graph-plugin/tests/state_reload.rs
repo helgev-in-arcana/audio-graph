@@ -168,7 +168,7 @@ fn a_moved_plugin_comes_back_after_a_scan() {
         .unwrap()
         .into_iter()
         .map(|class| plugin_scan::catalogue::Class {
-            id: class.id,
+            id: class.identity.plugin_id,
             name: class.name,
             category: class.category,
             is_instrument: class.is_instrument,

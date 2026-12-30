@@ -84,7 +84,7 @@ fn native_state_capture_is_fallible_and_retryable() {
     assert_eq!(host.save_instance_state(0).unwrap(), good);
     host.unload(0);
     assert!(host.save_instance_state(0).is_err());
-    assert!(host.reference(0).is_none());
+    assert!(host.class(0).is_none());
 }
 
 /// An out-of-range unload must not clear the bindings of a different, live instance.

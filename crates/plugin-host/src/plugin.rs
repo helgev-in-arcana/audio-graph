@@ -22,7 +22,7 @@ use plugin_host_api::{
 };
 
 use crate::format::Format;
-use crate::scan::{ClassInfo, PluginRef, scan_module_as};
+use crate::scan::{ClassInfo, scan_module_as};
 
 /// A loaded sub-plugin. Main thread only, like both backends underneath it.
 pub struct Plugin {
@@ -87,9 +87,12 @@ impl Plugin {
     ) -> Result<Plugin> {
         let classes = scan_module_as(format, path)?;
         let class = match class_id {
-            Some(id) => classes.into_iter().find(|c| c.id == id).ok_or_else(|| {
-                HostError::ClassNotFound(format!("{} has no {id}", path.display()))
-            })?,
+            Some(id) => classes
+                .into_iter()
+                .find(|c| c.identity.plugin_id == id)
+                .ok_or_else(|| {
+                    HostError::ClassNotFound(format!("{} has no {id}", path.display()))
+                })?,
             None => classes.into_iter().next().ok_or_else(|| {
                 HostError::ClassNotFound(format!("{} exports no plugin", path.display()))
             })?,
@@ -98,8 +101,11 @@ impl Plugin {
         let inner = match format {
             Format::Vst3 => {
                 let module = vst3_host::Module::open(path)?;
-                let cid = vst3_host::Cid::from_hex(&class.id).ok_or_else(|| {
-                    HostError::ClassNotFound(format!("{} is not a class id", class.id))
+                let cid = vst3_host::Cid::from_hex(&class.identity.plugin_id).ok_or_else(|| {
+                    HostError::ClassNotFound(format!(
+                        "{} is not a class id",
+                        class.identity.plugin_id
+                    ))
                 })?;
                 let plugin = vst3_host::Vst3Plugin::create(&module, cid, context)?;
                 Backend::Vst3 {
@@ -110,7 +116,8 @@ impl Plugin {
             }
             Format::Clap => {
                 let module = clap_host::Module::open(path)?;
-                let plugin = clap_host::ClapPlugin::create(&module, &class.id, context)?;
+                let plugin =
+                    clap_host::ClapPlugin::create(&module, &class.identity.plugin_id, context)?;
                 Backend::Clap { plugin, module }
             }
         };
@@ -119,16 +126,12 @@ impl Plugin {
     }
 
     pub fn format(&self) -> Format {
-        self.class.format
+        self.class.identity.format
     }
 
     /// What was loaded, for display and for saving.
     pub fn class(&self) -> &ClassInfo {
         &self.class
-    }
-
-    pub fn reference(&self) -> PluginRef {
-        self.class.reference()
     }
 
     pub fn name(&self) -> &str {
@@ -323,7 +326,7 @@ impl SubPluginMain for Plugin {
 impl std::fmt::Debug for Plugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Plugin")
-            .field("format", &self.class.format)
+            .field("format", &self.class.identity.format)
             .field("name", &self.class.name)
             .finish_non_exhaustive()
     }

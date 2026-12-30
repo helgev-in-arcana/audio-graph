@@ -35,13 +35,13 @@ fn the_facade_loads_a_clap_by_path_alone() {
     let classes = scan_module(&path).expect("scans");
     assert_eq!(classes.len(), 1);
     let class = classes[0].clone();
-    assert_eq!(class.format, Format::Clap);
-    assert_eq!(class.id, "dev.audio-graph.clap-test-plugin");
+    assert_eq!(class.identity.format, Format::Clap);
+    assert_eq!(class.identity.plugin_id, "dev.audio-graph.clap-test-plugin");
     assert!(!class.is_instrument);
     assert!(class.category.contains("audio-effect"));
 
-    let mut plugin =
-        Plugin::load(&path, Some(&class.id), Arc::new(TestHost)).expect("loads through the facade");
+    let mut plugin = Plugin::load(&path, Some(&class.identity.plugin_id), Arc::new(TestHost))
+        .expect("loads through the facade");
     assert_eq!(plugin.format(), Format::Clap);
     assert_eq!(SubPluginMain::params(&plugin).len(), 8);
     assert_eq!(SubPluginMain::io_layout(&plugin).inputs.len(), 2);
@@ -62,10 +62,7 @@ fn the_facade_loads_a_clap_by_path_alone() {
         assert!(!plugin.editor_is_open());
     }
 
-    // The saved form round-trips back to the same file.
-    let reference = plugin.reference();
-    assert_eq!(reference.format, Format::Clap);
-    assert_eq!(reference.path_hint, path);
+    assert_eq!(plugin.class(), &class);
 
     drop(plugin);
     let _ = std::fs::remove_file(&path);
@@ -94,9 +91,13 @@ fn the_facade_loads_a_listed_vst3() {
         return;
     };
 
-    assert_eq!(class.format, Format::Vst3);
-    let plugin = Plugin::load(&class.path, Some(&class.id), Arc::new(TestHost))
-        .expect("loads through the facade");
+    assert_eq!(class.identity.format, Format::Vst3);
+    let plugin = Plugin::load(
+        &class.path,
+        Some(&class.identity.plugin_id),
+        Arc::new(TestHost),
+    )
+    .expect("loads through the facade");
     assert_eq!(plugin.format(), Format::Vst3);
     assert_eq!(plugin.name(), class.name);
     // Both backends answer the same question the same way; that is the

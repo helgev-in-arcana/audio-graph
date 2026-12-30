@@ -17,8 +17,8 @@ pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), 
 
 pub fn reference(class: &plugin_host::ClassInfo, path: &str) -> Value {
     json!({
-        "format": class.format.tag(),
-        "plugin_id": class.id,
+        "format": class.identity.format.tag(),
+        "plugin_id": class.identity.plugin_id,
         "path_hint": path,
         "display_name": class.name,
     })
@@ -266,7 +266,7 @@ mod tests {
                 .unwrap();
             let (_, mut wrapper) = crate::render::load(
                 &path,
-                Some(&class.id),
+                Some(&class.identity.plugin_id),
                 Arc::new(crate::host::CliHost::new()),
             )
             .unwrap();

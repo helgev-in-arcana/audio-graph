@@ -20,8 +20,6 @@ use crate::context::{InstanceContext, InstanceId, SubHostContext};
 use crate::instances::{InstanceIo, ParamTarget};
 use crate::slots::{ResolvedTarget, SlotTable, TargetPriority};
 
-pub use plugin_host::PluginRef as SubPluginRef;
-
 /// Main-thread manager for loaded sub-plugin instances and their parameter slot bindings.
 ///
 /// Plugin objects are restricted to the main thread and wrapped in [`MainThread`].
@@ -61,7 +59,7 @@ pub struct SubHostConfig {
     pub target_priority: TargetPriority,
 }
 
-/// A loaded sub-plugin instance and its reference metadata.
+/// A child and the lifetime of its assignment to this instance slot.
 ///
 /// Teardown order — editor before instance, instance before module — lives
 /// inside `plugin_host::Plugin`, which owns all three, so dropping this struct
@@ -69,7 +67,6 @@ pub struct SubHostConfig {
 struct Loaded {
     source: InstanceId,
     plugin: Plugin,
-    reference: SubPluginRef,
 }
 
 impl Loaded {
@@ -276,10 +273,6 @@ impl SubHost {
         self.latencies.get(instance).copied().unwrap_or(0)
     }
 
-    pub fn reference(&self, instance: usize) -> Option<&SubPluginRef> {
-        self.at(instance).map(|loaded| &loaded.reference)
-    }
-
     pub fn source(&self, instance: usize) -> Option<InstanceId> {
         self.at(instance).map(|loaded| loaded.source)
     }
@@ -340,7 +333,7 @@ impl SubHost {
     /// Reused rather than always-increasing, so that dropping one sub-plugin
     /// and adding another does not walk off the end of `max_instances`.
     pub fn free_instance(&self) -> Option<usize> {
-        (0..self.config.max_instances).find(|&i| self.reference(i).is_none())
+        (0..self.config.max_instances).find(|&i| !self.is_loaded(i))
     }
 
     pub fn params(&self, instance: usize) -> &[ParamInfo] {
@@ -404,15 +397,10 @@ impl SubHost {
             Self::apply_state(&mut plugin, bytes)?;
         }
         let prepared = prepare(&mut plugin)?;
-        let reference = plugin.reference();
 
         // Only after the new one is known good, so a failed load leaves the
         // user with what they had rather than with nothing.
-        let previous = self.instances[instance].replace(MainThread::new(Loaded {
-            source,
-            plugin,
-            reference,
-        }));
+        let previous = self.instances[instance].replace(MainThread::new(Loaded { source, plugin }));
         let latency = std::mem::take(&mut self.latencies[instance]);
         self.resolve_instance_slots(instance);
         Ok((
@@ -556,7 +544,7 @@ impl SubHost {
         let loaded = loaded.get();
         self.slots.resolve_against(
             loaded.source.index,
-            &loaded.reference.id,
+            &loaded.plugin.class().identity,
             loaded.plugin.params(),
         );
     }
@@ -580,8 +568,12 @@ impl SubHost {
             .iter()
             .find(|p| p.id == param_id)
             .ok_or_else(|| format!("no parameter {}", param_id.0))?;
-        self.slots
-            .bind(slot, loaded.source.index, &loaded.reference.id, param);
+        self.slots.bind(
+            slot,
+            loaded.source.index,
+            &loaded.plugin.class().identity,
+            param,
+        );
         Ok(())
     }
 
@@ -1846,7 +1838,15 @@ mod tests {
             default: 0.0,
             flags: ParamFlags::AUTOMATABLE,
         };
-        table.bind(5, 0, "CID", &param);
+        table.bind(
+            5,
+            0,
+            &plugin_host::PluginIdentity {
+                format: plugin_host::Format::Clap,
+                plugin_id: "CID".into(),
+            },
+            &param,
+        );
         let targets = table.active_targets(0);
         assert_eq!(
             targets,

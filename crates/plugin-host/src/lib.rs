@@ -46,7 +46,7 @@ mod scan;
 
 pub use format::{FORMATS, Format};
 pub use plugin::Plugin;
-pub use scan::{ClassInfo, PluginRef, scan_module, scan_module_as};
+pub use scan::{ClassInfo, PluginIdentity, scan_module, scan_module_as};
 
 // The shared data model, re-exported wholesale. Callers depend on this crate
 // and get the vocabulary with it.

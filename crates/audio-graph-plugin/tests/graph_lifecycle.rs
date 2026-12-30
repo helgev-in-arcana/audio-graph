@@ -329,7 +329,7 @@ fn rejected_imports_restore_the_live_child_instead_of_the_document_cache() {
                     .unwrap()
                     .into_iter()
                     .map(|class| plugin_scan::catalogue::Class {
-                        id: class.id,
+                        id: class.identity.plugin_id,
                         name: class.name,
                         category: class.category,
                         is_instrument: class.is_instrument,

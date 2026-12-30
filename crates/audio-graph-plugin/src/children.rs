@@ -85,8 +85,12 @@ impl Children {
         known: &[plugin_scan::catalogue::Module],
         mut load: impl FnMut(&Path, &str, Option<&[u8]>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let reference = record.reference.native();
-        let paths = plugin_scan::reference_candidates(&reference, known);
+        let reference = record.reference.identity();
+        let paths = plugin_scan::reference_candidates(
+            &reference,
+            Path::new(&record.reference.path_hint),
+            known,
+        );
         let state = record
             .state
             .as_deref()
@@ -97,7 +101,7 @@ impl Children {
             if plugin_host::Format::from_path(&path) != Some(reference.format) {
                 continue;
             }
-            match load(&path, &reference.id, state.as_deref()) {
+            match load(&path, &reference.plugin_id, state.as_deref()) {
                 Ok(()) => return Ok(()),
                 Err(problem) => error = problem,
             }

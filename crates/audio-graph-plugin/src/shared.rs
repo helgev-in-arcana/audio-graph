@@ -778,7 +778,7 @@ impl Shared {
                 .replace_prepared(index, path, class_id, state, Children::prepare_ports)?;
         let reference = PluginReference::from_native(
             main.host
-                .reference(index)
+                .class(index)
                 .expect("prepared child occupies its reserved slot"),
         );
         Ok((replacement, reference, ports))
@@ -1152,7 +1152,7 @@ impl Shared {
                     .map_err(|error| format!("could not capture state before import: {error}"))?;
                 let reference = PluginReference::from_native(
                     main.host
-                        .reference(source.index as usize)
+                        .class(source.index as usize)
                         .ok_or("plugin is unavailable")?,
                 );
                 (reference, bytes)
@@ -1219,7 +1219,7 @@ impl Shared {
             let source = main.children.source(node).ok_or("plugin is unavailable")?;
             let reference = main
                 .host
-                .reference(source.index as usize)
+                .class(source.index as usize)
                 .ok_or("plugin is unavailable")?;
             let param = main
                 .host
@@ -1227,13 +1227,7 @@ impl Shared {
                 .iter()
                 .find(|param| param.id == id)
                 .ok_or("parameter is unavailable")?;
-            (
-                audio_graph_engine::PluginIdentity {
-                    format: reference.format,
-                    plugin_id: reference.id.clone(),
-                },
-                param.name.clone(),
-            )
+            (reference.identity.clone(), param.name.clone())
         };
         {
             let mut patch = self.patch();
@@ -1304,15 +1298,9 @@ impl Shared {
                 name,
                 binding: binding.and_then(|(node, binding)| {
                     let source = children.source(node)?;
-                    let reference = host.reference(source.index as usize)?;
-                    if reference.format != binding.identity.format
-                        || reference.id != binding.identity.plugin_id
-                    {
-                        return None;
-                    }
                     Some(subhost_adapter::Binding {
                         instance: source.index,
-                        plugin_id: binding.identity.plugin_id,
+                        identity: binding.identity,
                         param_id: binding.param_id,
                         param_name: binding.param_name,
                     })
@@ -1669,7 +1657,7 @@ impl Shared {
             match host.save_instance_state(index) {
                 Ok(bytes) => capture.updates.push((node, bytes)),
                 Err(error) => {
-                    let name = &host.reference(index)?.display_name;
+                    let name = &host.class(index)?.name;
                     capture.failures.push((node, format!("{name}: {error}")));
                 }
             }

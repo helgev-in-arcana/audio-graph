@@ -21,7 +21,7 @@ pub fn choose_class(path: &Path, wanted: Option<&str>) -> Result<ClassInfo, Stri
     match wanted.filter(|t| !t.is_empty()) {
         Some(text) => classes
             .into_iter()
-            .find(|c| c.id == text)
+            .find(|c| c.identity.plugin_id == text)
             .ok_or_else(|| format!("no plugin with id {text} in {}", path.display())),
         None => classes
             .into_iter()
@@ -40,7 +40,8 @@ pub fn load(
     host: Arc<dyn plugin_host::HostContext>,
 ) -> Result<(ClassInfo, Plugin), String> {
     let class = choose_class(path, wanted)?;
-    let mut plugin = Plugin::load(path, Some(&class.id), host).map_err(|e| e.to_string())?;
+    let mut plugin =
+        Plugin::load(path, Some(&class.identity.plugin_id), host).map_err(|e| e.to_string())?;
     prefer_stereo(&mut plugin)?;
     Ok((class, plugin))
 }
@@ -114,8 +115,8 @@ pub fn render_with_state(
     let class = choose_class(path, class_cid)?;
 
     let host = Arc::new(CliHost::new());
-    let mut plugin =
-        Plugin::load(path, Some(&class.id), host.clone()).map_err(|e| e.to_string())?;
+    let mut plugin = Plugin::load(path, Some(&class.identity.plugin_id), host.clone())
+        .map_err(|e| e.to_string())?;
     if let Some(state) = state {
         // Before activate, as a DAW does: the wrapper loads its sub-plugin at
         // activate, and it has to know which one by then.

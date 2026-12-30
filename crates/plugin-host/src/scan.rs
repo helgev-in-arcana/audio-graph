@@ -11,17 +11,18 @@ use plugin_host_api::Result;
 
 use crate::format::Format;
 
-/// Information describing a single plugin class exported by a module.
-///
-/// The union of what the two formats say about themselves, narrowed to what a
-/// browser and a saved binding actually need.
+/// A class can move between modules without changing identity. The two
+/// formats have separate ID namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIdentity {
+    pub format: Format,
+    pub plugin_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassInfo {
-    pub format: Format,
-    /// Stable identity, and the authority a saved binding is resolved by. A
-    /// VST3 class id in platform-independent hex, or a CLAP reverse-DNS id —
-    /// opaque either way.
-    pub id: String,
+    pub identity: PluginIdentity,
     pub name: String,
     pub vendor: String,
     pub version: String,
@@ -31,29 +32,6 @@ pub struct ClassInfo {
     pub is_instrument: bool,
     /// The module it was found in.
     pub path: PathBuf,
-}
-
-/// Serialized reference used to locate a plugin across sessions and machines.
-///
-/// The path is a hint and the id is the authority, because plugin folders
-/// differ between machines.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginRef {
-    pub format: Format,
-    pub id: String,
-    pub path_hint: PathBuf,
-    pub display_name: String,
-}
-
-impl ClassInfo {
-    pub fn reference(&self) -> PluginRef {
-        PluginRef {
-            format: self.format,
-            id: self.id.clone(),
-            path_hint: self.path.clone(),
-            display_name: self.name.clone(),
-        }
-    }
 }
 
 /// Inspects `path` to list exported plugin classes and unloads the module.
@@ -74,9 +52,11 @@ pub fn scan_module_as(format: Format, path: &Path) -> Result<Vec<ClassInfo>> {
                 .audio_modules()?
                 .into_iter()
                 .map(|c| ClassInfo {
-                    format,
+                    identity: PluginIdentity {
+                        format,
+                        plugin_id: c.cid.to_hex(),
+                    },
                     is_instrument: c.is_instrument(),
-                    id: c.cid.to_hex(),
                     name: c.name,
                     vendor: c.vendor,
                     version: c.version,
@@ -91,10 +71,12 @@ pub fn scan_module_as(format: Format, path: &Path) -> Result<Vec<ClassInfo>> {
                 .classes()?
                 .into_iter()
                 .map(|c| ClassInfo {
-                    format,
                     is_instrument: c.is_instrument(),
                     category: c.features.join("|"),
-                    id: c.id,
+                    identity: PluginIdentity {
+                        format,
+                        plugin_id: c.id,
+                    },
                     name: c.name,
                     vendor: c.vendor,
                     version: c.version,

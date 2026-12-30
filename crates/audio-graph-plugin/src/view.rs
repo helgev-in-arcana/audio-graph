@@ -52,9 +52,7 @@ impl View {
         self.instances = (0..crate::config::MAX_INSTANCES)
             .map(|i| InstanceView {
                 loaded: host.is_loaded(i),
-                name: host
-                    .reference(i)
-                    .map_or_else(String::new, |r| r.display_name.clone()),
+                name: host.class(i).map_or_else(String::new, |r| r.name.clone()),
                 editor_open: host.editor_is_open(i),
                 params: host
                     .params(i)

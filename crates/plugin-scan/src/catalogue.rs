@@ -220,7 +220,7 @@ fn scan_one(format: Format, path: &Path, stamp: Stamp) -> Option<Module> {
             classes: classes
                 .into_iter()
                 .map(|c| Class {
-                    id: c.id,
+                    id: c.identity.plugin_id,
                     name: c.name,
                     category: c.category,
                     is_instrument: c.is_instrument,

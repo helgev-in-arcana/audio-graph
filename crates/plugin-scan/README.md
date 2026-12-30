@@ -29,7 +29,7 @@ outside the current directory listing. A busy module is deferred rather than
 cached as a permanent load failure. `catalogue::forget(path)` removes the cache
 so the next refresh rescans unchanged modules too.
 
-`reference_candidates(reference, known)` returns the existing path hint first,
+`reference_candidates(identity, path_hint, known)` returns the existing path hint first,
 then catalogue entries matching both format and class ID, preferring unchanged
 files. It neither opens modules nor searches folders. The host must load each
 candidate with the saved ID to verify it. A reference with no candidate remains

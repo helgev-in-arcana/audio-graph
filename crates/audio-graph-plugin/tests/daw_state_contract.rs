@@ -107,7 +107,8 @@ fn native_save_captures_a_child_gui_edit() {
             .into_iter()
             .find(|class| !class.is_instrument)
             .unwrap();
-        let mut outer_plugin = Plugin::load(&path, Some(&class.id), Arc::new(Host)).unwrap();
+        let mut outer_plugin =
+            Plugin::load(&path, Some(&class.identity.plugin_id), Arc::new(Host)).unwrap();
         outer_plugin.load_state(&pack(format, &outer)).unwrap();
         assert_eq!(unpack(format, &outer_plugin.save_state().unwrap()), inner);
         let config = AudioConfig {

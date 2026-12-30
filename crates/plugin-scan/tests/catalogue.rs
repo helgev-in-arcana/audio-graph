@@ -192,12 +192,10 @@ fn refresh_prefers_the_first_matching_stamp_and_format() {
     assert_eq!(catalogue::cached(&cache), result);
 }
 
-fn reference(format: plugin_host::Format, id: &str, hint: PathBuf) -> plugin_host::PluginRef {
-    plugin_host::PluginRef {
+fn identity(format: plugin_host::Format, id: &str) -> plugin_host::PluginIdentity {
+    plugin_host::PluginIdentity {
         format,
-        id: id.into(),
-        path_hint: hint,
-        display_name: id.into(),
+        plugin_id: id.into(),
     }
 }
 
@@ -209,9 +207,9 @@ fn the_hint_comes_before_the_catalogue() {
     use plugin_host::Format;
     let (_dir, paths) = stand_ins("hint-first", &["saved.clap", "elsewhere.clap"]);
     let known = [module(&paths[1], Format::Clap, &["com.example.a"])];
-    let wanted = reference(Format::Clap, "com.example.a", paths[0].clone());
+    let wanted = identity(Format::Clap, "com.example.a");
     assert_eq!(
-        plugin_scan::reference_candidates(&wanted, &known),
+        plugin_scan::reference_candidates(&wanted, &paths[0], &known),
         vec![paths[0].clone(), paths[1].clone()]
     );
 }
@@ -233,9 +231,9 @@ fn a_moved_plugin_is_found_by_its_id() {
         module(&paths[2], Format::Vst3, &["com.example.a"]),
         broken,
     ];
-    let wanted = reference(Format::Clap, "com.example.a", dir.join("gone.clap"));
+    let wanted = identity(Format::Clap, "com.example.a");
     assert_eq!(
-        plugin_scan::reference_candidates(&wanted, &known),
+        plugin_scan::reference_candidates(&wanted, &dir.join("gone.clap"), &known),
         vec![paths[1].clone()]
     );
 }
@@ -247,8 +245,8 @@ fn a_moved_plugin_is_found_by_its_id() {
 fn nothing_outside_the_catalogue_is_a_candidate() {
     use plugin_host::Format;
     let (dir, _paths) = stand_ins("unscanned", &["unscanned.clap"]);
-    let wanted = reference(Format::Clap, "com.example.a", dir.join("gone.clap"));
-    assert!(plugin_scan::reference_candidates(&wanted, &[]).is_empty());
+    let wanted = identity(Format::Clap, "com.example.a");
+    assert!(plugin_scan::reference_candidates(&wanted, &dir.join("gone.clap"), &[]).is_empty());
 }
 
 /// A module whose file changed since it was scanned may no longer export the
@@ -260,9 +258,9 @@ fn a_changed_module_is_tried_last() {
     let mut changed = module(&paths[0], Format::Clap, &["com.example.a"]);
     changed.stamp.size += 1;
     let known = [changed, module(&paths[1], Format::Clap, &["com.example.a"])];
-    let wanted = reference(Format::Clap, "com.example.a", dir.join("gone.clap"));
+    let wanted = identity(Format::Clap, "com.example.a");
     assert_eq!(
-        plugin_scan::reference_candidates(&wanted, &known),
+        plugin_scan::reference_candidates(&wanted, &dir.join("gone.clap"), &known),
         vec![paths[1].clone(), paths[0].clone()]
     );
 }

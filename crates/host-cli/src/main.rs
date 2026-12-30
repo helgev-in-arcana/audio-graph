@@ -276,8 +276,14 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
                 for c in &list {
                     classes += 1;
                     let kind = if c.is_instrument { "instrument" } else { "fx" };
-                    println!("  [{}] [{kind}] {} ({})", c.format, c.name, c.category);
-                    println!("        {} v{}  {}", c.id, c.version, c.vendor);
+                    println!(
+                        "  [{}] [{kind}] {} ({})",
+                        c.identity.format, c.name, c.category
+                    );
+                    println!(
+                        "        {} v{}  {}",
+                        c.identity.plugin_id, c.version, c.vendor
+                    );
                 }
                 if list.is_empty() {
                     println!("  (nothing instantiable)");
@@ -359,7 +365,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!("\nplugins:");
     for c in &classes {
         println!("  {} — {}", c.name, c.vendor);
-        println!("    id   {}", c.id);
+        println!("    id   {}", c.identity.plugin_id);
         if !c.category.is_empty() {
             println!("    tags {}", c.category);
         }
@@ -378,7 +384,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!(
         "
 implemented by {} ({}):",
-        class.name, class.id
+        class.name, class.identity.plugin_id
     );
     if classes.len() > 1 && wanted.is_none() {
         println!(
@@ -426,8 +432,8 @@ fn cmd_params(args: &[String]) -> Result<(), String> {
     let class = render::choose_class(Path::new(path), args.get(1).map(String::as_str))?;
 
     let host = Arc::new(host::CliHost::new());
-    let mut plugin =
-        Plugin::load(Path::new(path), Some(&class.id), host).map_err(|e| e.to_string())?;
+    let mut plugin = Plugin::load(Path::new(path), Some(&class.identity.plugin_id), host)
+        .map_err(|e| e.to_string())?;
     // A plugin may only be able to answer some of the questions below once it
     // has had a main-thread turn — voice counts are the usual one. The real
     // host ticks every frame; this is the harness catching up with it.
@@ -643,8 +649,12 @@ fn cmd_state(args: &[String]) -> Result<(), String> {
     let class = render::choose_class(Path::new(path), args.get(1).map(String::as_str))?;
     let host = Arc::new(host::CliHost::new());
 
-    let probe =
-        Plugin::load(Path::new(path), Some(&class.id), host.clone()).map_err(|e| e.to_string())?;
+    let probe = Plugin::load(
+        Path::new(path),
+        Some(&class.identity.plugin_id),
+        host.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     let candidates = writable_params(&probe);
     drop(probe);
     if candidates.is_empty() {
@@ -682,7 +692,8 @@ fn state_round_trip(
     host: std::sync::Arc<host::CliHost>,
     target: &plugin_host::ParamInfo,
 ) -> Result<String, String> {
-    let mut first = Plugin::load(path, Some(&class.id), host.clone()).map_err(|e| e.to_string())?;
+    let mut first = Plugin::load(path, Some(&class.identity.plugin_id), host.clone())
+        .map_err(|e| e.to_string())?;
     let before = first.snapshot().get(target.id).unwrap_or(target.default);
 
     // Move to whichever end is further away, so the check cannot pass because
@@ -720,7 +731,8 @@ fn state_round_trip(
     let blob = first.save_state().map_err(|e| e.to_string())?;
     drop(first);
 
-    let mut second = Plugin::load(path, Some(&class.id), host).map_err(|e| e.to_string())?;
+    let mut second =
+        Plugin::load(path, Some(&class.identity.plugin_id), host).map_err(|e| e.to_string())?;
     let fresh = second.snapshot().get(target.id).unwrap_or(f64::NAN);
     second.load_state(&blob).map_err(|e| e.to_string())?;
     // A plugin may finish loading on a main-thread callback rather than inside
@@ -937,8 +949,12 @@ fn cmd_twice(args: &[String]) -> Result<(), String> {
 
     for i in 0..count {
         eprintln!("[instance {i}] creating");
-        let plugin = Plugin::load(Path::new(path), Some(&class.id), host.clone())
-            .map_err(|e| format!("instance {i}: {e}"))?;
+        let plugin = Plugin::load(
+            Path::new(path),
+            Some(&class.identity.plugin_id),
+            host.clone(),
+        )
+        .map_err(|e| format!("instance {i}: {e}"))?;
         eprintln!(
             "[instance {i}] {} params",
             SubPluginMain::params(&plugin).len()
@@ -979,15 +995,19 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
     };
     if let Some(reverse) = gui_order {
         for class in &classes {
-            probe_editor(path, &class.id, &class.name, reverse)?;
+            probe_editor(path, &class.identity.plugin_id, &class.name, reverse)?;
         }
     }
 
     for class in classes {
         let host = Arc::new(host::CliHost::new());
         for round in 0..2 {
-            let mut plugin = Plugin::load(Path::new(path), Some(&class.id), host.clone())
-                .map_err(|e| format!("{}: round {round}: {e}", class.name))?;
+            let mut plugin = Plugin::load(
+                Path::new(path),
+                Some(&class.identity.plugin_id),
+                host.clone(),
+            )
+            .map_err(|e| format!("{}: round {round}: {e}", class.name))?;
             render::prefer_stereo(&mut plugin)?;
             let params = SubPluginMain::params(&plugin).len();
             let (ins, outs) = render::bus_widths(&plugin);
@@ -1166,8 +1186,12 @@ fn cmd_nest(args: &[String]) -> Result<(), String> {
 
     // The first instance picks up its sub-plugin however it can — in
     // development that is AUDIO_GRAPH_SUB, since there is no editor yet.
-    let mut first =
-        Plugin::load(Path::new(path), Some(&class.id), host.clone()).map_err(|e| e.to_string())?;
+    let mut first = Plugin::load(
+        Path::new(path),
+        Some(&class.identity.plugin_id),
+        host.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     run_one_block(&mut first)?;
     let blob = first.save_state().map_err(|e| e.to_string())?;
     drop(first);
@@ -1183,8 +1207,8 @@ fn cmd_nest(args: &[String]) -> Result<(), String> {
     }
     println!("state references: {}", names[0].escape_debug());
 
-    let mut second =
-        Plugin::load(Path::new(path), Some(&class.id), host).map_err(|e| e.to_string())?;
+    let mut second = Plugin::load(Path::new(path), Some(&class.identity.plugin_id), host)
+        .map_err(|e| e.to_string())?;
     second.load_state(&blob).map_err(|e| e.to_string())?;
     run_one_block(&mut second)?;
     let restored = second.save_state().map_err(|e| e.to_string())?;
@@ -1228,7 +1252,7 @@ fn cmd_graph(args: &[String]) -> Result<(), String> {
     // AUDIO_GRAPH_SUB and AUDIO_GRAPH_SUB_BIND.
     let mut probe = Plugin::load(
         Path::new(path),
-        Some(&class.id),
+        Some(&class.identity.plugin_id),
         Arc::new(host::CliHost::new()),
     )
     .map_err(|e| e.to_string())?;
@@ -1312,7 +1336,7 @@ fn wrapper_baseline(wrapper: &str) -> Result<WrapperBaseline, String> {
     drop(probe);
     let json = read_wrapper_state(&blob)?;
     Ok(WrapperBaseline {
-        class_id: class.id,
+        class_id: class.identity.plugin_id,
         blob,
         json,
     })
