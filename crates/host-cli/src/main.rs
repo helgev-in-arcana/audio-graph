@@ -29,11 +29,12 @@ use subhost_adapter::SubHostConfig;
 /// Repeated rather than imported: this crate checks the engine and the adapter
 /// without linking the wrapper (and so without egui). Keep in step with
 /// `audio_graph_plugin::SUB_HOST`.
+const SLOT_COUNT: usize = 32;
 const SUB_HOST: SubHostConfig = SubHostConfig {
     target_priority: subhost_adapter::TargetPriority::PreferDirect,
     max_instances: 16,
-    slot_count: 32,
-    lanes: 32 + audio_graph_engine::MAX_GRAPH_PARAMS + audio_graph_engine::MAX_AUDIO_LANES,
+    slot_count: SLOT_COUNT,
+    lanes: SLOT_COUNT + audio_graph_engine::MAX_GRAPH_PARAMS + audio_graph_engine::MAX_AUDIO_LANES,
 };
 
 fn main() -> ExitCode {
@@ -3059,7 +3060,7 @@ fn cmd_resolution(args: &[String]) -> Result<(), String> {
     let input = vec![0.0f32; 2 * MAX_BLOCK as usize];
     let mut output = vec![0.0f32; 2 * MAX_BLOCK as usize];
     let mut sink = EventSink::with_capacity(4096);
-    let mut schedule = SlotSchedule::new(SUB_HOST.lanes, MAX_BLOCK, 32)?;
+    let mut schedule = SlotSchedule::new(SUB_HOST.lanes, MAX_BLOCK, sub.resolution())?;
     let context = TimeContext::default();
     // A different value on every row and every lane, so nothing is left out
     // as a repeat.
@@ -3203,7 +3204,8 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
         None => println!("close the window when you are done looking"),
     }
 
-    let mut schedule = subhost_adapter::SlotSchedule::new(SUB_HOST.lanes, frames, 32)?;
+    let mut schedule =
+        subhost_adapter::SlotSchedule::new(SUB_HOST.lanes, frames, sub.resolution())?;
     let input = vec![0.0f32; 2 * frames as usize];
     let mut output = vec![0.0f32; 2 * frames as usize];
     let mut sink = EventSink::with_capacity(256);

@@ -124,11 +124,10 @@ pub fn replace_graph(
         "nodes": nodes,
         "links": links,
     });
-    document["slots"] = json!(
-        (0..32)
-            .map(|_| json!({"name":null,"binding":null}))
-            .collect::<Vec<_>>()
-    );
+    document["slots"] = Value::Array(vec![
+        json!({"name": null, "binding": null});
+        crate::SUB_HOST.slot_count
+    ]);
     Ok(())
 }
 
@@ -214,6 +213,12 @@ mod tests {
         processor.deactivate();
         plugin.tick();
         output
+    }
+
+    /// Standalone probes must use the same hosting limits and routing policy as the wrapper.
+    #[test]
+    fn probe_configuration_matches_the_wrapper() {
+        assert_eq!(crate::SUB_HOST, audio_graph_plugin::SUB_HOST);
     }
 
     /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
