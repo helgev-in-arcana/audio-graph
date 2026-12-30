@@ -761,7 +761,7 @@ impl Node for Plugin {
         let Some(instance) = cx.instance else {
             return false;
         };
-        let Some(view) = cx.instances.get(instance.index as usize).cloned() else {
+        let Some(view) = cx.instances.get(instance.index as usize) else {
             return false;
         };
         if !view.loaded {
@@ -888,12 +888,10 @@ impl Node for Plugin {
         let Some(param) = self.ports.params.get_mut(index) else {
             return false;
         };
-        // Cloned because the combo's contents borrow `cx` while `param` borrows
-        // `self`, and the two would otherwise overlap.
         let available = cx
             .instance
             .and_then(|instance| cx.instances.get(instance.index as usize))
-            .map(|view| view.params.clone())
+            .map(|view| view.params.as_slice())
             .unwrap_or_default();
         let mut changed = false;
         let name = if param.name.is_empty() {
@@ -913,7 +911,7 @@ impl Node for Plugin {
             .selected_text(shorten(&label))
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                for (id, name) in &available {
+                for (id, name) in available {
                     let selected = param.targets(*id);
                     if ui.selectable_label(selected, name).clicked() && !selected {
                         param.assign(*id, name);
