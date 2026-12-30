@@ -495,15 +495,18 @@ impl NoteLedger {
         std::mem::swap(&mut self.fallback, next);
     }
 
+    fn fallback_delivery(&mut self, id: i32, instance: u32) -> Option<(&Entry, &mut Delivery)> {
+        let index = usize::try_from(id).ok()?;
+        let entry = self.entries.get(index).filter(|entry| entry.live)?;
+        let destination = self.fallback.iter_mut().find(|d| d.instance == instance)?;
+        Some((entry, &mut destination.notes[index]))
+    }
+
     pub(crate) fn delivered_with_fallback(&mut self, id: i32, instance: u32, port: i16) {
         self.delivered(id);
-        let Some(entry) = self.entries.get(id as usize).filter(|e| e.live) else {
+        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
             return;
         };
-        let Some(destination) = self.fallback.iter_mut().find(|d| d.instance == instance) else {
-            return;
-        };
-        let delivery = &mut destination.notes[id as usize];
         if delivery.serial != entry.serial || delivery.port != port {
             *delivery = Delivery {
                 serial: entry.serial,
@@ -515,13 +518,9 @@ impl NoteLedger {
     }
 
     pub(crate) fn released_to(&mut self, id: i32, instance: u32, port: i16) {
-        let Some(entry) = self.entries.get(id as usize).filter(|e| e.live) else {
+        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
             return;
         };
-        let Some(destination) = self.fallback.iter_mut().find(|d| d.instance == instance) else {
-            return;
-        };
-        let delivery = &mut destination.notes[id as usize];
         if delivery.serial == entry.serial && delivery.port == port && delivery.count != 0 {
             delivery.count -= 1;
             self.finished(id);
