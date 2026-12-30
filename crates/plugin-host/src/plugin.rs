@@ -244,24 +244,10 @@ impl Plugin {
 }
 
 macro_rules! delegate {
-    ($self:ident, $plugin:ident => $body:expr) => {
-        match &$self.inner {
-            Backend::Vst3 {
-                plugin: $plugin, ..
-            } => $body,
-            Backend::Clap {
-                plugin: $plugin, ..
-            } => $body,
-        }
-    };
-    (mut $self:ident, $plugin:ident => $body:expr) => {
-        match &mut $self.inner {
-            Backend::Vst3 {
-                plugin: $plugin, ..
-            } => $body,
-            Backend::Clap {
-                plugin: $plugin, ..
-            } => $body,
+    ($backend:expr, $method:ident($($arg:expr),*)) => {
+        match $backend {
+            Backend::Vst3 { plugin, .. } => SubPluginMain::$method(plugin $(, $arg)*),
+            Backend::Clap { plugin, .. } => SubPluginMain::$method(plugin $(, $arg)*),
         }
     };
 }
@@ -272,67 +258,67 @@ impl SubPluginMain for Plugin {
     }
 
     fn refresh_metadata(&mut self) -> Result<plugin_host_api::MetadataUpdate> {
-        delegate!(mut self, p => SubPluginMain::refresh_metadata(p))
+        delegate!(&mut self.inner, refresh_metadata())
     }
 
     fn request_main_bus_channels(&mut self, input: u16, output: u16) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::request_main_bus_channels(p, input, output))
+        delegate!(&mut self.inner, request_main_bus_channels(input, output))
     }
 
     fn params(&self) -> &[ParamInfo] {
-        delegate!(self, p => SubPluginMain::params(p))
+        delegate!(&self.inner, params())
     }
 
     fn capabilities(&self) -> Capabilities {
-        delegate!(self, p => SubPluginMain::capabilities(p))
+        delegate!(&self.inner, capabilities())
     }
 
     fn voice_info(&self) -> Option<plugin_host_api::VoiceInfo> {
-        delegate!(self, p => SubPluginMain::voice_info(p))
+        delegate!(&self.inner, voice_info())
     }
 
     fn note_dialects(&self) -> plugin_host_api::NoteDialects {
-        delegate!(self, p => SubPluginMain::note_dialects(p))
+        delegate!(&self.inner, note_dialects())
     }
 
     fn note_end_ports(&self) -> Vec<i16> {
-        delegate!(self, p => SubPluginMain::note_end_ports(p))
+        delegate!(&self.inner, note_end_ports())
     }
 
     fn io_layout(&self) -> IoLayout {
-        delegate!(self, p => SubPluginMain::io_layout(p))
+        delegate!(&self.inner, io_layout())
     }
 
     fn snapshot(&self) -> ParamSnapshot {
-        delegate!(self, p => SubPluginMain::snapshot(p))
+        delegate!(&self.inner, snapshot())
     }
 
     fn param_to_text(&self, id: ParamId, plain: f64) -> Option<String> {
-        delegate!(self, p => SubPluginMain::param_to_text(p, id, plain))
+        delegate!(&self.inner, param_to_text(id, plain))
     }
 
     fn param_from_text(&self, id: ParamId, text: &str) -> Option<f64> {
-        delegate!(self, p => SubPluginMain::param_from_text(p, id, text))
+        delegate!(&self.inner, param_from_text(id, text))
     }
 
     fn set_param(&mut self, id: ParamId, plain: f64) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::set_param(p, id, plain))
+        delegate!(&mut self.inner, set_param(id, plain))
     }
 
     fn save_state(&self) -> Result<Vec<u8>> {
-        delegate!(self, p => SubPluginMain::save_state(p))
+        delegate!(&self.inner, save_state())
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::load_state(p, data))
+        delegate!(&mut self.inner, load_state(data))
     }
 
     fn latency_samples(&self) -> u32 {
-        delegate!(self, p => SubPluginMain::latency_samples(p))
+        delegate!(&self.inner, latency_samples())
     }
 
     fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
-        delegate!(mut self, p => SubPluginMain::activate(p, config))
+        delegate!(&mut self.inner, activate(config))
     }
 }
 
