@@ -73,9 +73,6 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// Resolves all parameter targets for a given instance into
-    /// `(lane_index, ResolvedTarget)` pairs.
-    ///
     /// Two sources, one shape: the slot table is the DAW's automation lanes,
     /// and the lanes past it are whatever else the caller drives directly. The
     /// merge in `SubHostProcessor::process` does not care which is which.
@@ -84,7 +81,7 @@ impl Loaded {
         slots: &SlotTable,
         priority: TargetPriority,
         direct: &[ParamTarget],
-    ) -> Result<Vec<(usize, ResolvedTarget)>, String> {
+    ) -> Result<Vec<ScheduledParam>, String> {
         // Only the slots bound against *this* instance. Handing every
         // instance the whole table would make one slot drive the same
         // parameter on every copy.
@@ -113,18 +110,18 @@ impl Loaded {
         if priority == TargetPriority::PreferSlots {
             targets.rotate_left(bound);
         }
-        let mut resolved: Vec<(usize, ResolvedTarget)> = Vec::new();
-        for candidate in targets {
-            if let Some(previous) = resolved.iter_mut().find(|(_, t)| t.id == candidate.1.id) {
+        let mut resolved: Vec<ScheduledParam> = Vec::new();
+        for (lane, target) in targets {
+            if let Some(previous) = resolved.iter_mut().find(|p| p.id == target.id) {
                 if priority == TargetPriority::RejectConflicts {
                     return Err(format!(
                         "multiple lanes target parameter {} on instance {instance}",
-                        candidate.1.id.0
+                        target.id.0
                     ));
                 }
-                *previous = candidate;
+                previous.lane = lane;
             } else {
-                resolved.push(candidate);
+                resolved.push(ScheduledParam::new(lane, target.id));
             }
         }
         Ok(resolved)
@@ -692,7 +689,6 @@ impl SubHost {
                 lanes: self.config.lanes,
                 processor,
                 note_end_ports,
-                last_sent: vec![f64::NAN; targets.len()],
                 targets,
                 interpolation,
                 resolution: self.resolution,
@@ -728,6 +724,36 @@ impl SubHost {
 /// is generous.
 const INCOMING_EVENT_CAPACITY: usize = 1024;
 
+struct ScheduledParam {
+    lane: usize,
+    id: ParamId,
+    last_sent: f64,
+}
+
+impl ScheduledParam {
+    fn new(lane: usize, id: ParamId) -> Self {
+        // NaN forces delivery of the initial value, including zero.
+        Self {
+            lane,
+            id,
+            last_sent: f64::NAN,
+        }
+    }
+
+    fn send(&mut self, scratch: &mut Vec<Event>, sample_offset: u32, value: f64) -> bool {
+        self.last_sent = value;
+        push(
+            scratch,
+            Event::Param(ParamEvent::SetNormalized {
+                id: self.id,
+                target: Target::Global,
+                value,
+                sample_offset,
+            }),
+        )
+    }
+}
+
 /// Audio-thread processor for a single sub-plugin instance.
 pub struct SubHostProcessor {
     source: InstanceId,
@@ -737,10 +763,7 @@ pub struct SubHostProcessor {
     processor: Processor,
     /// Parameter targets and their schedule lane indices, captured at
     /// activate so the audio thread never walks the slot table.
-    targets: Vec<(usize, ResolvedTarget)>,
-    /// Cached normalized values previously sent to sub-plugin parameters to deduplicate events.
-    /// Initialized to `f64::NAN` so the initial values are always dispatched.
-    last_sent: Vec<f64>,
+    targets: Vec<ScheduledParam>,
     /// What the format makes of the samples between two points, which
     /// decides whether a held value needs a point of its own. Captured at
     /// activate, with the targets.
@@ -791,7 +814,7 @@ impl SubHostProcessor {
             || events.iter().any(|e| e.sample_offset() >= slots.frames())
         {
             buffers.clear_output();
-            self.last_sent.fill(f64::NAN);
+            self.forget_values();
             return ProcessStatus::Error;
         }
         self.scratch.clear();
@@ -849,7 +872,8 @@ impl SubHostProcessor {
             } else {
                 None
             };
-            for (target_index, &(slot, target)) in self.targets.iter().enumerate() {
+            for target in &mut self.targets {
+                let slot = target.lane;
                 let Some(&normalized) = values.get(slot) else {
                     continue;
                 };
@@ -867,22 +891,10 @@ impl SubHostProcessor {
                 let moves_next = next
                     .and_then(|row| row.get(slot))
                     .is_some_and(|&after| after != normalized);
-                if self.last_sent[target_index] == normalized && !moves_next {
+                if target.last_sent == normalized && !moves_next {
                     continue;
                 }
-                self.last_sent[target_index] = normalized;
-                // Normalized, as the lane holds it: the backend maps it the
-                // way the format does, so a slot drives the plugin exactly as
-                // the DAW's own automation of that parameter would.
-                complete &= push(
-                    &mut self.scratch,
-                    Event::Param(ParamEvent::SetNormalized {
-                        id: target.id,
-                        target: Target::Global,
-                        value: normalized,
-                        sample_offset: offset,
-                    }),
-                );
+                complete &= target.send(&mut self.scratch, offset, normalized);
             }
         }
 
@@ -906,24 +918,16 @@ impl SubHostProcessor {
                 next_note += 1;
             }
             let values = slots.row(last);
-            for (target_index, &(slot, target)) in self.targets.iter().enumerate() {
+            for target in &mut self.targets {
+                let slot = target.lane;
                 let (Some(&held), Some(&going)) = (values.get(slot), end_values.get(slot)) else {
                     continue;
                 };
                 let value = held + (going - held) * fraction;
-                if going == held || value == self.last_sent[target_index] {
+                if going == held || value == target.last_sent {
                     continue;
                 }
-                self.last_sent[target_index] = value;
-                complete &= push(
-                    &mut self.scratch,
-                    Event::Param(ParamEvent::SetNormalized {
-                        id: target.id,
-                        target: Target::Global,
-                        value,
-                        sample_offset: at - chunk.start,
-                    }),
-                );
+                complete &= target.send(&mut self.scratch, at - chunk.start, value);
             }
         }
 
@@ -943,7 +947,7 @@ impl SubHostProcessor {
             ProcessStatus::Error
         };
         if status == ProcessStatus::Error {
-            self.last_sent.fill(f64::NAN);
+            self.forget_values();
         }
         status
     }
@@ -952,7 +956,13 @@ impl SubHostProcessor {
         self.processor.reset();
         // After a reset the sub-plugin's idea of its parameters is no longer
         // something we can assume, so force a resend.
-        self.last_sent.iter_mut().for_each(|v| *v = f64::NAN);
+        self.forget_values();
+    }
+
+    fn forget_values(&mut self) {
+        for target in &mut self.targets {
+            target.last_sent = f64::NAN;
+        }
     }
 }
 
@@ -1260,7 +1270,6 @@ mod tests {
                         note_end_ports: Vec::new(),
                         processor: Processor::new(Echo),
                         targets: Vec::new(),
-                        last_sent: vec![f64::NAN; LANES],
                         interpolation: ParamInterpolation::Hold,
                         resolution: 1,
                         scratch: Vec::with_capacity(8),
@@ -1321,8 +1330,10 @@ mod tests {
             lanes: LANES,
             note_end_ports: Vec::new(),
             processor: Processor::new(Recorder { seen: seen.clone() }),
-            targets,
-            last_sent: vec![f64::NAN; LANES],
+            targets: targets
+                .into_iter()
+                .map(|(lane, target)| ScheduledParam::new(lane, target.id))
+                .collect(),
             interpolation: ParamInterpolation::Hold,
             resolution: 1,
             scratch: Vec::with_capacity(4096),
