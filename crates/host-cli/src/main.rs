@@ -1043,16 +1043,11 @@ fn probe_editor(path: &str, class_id: &str, name: &str, reverse: bool) -> Result
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
-    if reverse {
-        // The whole instance goes away with the editor still open, which is
-        // what a DAW does when it terminates a plugin without a close notice.
-        processor.deactivate();
-        drop(sub);
-    } else {
+    if !reverse {
         sub.close_editor(0);
-        processor.deactivate();
-        drop(sub);
     }
+    processor.deactivate();
+    drop(sub);
     plugin_host::pump_events();
 
     let order = if reverse {
@@ -2939,10 +2934,25 @@ fn inject_sidechain(
     Ok(value.to_string())
 }
 
+fn open_wrapper_editor(
+    wrapper: &str,
+    baseline: &WrapperBaseline,
+    patch: &str,
+    config: AudioConfig,
+) -> Result<(subhost_adapter::SubHost, subhost_adapter::SubHostProcessors), String> {
+    let state = edit_wrapper_state(&baseline.blob, patch)?;
+    let mut sub =
+        subhost_adapter::SubHost::new(std::sync::Arc::new(host::CliHost::new()), SUB_HOST);
+    sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
+    sub.load_sub_state(0, &state)?;
+    // The wrapper restores its children at activation, when it knows the sample rate.
+    let processors = sub.activate(config, &[], &[])?;
+    sub.open_editor(0, std::ptr::null_mut())?;
+    Ok((sub, processors))
+}
+
 /// Opens the wrapper editor with an active patch containing audio, param, and note sockets.
 fn cmd_editor(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
-
     let wrapper = args.first().ok_or("expected the wrapper's path")?;
     let plugin = args.get(1).ok_or("expected a plugin to put in a node")?;
     let hold = hold_for(args.get(2))?;
@@ -2950,23 +2960,10 @@ fn cmd_editor(args: &[String]) -> Result<(), String> {
     let baseline = wrapper_baseline(wrapper)?;
 
     let patched = inject_one_plugin(&baseline.json, plugin)?;
-    let state = edit_wrapper_state(&baseline.blob, &patched)?;
-
-    let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
-    sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
-    sub.load_sub_state(0, &state)?;
-    // The wrapper reads its own state at activate, not when the blob arrives:
-    // nice-plug restores persisted fields first, and the sub-plugins have to be
-    // loaded at the sample rate they are about to be given. Without this the
-    // editor opens on the default patch and the whole point of the injection —
-    // one node of every kind on screen — is lost.
-    let processors = sub.activate(AudioConfig::default(), &[], &[])?;
-    sub.open_editor(0, std::ptr::null_mut())?;
+    let (mut sub, processors) =
+        open_wrapper_editor(wrapper, &baseline, &patched, AudioConfig::default())?;
     println!("opened the wrapper's editor with a {} node", short(plugin));
-    match hold {
-        Some(limit) => println!("close the window, or wait {:.0}s", limit.as_secs_f64()),
-        None => println!("close the window when you are done looking"),
-    }
+    print_hold_time(hold);
 
     let (open, elapsed) = hold_editor_open(&mut sub, hold);
     sub.close_editor(0);
@@ -3128,7 +3125,6 @@ fn cmd_resolution(args: &[String]) -> Result<(), String> {
 /// thread. Blocks run on this thread between frames, which makes the LFOs
 /// slower than real time and changes nothing else about what is drawn.
 fn cmd_live(args: &[String]) -> Result<(), String> {
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use plugin_host::{AudioBuffers, BufferLayout, EventSink, TimeContext};
@@ -3141,20 +3137,12 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
     let mut value: serde_json::Value = serde_json::from_str(&baseline.json)
         .map_err(|e| format!("wrapper state is not JSON: {e}"))?;
     patch_state::replace_graph(&mut value, &live_patch(), &[])?;
-    let state = edit_wrapper_state(&baseline.blob, &value.to_string())?;
-
-    let mut sub = subhost_adapter::SubHost::new(Arc::new(host::CliHost::new()), SUB_HOST);
-    sub.load(0, Path::new(wrapper), Some(&baseline.class_id))?;
-    sub.load_sub_state(0, &state)?;
     let config = AudioConfig::default();
     let frames = config.max_block_size;
-    let mut processors = sub.activate(config, &[], &[])?;
-    sub.open_editor(0, std::ptr::null_mut())?;
+    let (mut sub, mut processors) =
+        open_wrapper_editor(wrapper, &baseline, &value.to_string(), config)?;
     println!("opened the wrapper's editor on a patch of LFO-driven controls");
-    match hold {
-        Some(limit) => println!("close the window, or wait {:.0}s", limit.as_secs_f64()),
-        None => println!("close the window when you are done looking"),
-    }
+    print_hold_time(hold);
 
     let mut schedule =
         subhost_adapter::SlotSchedule::new(SUB_HOST.lanes, frames, sub.resolution())?;
@@ -3367,6 +3355,13 @@ fn spread(envelope: &[f32]) -> f32 {
     highest - lowest
 }
 
+fn print_hold_time(hold: Option<std::time::Duration>) {
+    match hold {
+        Some(limit) => println!("close the window, or wait {:.0}s", limit.as_secs_f64()),
+        None => println!("close the window when you are done looking"),
+    }
+}
+
 /// Pump the message loop until the editor closes, or until `deadline` passes.
 ///
 /// A plugin would never do this — the DAW is already pumping — but a harness
@@ -3425,10 +3420,7 @@ fn cmd_gui(args: &[String]) -> Result<(), String> {
     let name = sub.class(0).map(|c| c.name.clone()).unwrap_or_default();
     sub.open_editor(0, std::ptr::null_mut())?;
     println!("opened {name}");
-    match hold {
-        Some(limit) => println!("close the window, or wait {:.0}s", limit.as_secs_f64()),
-        None => println!("close the window when you are done looking"),
-    }
+    print_hold_time(hold);
 
     let (open, elapsed) = hold_editor_open(&mut sub, hold);
     if open {
@@ -3439,12 +3431,11 @@ fn cmd_gui(args: &[String]) -> Result<(), String> {
 
     if reverse {
         println!("destroying the whole instance with the editor still open");
-        drop(sub);
     } else {
         println!("closing the editor, then unloading");
         sub.close_editor(0);
-        drop(sub);
     }
+    drop(sub);
 
     // Dispatch anything the plugin posted while tearing down. A bad ordering
     // usually surfaces here rather than at the moment of the mistake.
