@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use plugin_host_api::Result;
 
-use crate::format::{FORMATS, Format};
+use crate::format::Format;
 
 /// Information describing a single plugin class exported by a module.
 ///
@@ -61,9 +61,7 @@ impl ClassInfo {
 /// The format is taken from the extension; a path that is neither is an error
 /// rather than a guess.
 pub fn scan_module(path: &Path) -> Result<Vec<ClassInfo>> {
-    let format = Format::from_path(path).ok_or_else(|| {
-        plugin_host_api::HostError::ModuleLoad(format!("{} is not a plugin module", path.display()))
-    })?;
+    let format = Format::require_from_path(path)?;
     scan_module_as(format, path)
 }
 
@@ -106,7 +104,3 @@ pub fn scan_module_as(format: Format, path: &Path) -> Result<Vec<ClassInfo>> {
         }
     }
 }
-
-/// Suppress an unused-import warning where only one format is compiled.
-#[allow(dead_code)]
-const _: [Format; 2] = FORMATS;

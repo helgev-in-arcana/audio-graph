@@ -74,9 +74,7 @@ impl Plugin {
         class_id: Option<&str>,
         context: Arc<dyn HostContext>,
     ) -> Result<Plugin> {
-        let format = Format::from_path(path).ok_or_else(|| {
-            HostError::ModuleLoad(format!("{} is not a plugin module", path.display()))
-        })?;
+        let format = Format::require_from_path(path)?;
         Plugin::load_as(format, path, class_id, context)
     }
 
