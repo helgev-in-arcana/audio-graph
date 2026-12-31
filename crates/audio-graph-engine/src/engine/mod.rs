@@ -50,6 +50,7 @@ mod params;
 mod tests;
 mod tremolo;
 
+pub(crate) use audio::ChildEvents;
 use audio::Window;
 pub(crate) use audio_context::{AudioEvalContext, AudioIo, AudioSamples};
 use lines::{DelayLine, DspState, Latch, Lfo, Peek, Slot, adopt_rings, reorder};

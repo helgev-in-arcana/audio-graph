@@ -4433,6 +4433,7 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
         note_destinations: Vec::new(),
+        child_events: Default::default(),
         program,
         publication: 0,
     }));
@@ -4461,6 +4462,7 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
         note_destinations: Vec::new(),
+        child_events: Default::default(),
         program: wider,
         publication: 0,
     }));

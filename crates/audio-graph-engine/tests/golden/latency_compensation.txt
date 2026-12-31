@@ -30,7 +30,7 @@ Program {
             output_buses: [
                 2,
             ],
-            notes: None,
+            notes: [],
         },
         Compensate {
             buf: 0,

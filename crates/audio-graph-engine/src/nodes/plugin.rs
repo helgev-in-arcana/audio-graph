@@ -658,7 +658,7 @@ impl Node for Plugin {
             input_buses: buses.clone(),
             output,
             output_buses: out_buses.clone(),
-            notes,
+            notes: notes.into_iter().map(|buf| (0, buf)).collect(),
         });
         cx.declare_instance(InstanceIo {
             instance: cx.instance(),

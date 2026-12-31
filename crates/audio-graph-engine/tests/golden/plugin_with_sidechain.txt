@@ -58,7 +58,7 @@ Program {
             output_buses: [
                 2,
             ],
-            notes: None,
+            notes: [],
         },
         Output {
             a: 0,
