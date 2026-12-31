@@ -342,13 +342,7 @@ impl Engine {
                                 note_id: Some(id),
                                 port,
                                 ..
-                            }) => {
-                                if nodes.reports_note_end(*instance, *port) {
-                                    self.ledger.delivered(*id);
-                                } else {
-                                    self.ledger.delivered_with_fallback(*id, *instance, *port);
-                                }
-                            }
+                            }) => self.ledger.delivered_to(*id, *instance, *port),
                             Event::Note(NoteEvent::NoteOff {
                                 note_id: Some(id),
                                 port,

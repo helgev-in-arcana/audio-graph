@@ -750,6 +750,29 @@ fn named(event: &Event) -> Option<i32> {
     }
 }
 
+fn child_note(index: u32, note: NoteEvent) -> InstanceEvent {
+    InstanceEvent {
+        source: subhost_adapter::InstanceId {
+            index,
+            generation: 1,
+        },
+        event: Event::Note(note),
+    }
+}
+
+fn note_end(index: u32, port: i16, key: i16, note_id: Option<i32>) -> InstanceEvent {
+    child_note(
+        index,
+        NoteEvent::NoteEnd {
+            note_id,
+            port,
+            channel: 0,
+            key,
+            sample_offset: 0,
+        },
+    )
+}
+
 fn note_on(key: i16, at: u32) -> Event {
     Event::Note(NoteEvent::NoteOn {
         note_id: None,
@@ -1509,17 +1532,15 @@ fn a_delivered_note_is_reported_only_when_the_plugin_ends_it() {
     engine.end_block(&[], &mut ended);
     assert!(ended.is_empty(), "the synth is still playing it");
 
-    // What a CLAP sub-plugin sends when its voice finishes.
     engine.end_block(
-        &[Event::Note(NoteEvent::NoteEnd {
-            note_id: Some(id),
-            port: 0,
-            channel: 0,
-            key: 60,
-            sample_offset: 0,
-        })],
+        &[note_end(1, 0, 60, Some(id)), note_end(0, 1, 60, Some(id))],
         &mut ended,
     );
+    assert!(
+        ended.is_empty(),
+        "only the actual destination can finish it"
+    );
+    engine.end_block(&[note_end(0, 0, 60, Some(id))], &mut ended);
     assert_eq!(ended.len(), 1, "and now it is not");
 }
 
@@ -1610,14 +1631,17 @@ fn completion_policy_can_differ_between_instances() {
         let id = named(&nodes.heard.0[&1][0]).unwrap();
         let mut ended = Vec::with_capacity(8);
         engine.end_block(
-            &[Event::Note(NoteEvent::NoteOff {
-                note_id: Some(id),
-                port: 0,
-                channel: 0,
-                key: 60,
-                velocity: 0.0,
-                sample_offset: 0,
-            })],
+            &[child_note(
+                1,
+                NoteEvent::NoteOff {
+                    note_id: Some(id),
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    velocity: 0.0,
+                    sample_offset: 0,
+                },
+            )],
             &mut ended,
         );
         assert_eq!(
@@ -1626,16 +1650,7 @@ fn completion_policy_can_differ_between_instances() {
             "native={native}, shut={shut}"
         );
         if native {
-            engine.end_block(
-                &[Event::Note(NoteEvent::NoteEnd {
-                    note_id: Some(id),
-                    port: 0,
-                    channel: 0,
-                    key: 60,
-                    sample_offset: 0,
-                })],
-                &mut ended,
-            );
+            engine.end_block(&[note_end(1, 0, 60, Some(id))], &mut ended);
             assert_eq!(ended.len(), 1);
         }
     }
@@ -4417,7 +4432,7 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
     handoff.send(Box::new(PreparedProgram {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
-        fallback_destinations: Vec::new(),
+        note_destinations: Vec::new(),
         program,
         publication: 0,
     }));
@@ -4445,7 +4460,7 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
     handoff.send(Box::new(PreparedProgram {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
-        fallback_destinations: Vec::new(),
+        note_destinations: Vec::new(),
         program: wider,
         publication: 0,
     }));
@@ -6334,13 +6349,7 @@ mod audio_note_characterization {
         let (heard, reports) = hear_blocks(&mut engine, 1, &[vec![], vec![]]);
         assert_eq!(notes_only(&heard), [(106, "on", 60), (116, "off", 60)]);
         assert!(reports.iter().all(Vec::is_empty));
-        let finished = Event::Note(NoteEvent::NoteEnd {
-            note_id: named(&heard[0].1),
-            port: 0,
-            channel: 0,
-            key: 60,
-            sample_offset: 0,
-        });
+        let finished = note_end(0, 0, 60, named(&heard[0].1));
         let mut ended = Vec::with_capacity(MAX_LIVE_NOTES);
         engine.end_block([&finished], &mut ended);
         assert_eq!(ended.iter().map(|note| note.key).collect::<Vec<_>>(), [60]);
@@ -6433,13 +6442,7 @@ mod audio_note_characterization {
                 let Event::Note(NoteEvent::NoteOn { note_id, key, .. }) = *event else {
                     return None;
                 };
-                Some(Event::Note(NoteEvent::NoteEnd {
-                    note_id,
-                    port: 0,
-                    channel: 0,
-                    key,
-                    sample_offset: 0,
-                }))
+                Some(note_end(0, 0, key, note_id))
             })
             .collect();
         engine.end_block(&finished, &mut ended);

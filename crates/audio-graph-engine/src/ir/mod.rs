@@ -367,7 +367,7 @@ pub struct PreparedProgram {
     /// handoff, avoiding allocation or destruction during the swap.
     pub(crate) custom_audio: Vec<CustomAudio>,
     pub(crate) custom_notes: Vec<CustomNote>,
-    pub(crate) fallback_destinations: Vec<crate::notes::FallbackDestination>,
+    pub(crate) note_destinations: Vec<crate::notes::NoteDestination>,
     pub(crate) program: Program,
     pub(crate) publication: u64,
 }
@@ -391,11 +391,7 @@ impl PreparedProgram {
             Self {
                 custom_audio: std::mem::take(&mut program.custom_audio),
                 custom_notes: std::mem::take(&mut program.custom_notes),
-                fallback_destinations: program
-                    .instances
-                    .iter()
-                    .map(|io| crate::notes::FallbackDestination::new(io.instance))
-                    .collect(),
+                note_destinations: crate::notes::NoteDestination::prepare(&program.instances),
                 program,
                 publication: history.publication,
             },
@@ -616,14 +612,14 @@ mod tests {
         let mut next = PreparedProgram {
             custom_audio: Vec::new(),
             custom_notes: Vec::new(),
-            fallback_destinations: Vec::new(),
+            note_destinations: Vec::new(),
             program: next,
             publication: 0,
         };
         let mut old = PreparedProgram {
             custom_audio: Vec::new(),
             custom_notes: Vec::new(),
-            fallback_destinations: Vec::new(),
+            note_destinations: Vec::new(),
             program: old,
             publication: 0,
         };

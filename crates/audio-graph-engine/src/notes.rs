@@ -53,8 +53,7 @@ struct Entry {
     /// any address. See [`NoteLedger::oldest`].
     older: Option<Idx>,
     newer: Option<Idx>,
-    /// How many sub-plugins were handed this note's note-on and have not said
-    /// they are done with it.
+    /// One note can be held by graph nodes and by several inputs of one child.
     voices: u16,
     /// Whether the DAW's note-off for this note has come through.
     released: bool,
@@ -98,7 +97,7 @@ pub struct Ended {
 
 pub struct NoteLedger {
     entries: Vec<Entry>,
-    fallback: Vec<FallbackDestination>,
+    destinations: Vec<NoteDestination>,
     /// Free entry indices. A stack, so a note reuses the most recently
     /// finished slot and the pool stays warm.
     free: Vec<Idx>,
@@ -116,6 +115,7 @@ pub struct NoteLedger {
     /// How many live notes have had their note-off. When none have, the note
     /// to steal is simply [`oldest`][Self::oldest].
     released: u16,
+    /// Kept across resets so old deliveries expire without clearing every port.
     next_serial: u64,
     /// Ids the graph handed out but the pool could not hold, since the last
     /// reset. A stolen note is a real fault and the number is the only way
@@ -127,21 +127,34 @@ pub struct NoteLedger {
 struct Delivery {
     serial: u64,
     count: u16,
-    port: i16,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct FallbackDestination {
-    instance: u32,
-    notes: [Delivery; MAX_LIVE_NOTES],
+pub(crate) struct NoteDestination {
+    key: (u32, u16),
+    // Program adoption can transfer all outstanding deliveries in one swap.
+    notes: Box<[Delivery; MAX_LIVE_NOTES]>,
 }
 
-impl FallbackDestination {
-    pub(crate) fn new(instance: u32) -> Self {
+impl NoteDestination {
+    fn new(instance: u32, port: u16) -> Self {
         Self {
-            instance,
-            notes: [Delivery::default(); MAX_LIVE_NOTES],
+            key: (instance, port),
+            notes: Box::new([Delivery::default(); MAX_LIVE_NOTES]),
         }
+    }
+
+    pub(crate) fn prepare(instances: &[subhost_adapter::InstanceIo]) -> Vec<Self> {
+        let mut destinations: Vec<_> = instances
+            .iter()
+            .flat_map(|io| {
+                io.note_inputs
+                    .iter()
+                    .map(move |&port| Self::new(io.instance, port))
+            })
+            .collect();
+        destinations.sort_unstable_by_key(|d| d.key);
+        destinations
     }
 }
 
@@ -155,7 +168,7 @@ impl NoteLedger {
     pub fn new() -> NoteLedger {
         NoteLedger {
             entries: vec![Entry::default(); MAX_LIVE_NOTES],
-            fallback: Vec::new(),
+            destinations: Vec::new(),
             free: (0..MAX_LIVE_NOTES as Idx).rev().collect(),
             head: vec![None; CHANNELS * KEYS],
             oldest: None,
@@ -177,9 +190,6 @@ impl NoteLedger {
     /// dropping the entries silently would leave it holding voices for notes
     /// that will never be spoken of again.
     pub fn clear(&mut self) {
-        for destination in &mut self.fallback {
-            destination.notes.fill(Delivery::default());
-        }
         self.entries.fill(Entry::default());
         self.free.clear();
         self.free.extend((0..MAX_LIVE_NOTES as Idx).rev());
@@ -187,7 +197,6 @@ impl NoteLedger {
         self.oldest = None;
         self.newest = None;
         self.released = 0;
-        self.next_serial = 0;
     }
 
     /// Report every note still alive as ended, then forget them all.
@@ -480,48 +489,51 @@ impl NoteLedger {
         }
     }
 
-    pub(crate) fn adopt_destinations(&mut self, next: &mut Vec<FallbackDestination>) {
-        for previous in &self.fallback {
-            if let Some(destination) = next.iter_mut().find(|d| d.instance == previous.instance) {
-                destination.notes = previous.notes;
+    pub(crate) fn adopt_destinations(&mut self, next: &mut Vec<NoteDestination>) {
+        for previous in &mut self.destinations {
+            if let Ok(index) = next.binary_search_by_key(&previous.key, |d| d.key) {
+                std::mem::swap(&mut previous.notes, &mut next[index].notes);
             } else {
-                for (entry, delivery) in self.entries.iter_mut().zip(previous.notes) {
+                for (entry, delivery) in self.entries.iter_mut().zip(previous.notes.iter()) {
                     if entry.live && entry.serial == delivery.serial {
                         entry.voices = entry.voices.saturating_sub(delivery.count);
                     }
                 }
             }
         }
-        std::mem::swap(&mut self.fallback, next);
+        std::mem::swap(&mut self.destinations, next);
     }
 
-    fn fallback_delivery(&mut self, id: i32, instance: u32) -> Option<(&Entry, &mut Delivery)> {
+    fn delivery(&mut self, id: i32, instance: u32, port: i16) -> Option<(&Entry, &mut Delivery)> {
         let index = usize::try_from(id).ok()?;
         let entry = self.entries.get(index).filter(|entry| entry.live)?;
-        let destination = self.fallback.iter_mut().find(|d| d.instance == instance)?;
-        Some((entry, &mut destination.notes[index]))
+        let key = (instance, u16::try_from(port).ok()?);
+        let dest = self
+            .destinations
+            .binary_search_by_key(&key, |d| d.key)
+            .ok()?;
+        Some((entry, &mut self.destinations[dest].notes[index]))
     }
 
-    pub(crate) fn delivered_with_fallback(&mut self, id: i32, instance: u32, port: i16) {
-        self.delivered(id);
-        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
+    pub(crate) fn delivered_to(&mut self, id: i32, instance: u32, port: i16) {
+        let Some((entry, delivery)) = self.delivery(id, instance, port) else {
             return;
         };
-        if delivery.serial != entry.serial || delivery.port != port {
+        if delivery.serial != entry.serial {
             *delivery = Delivery {
                 serial: entry.serial,
-                port,
                 count: 0,
             };
         }
         delivery.count = delivery.count.saturating_add(1);
+        self.delivered(id);
     }
 
     pub(crate) fn released_to(&mut self, id: i32, instance: u32, port: i16) {
-        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
+        let Some((entry, delivery)) = self.delivery(id, instance, port) else {
             return;
         };
-        if delivery.serial == entry.serial && delivery.port == port && delivery.count != 0 {
+        if delivery.serial == entry.serial && delivery.count != 0 {
             delivery.count -= 1;
             self.finished(id);
         }
@@ -585,18 +597,19 @@ mod tests {
 
     /// Delivery ownership survives program swaps and cannot attach to a reused note id.
     #[test]
-    fn fallback_ownership_survives_swaps_and_expires_with_the_note() {
+    fn delivery_ownership_survives_swaps_and_expires_with_the_note() {
         let mut ledger = NoteLedger::new();
         ledger.adopt_destinations(&mut vec![
-            FallbackDestination::new(7),
-            FallbackDestination::new(9),
+            NoteDestination::new(7, 0),
+            NoteDestination::new(9, 0),
         ]);
         let id = id_of(ledger.translate(on(0, 60, None))).unwrap();
-        ledger.delivered_with_fallback(id, 7, 0);
+        ledger.delivered_to(id, 7, 0);
         ledger.delivered(id);
         ledger.adopt_destinations(&mut vec![
-            FallbackDestination::new(9),
-            FallbackDestination::new(7),
+            NoteDestination::new(2, 0),
+            NoteDestination::new(7, 0),
+            NoteDestination::new(9, 0),
         ]);
         ledger.released_to(id, 9, 0);
         ledger.released_to(id, 7, 1);
@@ -612,9 +625,37 @@ mod tests {
         ledger.delivered(next);
         ledger.released_to(next, 7, 0);
         assert_eq!(ledger.entries[next as usize].voices, 1);
-        ledger.delivered_with_fallback(next, 7, 0);
-        ledger.adopt_destinations(&mut vec![FallbackDestination::new(9)]);
+        ledger.delivered_to(next, 7, 0);
+        ledger.adopt_destinations(&mut vec![NoteDestination::new(9, 0)]);
         assert_eq!(ledger.entries[next as usize].voices, 1);
+    }
+
+    /// Disconnecting or releasing one child input cannot finish a sibling input's voice.
+    #[test]
+    fn ports_of_one_child_own_independent_deliveries() {
+        for disconnect in [false, true] {
+            let mut ledger = NoteLedger::new();
+            ledger.adopt_destinations(&mut vec![
+                NoteDestination::new(7, 0),
+                NoteDestination::new(7, 5),
+            ]);
+            let id = id_of(ledger.translate(on(0, 60, Some(42)))).unwrap();
+            ledger.delivered_to(id, 7, 0);
+            ledger.delivered_to(id, 7, 5);
+            ledger.translate(off(0, 60, Some(42)));
+            if disconnect {
+                ledger.adopt_destinations(&mut vec![NoteDestination::new(7, 5)]);
+            } else {
+                ledger.released_to(id, 7, 0);
+            }
+            ledger.released_to(id, 7, 0);
+            let mut ended = Vec::with_capacity(1);
+            ledger.end_block(&mut ended);
+            assert!(ended.is_empty());
+            ledger.released_to(id, 7, 5);
+            ledger.end_block(&mut ended);
+            assert_eq!(ended[0].daw_id, Some(42));
+        }
     }
 
     fn on(channel: i16, key: i16, id: Option<i32>) -> NoteEvent {

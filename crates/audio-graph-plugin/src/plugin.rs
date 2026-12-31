@@ -587,10 +587,7 @@ fn settle_notes<P: Plugin>(
     context: &mut impl ProcessContext<P>,
 ) {
     ended.clear();
-    engine.end_block(
-        from_plugins.events().iter().map(|output| &output.event),
-        ended,
-    );
+    engine.end_block(from_plugins.events(), ended);
     report_ended(ended, context);
 }
 
