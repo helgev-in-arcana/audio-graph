@@ -641,10 +641,14 @@ impl SubHost {
         // lane times every row would be room for parameters nothing is bound
         // to.
         let rows = rows_for(config.max_block_size, self.resolution) + 1;
-        let capacity = |targets: usize| {
+        let capacity = |targets: usize, ports: usize| {
+            let incoming = ports
+                .checked_mul(InstanceIo::EVENTS_PER_NOTE_INPUT)
+                .ok_or("event capacity overflow")?
+                .max(INCOMING_EVENT_CAPACITY);
             targets
                 .checked_mul(rows)
-                .and_then(|n| n.checked_add(INCOMING_EVENT_CAPACITY))
+                .and_then(|n| n.checked_add(incoming))
                 .filter(|n| {
                     *n <= isize::MAX as usize / size_of::<Event>() && *n <= i32::MAX as usize
                 })
@@ -659,15 +663,20 @@ impl SubHost {
             };
             let loaded = loaded.get_mut();
             let targets = loaded.targets_for(&self.slots, self.config.target_priority, direct)?;
-            let capacity = capacity(targets.len())?;
+            let entry = io.iter().find(|e| e.instance as usize == instance);
+            let ports = entry.map(|io| io.note_inputs.as_slice());
+            let capacity = capacity(targets.len(), ports.map_or(0, <[_]>::len))?;
             let config = AudioConfig {
                 max_input_events: capacity as u32,
-                ..match io.iter().find(|e| e.instance as usize == instance) {
+                ..match entry {
                     Some(entry) => entry.configure(config)?,
                     None => config,
                 }
             };
-            let processor = loaded.plugin.activate(config).map_err(|e| e.to_string())?;
+            let processor = loaded
+                .plugin
+                .activate_with_note_inputs(config, ports)
+                .map_err(|e| e.to_string())?;
             let latency = loaded.plugin.latency_samples();
             let note_end_ports = loaded
                 .plugin
@@ -675,7 +684,9 @@ impl SubHost {
                 .note_inputs
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.reports_note_end())
+                .filter(|(i, p)| {
+                    p.reports_note_end() && ports.is_none_or(|ports| ports.contains(&(*i as u16)))
+                })
                 .filter_map(|(i, _)| i16::try_from(i).ok())
                 .collect();
             let interpolation = loaded.plugin.capabilities().param_interpolation;

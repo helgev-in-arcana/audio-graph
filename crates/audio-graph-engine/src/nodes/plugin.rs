@@ -662,6 +662,7 @@ impl Node for Plugin {
         });
         cx.declare_instance(InstanceIo {
             instance: cx.instance(),
+            note_inputs: if notes.is_some() { vec![0] } else { vec![] },
             input_channels: buses.first().copied().unwrap_or(0),
             aux_inputs: buses.get(1..).unwrap_or(&[]).to_vec(),
             output_channels: out_buses[0],

@@ -64,6 +64,7 @@ Program {
     instances: [
         InstanceIo {
             instance: 0,
+            note_inputs: [],
             input_channels: 2,
             aux_inputs: [],
             output_channels: 2,

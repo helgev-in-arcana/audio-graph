@@ -35,7 +35,7 @@ pub const MAX_NOTE_BUFS: usize = 16;
 /// a `Vec` growing on the audio thread. A dense controller lane is what makes
 /// this number matter; it is sized generously rather than tightly because the
 /// memory is trivial next to the audio pool.
-pub const NOTE_BUF_CAPACITY: usize = 256;
+pub const NOTE_BUF_CAPACITY: usize = subhost_adapter::InstanceIo::EVENTS_PER_NOTE_INPUT;
 
 /// The shortest gap between two controllers a [`NoteOp::Emit`] generates, in
 /// samples: about a third of a millisecond at 48 kHz.

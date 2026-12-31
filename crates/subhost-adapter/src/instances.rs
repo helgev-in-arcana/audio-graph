@@ -118,7 +118,7 @@ impl AudioInstances for NoInstances {
     }
 }
 
-/// Audio bus activation configuration for a specific sub-plugin instance.
+/// Bus activation configuration for a specific sub-plugin instance.
 ///
 /// A property of the arrangement rather than of the plugin: whether a
 /// sidechain is switched on depends on whether the caller wired anything to
@@ -127,6 +127,8 @@ impl AudioInstances for NoInstances {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceIo {
     pub instance: u32,
+    /// Native note input numbers, including only wired destinations.
+    pub note_inputs: Vec<u16>,
     /// Channel count of the main input bus. Zero for an instrument.
     pub input_channels: u16,
     /// Aux input buses, in order. Only the ones the caller wired.
@@ -139,6 +141,10 @@ pub struct InstanceIo {
 }
 
 impl InstanceIo {
+    /// One dense block of notes and controllers per wire. The engine sizes
+    /// each of its note streams to this same bound.
+    pub const EVENTS_PER_NOTE_INPUT: usize = 256;
+
     pub(crate) fn configure(
         &self,
         config: plugin_host::AudioConfig,
