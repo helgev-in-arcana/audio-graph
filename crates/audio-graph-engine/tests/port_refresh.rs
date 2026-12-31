@@ -35,6 +35,150 @@ fn native_layout(inputs: &[u16], outputs: &[u16]) -> PluginPorts {
     PluginPorts::from_layout(&descriptors(inputs, outputs), 0).unwrap()
 }
 
+fn note_layout(ids: &[Option<u32>]) -> plugin_host::IoLayout {
+    plugin_host::IoLayout {
+        note_inputs: ids
+            .iter()
+            .map(|&id| plugin_host::NoteInput {
+                id,
+                routable: true,
+                ..Default::default()
+            })
+            .collect(),
+        ..descriptors(&[2], &[2])
+    }
+}
+
+/// Extra buses appear only on request, after existing parameter rows, even with gaps.
+#[test]
+fn note_sockets_preserve_the_first_input_and_native_ordinals() {
+    let mut native = note_layout(&[None; 4]);
+    native.note_inputs[2].routable = false;
+    let mut ports = PluginPorts::from_layout(&native, 0).unwrap();
+    assert!(ports.add_param(17, "Gain"));
+    let original = NodeKind::Plugin(Plugin {
+        ports: ports.clone(),
+    })
+    .input_ports();
+    assert_eq!(original[1].key, audio_graph_engine::PortKey::Fixed(0));
+    assert_eq!(ports.note_sockets().collect::<Vec<_>>(), [(1, 0)]);
+    assert!(
+        serde_json::to_value(&ports)
+            .unwrap()
+            .get("note_inputs")
+            .is_none()
+    );
+    assert!(!ports.show_note_input(0));
+    assert!(!ports.show_note_input(2));
+    assert!(ports.show_note_input(3));
+    assert!(!ports.show_note_input(3));
+    assert_eq!(ports.note_sockets().collect::<Vec<_>>(), [(1, 0), (3, 3)]);
+    let inputs = NodeKind::Plugin(Plugin {
+        ports: ports.clone(),
+    })
+    .input_ports();
+    assert_eq!(&inputs[..3], original.as_slice());
+    assert_eq!(inputs[3].name, "notes 4");
+    let reduced = note_layout(&[None; 3]);
+    assert!(!ports.matches_native_layout(&reduced));
+    let hidden = ports
+        .refreshed(PluginPorts::from_layout(&reduced, 0).unwrap())
+        .unwrap();
+    assert_eq!(hidden.note_sockets().collect::<Vec<_>>(), [(1, 0)]);
+    native.note_inputs[0].routable = false;
+    let recovered = hidden
+        .refreshed(PluginPorts::from_layout(&native, 0).unwrap())
+        .unwrap();
+    assert_eq!(recovered.note_sockets().collect::<Vec<_>>(), [(3, 3)]);
+    assert_eq!(recovered.note_inputs, ports.note_inputs);
+    assert!(recovered.matches_native_layout(&native));
+}
+
+/// A CLAP port's wire survives a reordering, an unavailable period and reuse of its old index.
+#[test]
+fn additional_note_wires_follow_native_ids_across_saves() {
+    let child_layout = |ids: &[u32]| {
+        let native = note_layout(&ids.iter().copied().map(Some).collect::<Vec<_>>());
+        PluginPorts::from_layout(&native, 0).unwrap()
+    };
+    let mut ports = child_layout(&[1, 90_000]);
+    assert!(ports.show_note_input(1));
+    let mut graph = Graph::new();
+    let child = plugin(&mut graph, ports);
+    let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+    assert!(graph.connect_at(notes, 0, child, 2));
+    let saved = graph.links.clone();
+
+    // The first input remains positional. A selected port moving there must not sound twice.
+    graph
+        .update_plugin_ports(child, child_layout(&[90_000, 73]))
+        .unwrap();
+    assert_eq!(graph.pending_link_count(child), 1);
+    let NodeKind::Plugin(node) = &mut graph.node_mut(child).unwrap().kind else {
+        unreachable!()
+    };
+    assert!(node.ports.show_note_input(1));
+    assert!(graph.connect_at(notes, 0, child, 2));
+    graph = round_trip(graph);
+    let visible = graph.node(child).unwrap().kind.input_ports()[2].key;
+    assert!(graph.remove_input(child, visible));
+    assert_eq!(graph.links, saved);
+
+    graph
+        .update_plugin_ports(child, child_layout(&[1, 73, 90_000]))
+        .unwrap();
+    assert_eq!(graph.pending_link_count(child), 0);
+    assert_eq!(graph.links, saved);
+    let NodeKind::Plugin(node) = &graph.node(child).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        node.ports.note_sockets().collect::<Vec<_>>(),
+        [(1, 0), (2, 2)]
+    );
+}
+
+/// A hidden note row retains its identity but cannot overflow the socket bank on return.
+#[test]
+fn extra_note_inputs_share_the_input_limit() {
+    let full = || PluginPorts::from_layout(&note_layout(&[None; 3]), 0).unwrap();
+    let mut ports = full();
+    for id in 0..253 {
+        assert!(ports.add_param(id, "Gain"));
+    }
+    assert!(ports.show_note_input(1));
+    assert_eq!(ports.note_sockets().last(), Some((255, 1)));
+    assert!(!ports.show_note_input(2));
+    assert!(!ports.add_param(254, "overflow"));
+
+    let mut hidden = ports.refreshed(layout(1, 1, true)).unwrap();
+    assert!(hidden.add_param(254, "now visible"));
+    assert!(hidden.refreshed(full()).is_err());
+    let mut exhausted = full();
+    exhausted.next_row_id = u32::MAX;
+    assert!(!exhausted.show_note_input(1));
+}
+
+/// Stored note rows and native descriptors must each identify one unambiguous destination.
+#[test]
+fn malformed_note_inputs_are_rejected() {
+    assert!(PluginPorts::from_layout(&note_layout(&[Some(7), Some(7)]), 0).is_err());
+    let mut ports =
+        PluginPorts::from_layout(&note_layout(&[Some(0), Some(7), Some(8)]), 0).unwrap();
+    assert!(ports.show_note_input(1));
+    assert!(ports.show_note_input(2));
+    for bus in [0, 1, u16::MAX] {
+        let mut invalid = ports.clone();
+        invalid.note_inputs[1].bus = bus;
+        assert!(invalid.validate().is_err());
+    }
+    let mut duplicated = ports.clone();
+    duplicated.note_inputs[1].native_id = Some(7);
+    assert!(duplicated.validate().is_err());
+    ports.note_inputs[0].id = ports.audio_in[0].id;
+    assert!(ports.validate().is_err());
+}
+
 /// A metadata-only refresh can skip rebuilding ports exactly when the persisted configuration would be identical.
 #[test]
 fn native_layout_comparison_agrees_with_refresh() {

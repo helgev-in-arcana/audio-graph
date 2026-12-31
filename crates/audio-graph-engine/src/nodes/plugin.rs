@@ -65,6 +65,24 @@ pub struct OutputPort {
     pub bus: u16,
 }
 
+/// A user-selected note input. CLAP identifies a port independently of its
+/// current index. VST3 event buses are addressed only by their ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteInputPort {
+    pub id: RowId,
+    pub bus: u16,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub native_id: Option<u32>,
+    pub available: bool,
+}
+
+impl NoteInputPort {
+    fn targets(&self, bus: u16, native_id: Option<u32>) -> bool {
+        self.native_id == native_id && (native_id.is_some() || self.bus == bus)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginPorts {
@@ -76,6 +94,12 @@ pub struct PluginPorts {
     pub outputs: Vec<OutputPort>,
     #[serde(rename = "accepts_notes")]
     pub accepts_notes: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_inputs: Vec<NoteInputPort>,
+    #[serde(skip)]
+    note_candidates: Vec<(u16, Option<u32>)>,
+    #[serde(skip)]
+    first_note_unsupported: bool,
     #[serde(rename = "params")]
     pub params: Vec<ParamPort>,
     #[serde(rename = "latency")]
@@ -101,6 +125,14 @@ impl PluginPorts {
 
     pub fn validate_native_layout(layout: &plugin_host::IoLayout) -> Result<(), String> {
         Self::check_bus_counts(layout.inputs.len(), layout.outputs.len())?;
+        if layout.note_inputs.len() > 1 {
+            let mut ids = std::collections::BTreeSet::new();
+            for id in layout.note_inputs.iter().filter_map(|port| port.id) {
+                if !ids.insert(id) {
+                    return Err(format!("duplicate native note input id {id}"));
+                }
+            }
+        }
         let audio_inputs = layout.inputs.iter().filter(|bus| bus.channels > 0).count();
         Self::check_socket_counts(audio_inputs + usize::from(layout.accepts_notes()), 0)
     }
@@ -124,15 +156,20 @@ impl PluginPorts {
         }
     }
 
+    /// Extra note rows follow the parameters, so exposing one leaves their indices stable.
+    pub fn first_param_input(&self) -> usize {
+        self.input_count() + usize::from(self.accepts_notes)
+    }
+
     fn input_sockets(&self) -> usize {
-        self.input_count() + usize::from(self.accepts_notes) + self.params.len()
+        self.first_param_input() + self.params.len() + self.shown_note_inputs().count()
     }
 
     pub(crate) fn validate_socket_counts(&self) -> Result<(), String> {
         Self::check_socket_counts(self.input_sockets(), self.shown_rows().count())
     }
 
-    fn can_add_param(&self) -> bool {
+    fn can_add_input(&self) -> bool {
         self.next_row_id < u32::MAX && self.input_sockets() < MAX_PORTS_PER_DIRECTION
     }
 
@@ -162,6 +199,7 @@ impl PluginPorts {
                 .iter()
                 .map(|row| row.id)
                 .chain(self.outputs.iter().map(|row| row.id))
+                .chain(self.note_inputs.iter().map(|row| row.id))
                 .chain(self.params.iter().map(|row| row.row_id)),
         )?;
         let mut buses = std::collections::BTreeSet::new();
@@ -174,6 +212,22 @@ impl PluginPorts {
         for row in &self.outputs {
             if !buses.insert(row.bus) {
                 return Err(format!("duplicate native output bus {}", row.bus));
+            }
+        }
+        buses.clear();
+        let mut ids = std::collections::BTreeSet::new();
+        let mut ordinals = std::collections::BTreeSet::new();
+        for row in &self.note_inputs {
+            if row.bus == 0 || row.bus > i16::MAX as u16 || (row.available && !self.accepts_notes) {
+                return Err(format!("invalid additional note input {}", row.bus));
+            }
+            // Different dormant CLAP ports can have occupied the same ordinal.
+            let unique = match row.native_id {
+                Some(id) => ids.insert(id),
+                None => ordinals.insert(row.bus),
+            };
+            if !unique || (row.available && !buses.insert(row.bus)) {
+                return Err(format!("duplicate note input {}", row.bus));
             }
         }
         Ok(())
@@ -216,17 +270,31 @@ impl PluginPorts {
         // A zero-width bus still occupies its native ordinal, which saved rows reference.
         let widths =
             |buses: &[plugin_host::BusInfo]| buses.iter().map(native_width).collect::<Vec<_>>();
-        Self::new(
+        let mut ports = Self::new(
             &widths(&layout.inputs),
             &widths(&layout.outputs),
             layout.accepts_notes(),
             latency,
-        )
+        )?;
+        ports.first_note_unsupported = layout.note_inputs.first().is_some_and(|p| !p.routable);
+        ports.note_candidates = Self::native_note_choices(layout).collect();
+        Ok(ports)
     }
 
     /// Whether refreshing these validated ports would preserve their rows, widths and note input.
     pub fn matches_native_layout(&self, layout: &plugin_host::IoLayout) -> bool {
         if self.accepts_notes != layout.accepts_notes()
+            || self.first_note_unsupported
+                != layout.note_inputs.first().is_some_and(|p| !p.routable)
+            || !self
+                .note_candidates
+                .iter()
+                .copied()
+                .eq(Self::native_note_choices(layout))
+            || self
+                .note_inputs
+                .iter()
+                .any(|row| self.resolve_note(row) != row.available.then_some(row.bus))
             || !self
                 .audio_out
                 .iter()
@@ -257,7 +325,7 @@ impl PluginPorts {
     }
 
     pub fn add_param(&mut self, id: u32, name: impl Into<String>) -> bool {
-        if !self.can_add_param() {
+        if !self.can_add_input() {
             return false;
         }
         let Some(row_id) = next_row(&mut self.next_row_id) else {
@@ -270,6 +338,66 @@ impl PluginPorts {
             detached_from: None,
         });
         true
+    }
+
+    fn native_note_choices(
+        layout: &plugin_host::IoLayout,
+    ) -> impl Iterator<Item = (u16, Option<u32>)> + '_ {
+        (1..=i16::MAX as u16)
+            .zip(layout.note_inputs.iter().skip(1))
+            .filter_map(|(bus, port)| port.routable.then_some((bus, port.id)))
+    }
+
+    fn resolve_note(&self, row: &NoteInputPort) -> Option<u16> {
+        self.note_candidates
+            .iter()
+            .find_map(|&(bus, id)| row.targets(bus, id).then_some(bus))
+    }
+
+    fn unselected_notes(&self) -> impl Iterator<Item = (u16, Option<u32>)> + '_ {
+        self.note_candidates
+            .iter()
+            .copied()
+            .filter(|&(bus, id)| !self.note_inputs.iter().any(|row| row.targets(bus, id)))
+    }
+
+    pub fn show_note_input(&mut self, bus: u16) -> bool {
+        if !self.can_add_input() {
+            return false;
+        }
+        let Some((_, native_id)) = self.unselected_notes().find(|&(index, _)| index == bus) else {
+            return false;
+        };
+        let Some(id) = next_row(&mut self.next_row_id) else {
+            return false;
+        };
+        self.note_inputs.push(NoteInputPort {
+            id,
+            bus,
+            native_id,
+            available: true,
+        });
+        true
+    }
+
+    fn shown_note_inputs(&self) -> impl Iterator<Item = &NoteInputPort> {
+        self.note_inputs.iter().filter(|row| row.available)
+    }
+
+    /// Only routable inputs reach the child. Its declared first input keeps
+    /// its socket even if the host cannot speak the requested dialect.
+    pub fn note_sockets(&self) -> impl Iterator<Item = (u8, u16)> + '_ {
+        let first = self.input_count();
+        let extra = self.first_param_input() + self.params.len();
+        let main = u8::try_from(first)
+            .ok()
+            .filter(|_| self.accepts_notes && !self.first_note_unsupported)
+            .map(|port| (port, 0));
+        main.into_iter().chain(
+            (0..=u8::MAX)
+                .skip(extra)
+                .zip(self.shown_note_inputs().map(|row| row.bus)),
+        )
     }
 
     pub fn show_output(&mut self, bus: u16) -> bool {
@@ -318,14 +446,25 @@ impl PluginPorts {
 
     /// Refreshes native metadata while retaining the row identities referenced by saved wires.
     pub fn refreshed(&self, discovered: Self) -> Result<Self, String> {
-        Self::check_bus_counts(discovered.audio_in.len(), discovered.audio_out.len())?;
+        self.validate()?;
+        discovered.validate()?;
         let initial_output = if self.outputs.is_empty() {
             discovered.available_outputs().next()
         } else {
             None
         };
+        let mut note_inputs = self.note_inputs.clone();
+        for row in &mut note_inputs {
+            let bus = discovered.resolve_note(row);
+            row.available = bus.is_some();
+            if let Some(bus) = bus {
+                row.bus = bus;
+            }
+        }
         Self::check_socket_counts(
-            discovered.input_count() + usize::from(discovered.accepts_notes) + self.params.len(),
+            discovered.first_param_input()
+                + self.params.len()
+                + note_inputs.iter().filter(|row| row.available).count(),
             self.outputs
                 .iter()
                 .filter(|row| discovered.output_available(row.bus))
@@ -333,8 +472,6 @@ impl PluginPorts {
                 + usize::from(initial_output.is_some()),
         )?;
 
-        self.validate()?;
-        discovered.validate()?;
         let mut next_row_id = self.next_row_id;
         let mut inputs = self.audio_in.clone();
         inputs.sort_unstable_by_key(|row| row.bus);
@@ -365,6 +502,9 @@ impl PluginPorts {
             audio_in: inputs,
             audio_out: discovered.audio_out,
             accepts_notes: discovered.accepts_notes,
+            note_inputs,
+            note_candidates: discovered.note_candidates,
+            first_note_unsupported: discovered.first_note_unsupported,
             params: self.params.clone(),
             latency: discovered.latency,
             outputs,
@@ -428,8 +568,8 @@ impl Node for Plugin {
         "Plugin".into()
     }
 
-    /// Main audio, then aux (sidechain), then notes if it takes them, then one
-    /// socket per exposed parameter.
+    /// Optional note sockets follow the parameter rows so selecting another
+    /// event bus leaves every existing parameter at the same input index.
     fn input_ports(&self) -> Vec<Port> {
         let mut out = Vec::new();
         for row in self
@@ -448,13 +588,25 @@ impl Node for Plugin {
             out.push(if row.bus == 0 { port } else { port.aux() });
         }
         if self.ports.accepts_notes {
-            out.push(Port::new(PortKey::Fixed(0), "notes", PortType::Note));
+            let label = if self.ports.first_note_unsupported {
+                "notes (unsupported)"
+            } else {
+                "notes"
+            };
+            out.push(Port::new(PortKey::Fixed(0), label, PortType::Note));
         }
         for param in &self.ports.params {
             let port = Port::param(param.key(), param.name.clone());
-            // A parameter socket is the user's own, so it is theirs to take
-            // away again; the audio and note sockets are the plugin's and are
-            // not.
+            #[cfg(feature = "ui")]
+            let port = port.removable(true);
+            out.push(port);
+        }
+        for row in self.ports.shown_note_inputs() {
+            let port = Port::new(
+                PortKey::row(row.id, 2),
+                format!("notes {}", u32::from(row.bus) + 1),
+                PortType::Note,
+            );
             #[cfg(feature = "ui")]
             let port = port.removable(true);
             out.push(port);
@@ -490,7 +642,7 @@ impl Node for Plugin {
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
         // A plugin node's parameter sockets sit after its audio inputs and its
         // notes port. Only the ones with something wired to them cost anything.
-        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.first_param_input();
         for (index, param) in self.ports.params.iter().enumerate() {
             let Some(reg) = cx.input((first + index) as u8) else {
                 continue;
@@ -647,22 +799,24 @@ impl Node for Plugin {
         let single = out_buses.len() == 1;
         let readers = cx.readers();
         let output = cx.alloc_avoiding(out_total, if single { readers } else { 1 }, &[input])?;
-        let notes = if self.ports.accepts_notes {
-            cx.note_source_of(self.ports.input_count() as u8)
-        } else {
-            None
-        };
+        let mut notes: Vec<_> = self
+            .ports
+            .note_sockets()
+            .filter_map(|(socket, port)| cx.note_source_of(socket).map(|buf| (port, buf)))
+            .collect();
+        notes.sort_unstable_by_key(|&(port, _)| port);
+        let note_inputs = notes.iter().map(|&(port, _)| port).collect();
         cx.emit(AudioOp::Plugin {
             instance: cx.instance(),
             input,
             input_buses: buses.clone(),
             output,
             output_buses: out_buses.clone(),
-            notes: notes.into_iter().map(|buf| (0, buf)).collect(),
+            notes,
         });
         cx.declare_instance(InstanceIo {
             instance: cx.instance(),
-            note_inputs: if notes.is_some() { vec![0] } else { vec![] },
+            note_inputs,
             input_channels: buses.first().copied().unwrap_or(0),
             aux_inputs: buses.get(1..).unwrap_or(&[]).to_vec(),
             output_channels: out_buses[0],
@@ -782,7 +936,7 @@ impl Node for Plugin {
             && touch.edit != 0
             && touch.edit != since
         {
-            if self.ports.can_add_param()
+            if self.ports.can_add_input()
                 && !self
                     .ports
                     .params
@@ -801,7 +955,7 @@ impl Node for Plugin {
         }
         if ui
             .add_enabled(
-                armed.is_some() || self.ports.can_add_param(),
+                armed.is_some() || self.ports.can_add_input(),
                 egui::Button::new("Learn")
                     .small()
                     .selected(armed.is_some())
@@ -857,7 +1011,7 @@ impl Node for Plugin {
         _connected: bool,
         cx: &mut NodeUi<'_>,
     ) -> bool {
-        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.first_param_input();
         let Some(index) = (port as usize).checked_sub(first) else {
             return false;
         };
@@ -999,7 +1153,7 @@ impl Node for Plugin {
     #[cfg(feature = "ui")]
     fn add_input_label(&self) -> Option<&'static str> {
         self.ports
-            .can_add_param()
+            .can_add_input()
             .then_some("a socket for another parameter")
     }
 
@@ -1010,14 +1164,20 @@ impl Node for Plugin {
     }
 
     fn remove_input(&mut self, port: u8) -> u8 {
-        let first = self.ports.input_count() + usize::from(self.ports.accepts_notes);
+        let first = self.ports.first_param_input();
         let Some(index) = (port as usize).checked_sub(first) else {
             return 0;
         };
-        if index >= self.ports.params.len() {
-            return 0;
+        if index < self.ports.params.len() {
+            self.ports.params.remove(index);
+        } else {
+            let extra = index - self.ports.params.len();
+            let Some(row) = self.ports.shown_note_inputs().nth(extra) else {
+                return 0;
+            };
+            let id = row.id;
+            self.ports.note_inputs.retain(|row| row.id != id);
         }
-        self.ports.params.remove(index);
         1
     }
 }

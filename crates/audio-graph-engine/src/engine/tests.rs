@@ -856,6 +856,115 @@ fn only_the_wired_instrument_hears_the_daw() {
     );
 }
 
+fn multi_input_synth(graph: &mut Graph, extra: &[u16]) -> NodeId {
+    let native = plugin_host::IoLayout {
+        outputs: vec![plugin_host::BusInfo {
+            name: "main".into(),
+            channels: 2,
+            is_aux: false,
+        }],
+        note_inputs: vec![
+            plugin_host::NoteInput {
+                routable: true,
+                ..Default::default()
+            };
+            8
+        ],
+        ..Default::default()
+    };
+    let mut ports = crate::PluginPorts::from_layout(&native, 0).unwrap();
+    for &port in extra {
+        assert!(ports.show_note_input(port));
+    }
+    let synth = graph.add(NodeKind::Plugin(Plugin { ports }), [0.; 2]);
+    let out = stereo_out(graph);
+    graph.connect_at(synth, 0, out, 0);
+    synth
+}
+
+/// A key split can feed two nonadjacent inputs on one child, including the shared pedal.
+#[test]
+fn sparse_inputs_merge_by_sample_then_native_port() {
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [0.; 2]);
+    let split = graph.add(NodeKind::KeySplit(KeySplit::new([60])), [0.; 2]);
+    let child = multi_input_synth(&mut graph, &[7, 2]);
+    graph.connect_at(notes, 0, split, 0);
+    graph.connect_at(split, 0, child, 1);
+    graph.connect_at(split, 1, child, 2);
+    let program = compile(&graph, SLOTS).unwrap();
+    assert_eq!(program.instances()[0].note_inputs, [2, 7]);
+
+    let pedal = Event::Note(NoteEvent::Cc {
+        port: 0,
+        channel: 0,
+        cc: 64,
+        value: 1.,
+        sample_offset: 3,
+    });
+    let heard = hear(
+        &graph,
+        &[note_on(72, 0), note_on(48, 2), pedal, note_off(72, 6)],
+        &[],
+    );
+    let addresses: Vec<_> = heard.0[&0]
+        .iter()
+        .map(|e| {
+            let Event::Note(n) = e else {
+                panic!("expected a note event")
+            };
+            (e.sample_offset(), n.port(), n.key())
+        })
+        .collect();
+    assert_eq!(
+        addresses,
+        [
+            (0, 7, Some(72)),
+            (2, 2, Some(48)),
+            (3, 2, None),
+            (3, 7, None),
+            (6, 7, Some(72))
+        ]
+    );
+    assert_eq!(named(&heard.0[&0][0]), named(&heard.0[&0][4]));
+}
+
+/// Sharing a full stream between inputs retains every copy and the original per-port order.
+#[test]
+fn one_source_can_fill_multiple_inputs_on_the_same_child() {
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [0.; 2]);
+    let child = multi_input_synth(&mut graph, &[7, 3, 2, 4]);
+    for socket in 0..5 {
+        graph.connect_at(notes, 0, child, socket);
+    }
+    let events: Vec<_> = (0..NOTE_BUF_CAPACITY)
+        .map(|index| {
+            Event::Note(NoteEvent::Cc {
+                port: 0,
+                channel: 0,
+                cc: (index % 128) as u8,
+                value: 1.,
+                sample_offset: 4,
+            })
+        })
+        .collect();
+    let heard = hear(&graph, &events, &[]);
+    let received = &heard.0[&0];
+    assert_eq!(received.len(), 5 * NOTE_BUF_CAPACITY);
+    for (port, chunk) in [0, 2, 3, 4, 7]
+        .into_iter()
+        .zip(received.as_chunks::<NOTE_BUF_CAPACITY>().0)
+    {
+        for (input, actual) in events.iter().zip(chunk) {
+            let Event::Note(n) = input else {
+                unreachable!()
+            };
+            assert_eq!(*actual, Event::Note(n.with_port(port)));
+        }
+    }
+}
+
 /// A shut gate holds the note-ons back and lets the releases through, so a
 /// note that was sounding when it closed still gets its note-off. Blocking
 /// everything would leave a hung note behind whatever threw the gate.
