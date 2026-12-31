@@ -385,6 +385,22 @@ impl NoteEvent {
         }
     }
 
+    /// A wire into a child can address a different port from the source.
+    pub fn with_port(mut self, destination: i16) -> Self {
+        match &mut self {
+            NoteEvent::NoteOn { port, .. }
+            | NoteEvent::NoteOff { port, .. }
+            | NoteEvent::NoteEnd { port, .. }
+            | NoteEvent::Expression { port, .. }
+            | NoteEvent::PolyPressure { port, .. }
+            | NoteEvent::Cc { port, .. }
+            | NoteEvent::PitchBend { port, .. }
+            | NoteEvent::ChannelPressure { port, .. }
+            | NoteEvent::Midi { port, .. } => *port = destination,
+        }
+        self
+    }
+
     /// The MIDI channel this event is on, if it is on one.
     pub fn channel(&self) -> Option<i16> {
         match *self {

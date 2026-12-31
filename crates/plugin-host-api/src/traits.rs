@@ -177,7 +177,20 @@ pub trait SubPluginMain {
     /// An existing activation must finish before another can start.
     /// Success guarantees that the native buffer plan matches `config`; unsupported
     /// dimensions must be rejected rather than silently adapted.
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor>;
+    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
+        self.activate_with_note_inputs(config, None)
+    }
+
+    /// Choose the native input indices addressed by [`NoteEvent::port`](crate::NoteEvent::port).
+    /// `None` uses the format default (first VST3 bus, all routable CLAP ports).
+    /// `Some(&[])` disables note delivery. Unavailable selections fail activation.
+    /// A sparse selection preserves native numbering. Events for unselected
+    /// ports are ignored, and all-port releases cover only selected inputs.
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor>;
 }
 
 /// Audio-thread surface. `Send` so it can be moved to the audio thread once,

@@ -39,10 +39,15 @@
 
 MIDI 1.0では、キーとチャンネルの両方が具体的なノートを変換する。MIDI専用入力に対してどちらかを省いた離鍵や、MIDI専用入力を含む全ポートの離鍵が来た場合は、変換途中のイベントを一切送らず `ProcessStatus::Error` を返す。AudioGraphは[既存の処理失敗時の復旧](../crates/audio-graph-plugin/tests/reset.rs#L213)を使うので、同時に鳴っている別のノートも止まる。CLAP形式で扱える入力だけの場合はワイルドカードとノートIDを保つ。
 
+### イベント入力の選択
+
+[`activate_with_note_inputs`](../crates/plugin-host-api/src/traits.rs#L184) はネイティブ入力番号を受け取る。`Some(&[1])` では2番目の入力だけを使用し、`NoteEvent.port` も1のまま送る。`Some(&[])` でノート送信を無効にできる。`routable` は選択できる入力を示す。従来の `activate()` はVST3の先頭バス、CLAPの対応ポートすべてを使う。
+
+[VST3の送信テスト](../crates/vst3-host/tests/contracts.rs#L268) はノートとCCを別々に観測する。[コントローラ割り当て](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/vst/ivsteditcontroller.h#L542-L613)は有効な入力の宣言チャンネル数に応じ、1バス最大16チャンネル×130種類をメインスレッドで問い合わせる。変更通知時は次のブロック境界で表を交換できるようにする。全ポート向け離鍵を複数に展開して入力容量を超えた場合は、プラグインへ渡す前にブロック全体をエラーにする。
+
 ## 継続検討
 
 - [エディタのスキャン](../crates/audio-graph-plugin/src/editor.rs#L219) は内部スレッドで継続する。既定の検索先で終了ログ後にCLIが残ったことが1回ある。検索先が空、同梱2本、初期化を3秒遅らせた同梱1本では再現せず、原因は未確定。DAWを起動したまま、画面終了・親DLL解放・検索終了の順序を切り分けたい。別プロセス化する場合も、同梱の実行ファイルがある場合だけ利用し、内部経路を残す。
-- [VST3のイベント入力](../crates/vst3-host/tests/contracts.rs#L238) は全バスを列挙し、送信可能なバス0だけを `routable` とする。他のバス宛てのノートやCCをバス0へ転送しない。複数バス送信には、AudioGraphの単一ノート入力からの宛先指定と、[バス別のコントローラ割り当て](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/vst/ivsteditcontroller.h#L542-L613)が必要。必要な入力だけ有効化すれば、未使用のバスごとに最大16チャンネル×130種類の起動時照会を避けられる。割り当て変更の通知を受けたときの再取得も、複数バスへの送信と併せて検討する。
 
 ## 製品とエンジンの保留案
 

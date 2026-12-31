@@ -276,8 +276,12 @@ impl SubPluginMain for Plugin {
         delegate!(&self.inner, latency_samples())
     }
 
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
-        delegate!(&mut self.inner, activate(config))
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor> {
+        delegate!(&mut self.inner, activate_with_note_inputs(config, ports))
     }
 }
 

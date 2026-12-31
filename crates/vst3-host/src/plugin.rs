@@ -85,6 +85,7 @@ pub struct Vst3Plugin {
     /// activation stalled the main thread for half a minute each time.
     param_map: Option<Arc<ParamMap>>,
     io: plugin_host_api::IoLayout,
+    event_channels: Vec<u16>,
     metadata_dirty: bool,
     metadata_structural: bool,
     /// Normalized main-thread edits waiting to be delivered to the processor.
@@ -138,6 +139,7 @@ impl Vst3Plugin {
                 .as_ref()
                 .and_then(|c| c.cast::<IMidiMapping>())
                 .as_ref(),
+            &self.event_channels,
         )
     }
 
@@ -258,6 +260,7 @@ impl Vst3Plugin {
             params: Vec::new(),
             param_map: None,
             io: plugin_host_api::IoLayout::default(),
+            event_channels: Vec::new(),
             metadata_dirty: false,
             metadata_structural: false,
             pending,
@@ -481,7 +484,7 @@ impl Vst3Plugin {
                 .enumerate()
                 .map(|(index, bus)| plugin_host_api::NoteInput {
                     channels: Some(bus.channels),
-                    routable: index == 0,
+                    routable: bus.channels > 0 && i16::try_from(index).is_ok(),
                     ..Default::default()
                 })
                 .collect(),
@@ -870,7 +873,11 @@ impl SubPluginMain for Vst3Plugin {
         self.latency
     }
 
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor> {
         config.validate()?;
         reclaim_main_thread();
         self.tick();
@@ -885,7 +892,7 @@ impl SubPluginMain for Vst3Plugin {
             return Err(HostError::InvalidState("plugin is already active".into()));
         }
 
-        let declared = setup_buses(self, &config)?;
+        let declared = setup_buses(self, &config, ports)?;
         check(
             unsafe { self.instance.get().component.setActive(1) },
             "IComponent::setActive(true)",
@@ -1291,7 +1298,11 @@ struct DeclaredBuses {
     outputs: BusBuffers,
 }
 
-fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<DeclaredBuses> {
+fn setup_buses(
+    plugin: &mut Vst3Plugin,
+    config: &AudioConfig,
+    ports: Option<&[u16]>,
+) -> Result<DeclaredBuses> {
     use vst3::Steinberg::Vst::{BusDirections_, MediaTypes_, SpeakerArr};
 
     let arrangements =
@@ -1362,13 +1373,21 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
     let event = MediaTypes_::kEvent;
     let input = BusDirections_::kInput;
     let output = BusDirections_::kOutput;
-    let event_count = |dir| unsafe { component.getBusCount(event as i32, dir as i32) };
-    let activation = [
-        (audio, input, io.inputs.len() as i32, inputs.len()),
-        (audio, output, io.outputs.len() as i32, outputs.len()),
-        (event, input, io.note_inputs.len() as i32, 1),
-        (event, output, event_count(output), 0),
-    ];
+    let mut event_channels = vec![0; io.note_inputs.len()];
+    let default = if io.note_inputs.first().is_some_and(|b| b.routable) {
+        &[0][..]
+    } else {
+        &[]
+    };
+    for &port in ports.unwrap_or(default) {
+        let index = usize::from(port);
+        let Some(bus) = io.note_inputs.get(index).filter(|b| b.routable) else {
+            return Err(HostError::UnsupportedBusConfig(format!(
+                "event input {port} is unavailable"
+            )));
+        };
+        event_channels[index] = bus.channels.unwrap_or_default();
+    }
     let mut setup = ProcessSetup {
         processMode: if config.offline {
             vst3::Steinberg::Vst::ProcessModes_::kOffline as i32
@@ -1384,21 +1403,28 @@ fn setup_buses(plugin: &mut Vst3Plugin, config: &AudioConfig) -> Result<Declared
         "IAudioProcessor::setupProcessing",
     )?;
 
-    for (media, dir, count, active) in activation {
+    let activate = |media, dir, index: usize, active: bool| {
+        check(
+            unsafe { component.activateBus(media, dir, index as i32, u8::from(active)) },
+            "IComponent::activateBus",
+        )
+    };
+    for (dir, count, active) in [
+        (input, io.inputs.len(), inputs.len()),
+        (output, io.outputs.len(), outputs.len()),
+    ] {
         for index in 0..count {
-            check(
-                unsafe {
-                    component.activateBus(
-                        media as i32,
-                        dir as i32,
-                        index,
-                        u8::from((index as usize) < active),
-                    )
-                },
-                "IComponent::activateBus",
-            )?;
+            activate(audio as i32, dir as i32, index, index < active)?;
         }
     }
+    for (index, &width) in event_channels.iter().enumerate() {
+        activate(event as i32, input as i32, index, width != 0)?;
+    }
+    let event_outputs = unsafe { component.getBusCount(event as i32, output as i32) };
+    for index in 0..event_outputs {
+        activate(event as i32, output as i32, index as usize, false)?;
+    }
+    plugin.event_channels = event_channels;
     plugin.io = io;
     Ok(declared)
 }

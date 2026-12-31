@@ -441,6 +441,73 @@ fn note_delivery_follows_each_ports_dialects() {
     assert!(sink.is_empty());
 }
 
+/// A wildcard release reaches the selected native port without touching an unselected MIDI port.
+#[test]
+fn explicit_note_inputs_limit_wildcard_delivery() {
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "selection.midi-input.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let config = lifecycle_config();
+    assert!(
+        plugin
+            .activate_with_note_inputs(config, Some(&[2]))
+            .is_err()
+    );
+    let native_off = NoteEvent::NoteOff {
+        note_id: Some(9),
+        port: -1,
+        channel: 0,
+        key: 61,
+        velocity: 0.,
+        sample_offset: 1,
+    };
+    let unselected = NoteEvent::NoteOn {
+        note_id: None,
+        port: 1,
+        channel: 0,
+        key: 62,
+        velocity: 1.,
+        sample_offset: 0,
+    };
+    for ports in [&[0u16][..], &[]] {
+        let mut processor = plugin
+            .activate_with_note_inputs(config, Some(ports))
+            .unwrap();
+        let mut output = [0.; 8];
+        let mut buffers = AudioBuffers::new(&[0.; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+        let mut sink = EventSink::with_capacity(2);
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &[Event::Note(unselected), Event::Note(native_off)],
+                &TimeContext::default(),
+                &mut sink
+            ),
+            ProcessStatus::Continue
+        );
+        assert_eq!(output, [0.; 8]);
+        if ports.is_empty() {
+            assert!(sink.is_empty());
+        } else {
+            assert!(matches!(
+                sink.events(),
+                [Event::Note(NoteEvent::NoteEnd {
+                    port: 0,
+                    note_id: Some(9),
+                    sample_offset: 1,
+                    ..
+                })]
+            ));
+        }
+        processor.deactivate();
+    }
+}
+
 /// An unrepresentable release rejects the whole batch before any edit reaches a MIDI-only child.
 #[test]
 fn a_wildcard_midi_release_cannot_silently_leave_a_note_playing() {

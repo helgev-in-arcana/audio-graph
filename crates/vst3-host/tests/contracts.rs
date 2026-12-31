@@ -240,12 +240,13 @@ fn negotiation_keeps_the_inactive_suffix() {
     let _lock = fixture();
     let path = fixture_path();
     let observer = unsafe { libloading::Library::new(&path) }.unwrap();
-    let next = unsafe { observer.get::<unsafe extern "C" fn(bool)>(b"audit_vst_next_aux_layout") }
-        .unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
     let module = Module::open(&path).unwrap();
     let cid = module.audio_modules().unwrap()[0].cid;
     for fixed in [false, true] {
-        unsafe { next(fixed) };
+        unsafe { next(fixed, 0b01) };
         let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
         let config = AudioConfig {
             aux_inputs: AuxBuses::new(&[1]),
@@ -256,10 +257,99 @@ fn negotiation_keeps_the_inactive_suffix() {
             panic!("both native event inputs must be visible");
         };
         assert_eq!((first.channels, first.routable), (Some(16), true));
-        assert_eq!((second.channels, second.routable), (Some(4), false));
+        assert_eq!((second.channels, second.routable), (Some(4), true));
         plugin.request_main_bus_channels(2, 2).unwrap();
         plugin.activate(config).unwrap().deactivate();
     }
+}
+
+/// Native input numbers survive sparse activation, and reassignment changes only the CC destinations.
+#[test]
+fn note_inputs_route_independently_of_controller_assignments() {
+    use plugin_host_api::*;
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let swap =
+        unsafe { observer.get::<unsafe extern "C" fn()>(b"audit_vst_swap_assignments") }.unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let config = AudioConfig {
+        aux_inputs: AuxBuses::new(&[1]),
+        ..AudioConfig::default()
+    };
+    let play = |processor: &mut Processor| {
+        let mut output = [0.0; 4];
+        let mut buffers = AudioBuffers::new(&[0.; 6], &mut output, 3, 2, 2, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        let note = |port, velocity| {
+            Event::Note(NoteEvent::NoteOn {
+                note_id: None,
+                port,
+                channel: 2,
+                key: 60,
+                velocity,
+                sample_offset: 0,
+            })
+        };
+        let pedal = |port, value| {
+            Event::Note(NoteEvent::Cc {
+                port,
+                channel: 2,
+                cc: 64,
+                value,
+                sample_offset: 0,
+            })
+        };
+        let events = [note(0, 0.5), note(1, 1.), pedal(0, 0.25), pedal(1, 0.75)];
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &events,
+                &TimeContext::default(),
+                &mut EventSink::with_capacity(4)
+            ),
+            ProcessStatus::Continue
+        );
+        output
+    };
+    // The fixture writes velocity by native bus on the left and CC value by parameter ID on the right.
+    unsafe { next(false, 0b11) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[0, 1]))
+        .unwrap();
+    assert_eq!(play(&mut processor), [0.5, 1., 0.25, 0.75]);
+    unsafe { swap() };
+    assert_eq!(
+        plugin.tick_and_refresh().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert_eq!(play(&mut processor), [0.5, 1., 0.75, 0.25]);
+    processor.deactivate();
+    drop(plugin);
+
+    unsafe { next(false, 0b10) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    assert!(matches!(
+        plugin.activate_with_note_inputs(config, Some(&[2])),
+        Err(HostError::UnsupportedBusConfig(_))
+    ));
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[1]))
+        .unwrap();
+    assert_eq!(play(&mut processor), [0., 1., 0., 0.75]);
+    processor.deactivate();
+    drop(plugin);
+
+    unsafe { next(false, 0) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin.activate_with_note_inputs(config, Some(&[])).unwrap();
+    assert_eq!(play(&mut processor), [0.; 4]);
 }
 
 /// Refused widths and missing buses cannot yield a processor for a different configuration.

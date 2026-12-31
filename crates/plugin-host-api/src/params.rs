@@ -319,7 +319,7 @@ pub struct NoteInput {
     /// Empty for an event bus without a choice of dialects.
     pub supported: NoteDialects,
     pub preferred: NoteDialects,
-    /// Whether this host can send notes to this port with its current routing policy.
+    /// Whether the backend can route to this port when selected at activation.
     pub routable: bool,
 }
 

@@ -820,7 +820,11 @@ impl SubPluginMain for ClapPlugin {
         self.latency
     }
 
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor> {
         config.validate()?;
         reclaim_main_thread();
         self.tick();
@@ -872,6 +876,7 @@ impl SubPluginMain for ClapPlugin {
                 "refresh metadata before activation".into(),
             ));
         }
+        let note_inputs = NoteInputs::bind(&self.ports.note_inputs, ports)?;
         let plan = bind_ports(&self.ports, &config)?;
         // Before `activate`, which is when CLAP allows it unconditionally.
         self.set_port_activation(&plan);
@@ -935,7 +940,7 @@ impl SubPluginMain for ClapPlugin {
             self.instance.get().plugin,
             config,
             plan,
-            self.ports.note_inputs.iter().map(|p| p.supported).collect(),
+            note_inputs,
             Ranges::of(&self.params),
             Arc::clone(&self.pending_edits),
             Arc::clone(&self.instance),
@@ -1130,7 +1135,7 @@ pub struct ClapProcessor {
     inputs: PortBuffers,
     outputs: PortBuffers,
 
-    note_inputs: Vec<NoteDialects>,
+    note_inputs: NoteInputs,
     in_events: InputEvents,
     out_events: OutputEvents,
     dirty: Arc<AtomicBool>,
@@ -1155,7 +1160,7 @@ impl ClapProcessor {
         plugin: *const clap_plugin,
         config: AudioConfig,
         plan: BindingPlan,
-        note_inputs: Vec<NoteDialects>,
+        note_inputs: NoteInputs,
         ranges: Ranges,
         pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
         instance: Arc<MainThread<ClapInstance>>,
@@ -1269,14 +1274,12 @@ impl SubPluginProcessor for ClapProcessor {
                             }));
                     }
                 }
-                Event::Note(note) => match note_for_input(note, &self.note_inputs) {
-                    Ok(Some(note)) => self.in_events.push(&Event::Note(note)),
-                    Ok(None) => {}
-                    Err(()) => {
+                Event::Note(note) => {
+                    if self.note_inputs.push(note, &mut self.in_events).is_err() {
                         buffers.clear_output();
                         return ProcessStatus::Error;
                     }
-                },
+                }
                 _ => self.in_events.push(event),
             }
         }
@@ -1639,6 +1642,78 @@ unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
     Ok(layout)
 }
 
+struct NoteInputs {
+    dialects: Vec<NoteDialects>,
+    wildcard_ports: Vec<i16>,
+    midi_only: bool,
+}
+
+impl NoteInputs {
+    fn bind(inputs: &[NoteInput], ports: Option<&[u16]>) -> Result<Self> {
+        let mut dialects = vec![NoteDialects::NONE; inputs.len()];
+        if let Some(ports) = ports {
+            for &port in ports {
+                let index = usize::from(port);
+                let Some(input) = inputs.get(index).filter(|input| input.routable) else {
+                    return Err(HostError::UnsupportedBusConfig(format!(
+                        "unavailable note input {port}"
+                    )));
+                };
+                dialects[index] = input.supported;
+            }
+        } else {
+            for (dialect, input) in dialects.iter_mut().zip(inputs) {
+                if input.routable {
+                    *dialect = input.supported;
+                }
+            }
+        }
+
+        // CLAP has no note-port activation command. A native wildcard would
+        // reach deselected ports, so constrain it before entering the plugin.
+        let mut wildcard_ports = Vec::new();
+        let mut midi_only = false;
+        for (index, dialect) in dialects.iter().enumerate() {
+            if dialect.contains(NoteDialects::CLAP) {
+                if ports.is_some() {
+                    wildcard_ports.push(index as i16);
+                } else if wildcard_ports.is_empty() {
+                    wildcard_ports.push(-1);
+                }
+            } else if dialect.contains(NoteDialects::MIDI) {
+                midi_only = true;
+            }
+        }
+        Ok(Self {
+            dialects,
+            wildcard_ports,
+            midi_only,
+        })
+    }
+
+    fn push(&self, note: NoteEvent, events: &mut InputEvents) -> std::result::Result<(), ()> {
+        if note.port() == -1 {
+            if self.midi_only && matches!(note, NoteEvent::NoteOff { .. }) {
+                return Err(());
+            }
+            if matches!(
+                note,
+                NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+            ) {
+                for &port in &self.wildcard_ports {
+                    events.push(&Event::Note(note.with_port(port)));
+                    if events.overflowed {
+                        return Err(());
+                    }
+                }
+            }
+        } else if let Some(note) = note_for_input(note, &self.dialects)? {
+            events.push(&Event::Note(note));
+        }
+        Ok(())
+    }
+}
+
 // A wildcard release can address several voices. Dropping it strands keys,
 // and masking it into a MIDI address releases a different voice. The caller
 // resets held notes on an error, before accepting another block.
@@ -1647,20 +1722,6 @@ fn note_for_input(
     inputs: &[NoteDialects],
 ) -> std::result::Result<Option<NoteEvent>, ()> {
     let port = note.port();
-    if port == -1 {
-        if matches!(note, NoteEvent::NoteOff { .. })
-            && inputs
-                .iter()
-                .any(|&d| !d.contains(NoteDialects::CLAP) && d.contains(NoteDialects::MIDI))
-        {
-            return Err(());
-        }
-        return Ok((matches!(
-            note,
-            NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
-        ) && inputs.iter().any(|d| d.contains(NoteDialects::CLAP)))
-        .then_some(note));
-    }
     let Some(&supported) = inputs.get(port as usize) else {
         return Ok(None);
     };
@@ -1804,15 +1865,52 @@ mod tests {
                 sample_offset: 9
             }))
         );
-        assert_eq!(
-            note_for_input(off(-1, -1), &inputs[..1]),
-            Ok(Some(off(-1, -1)))
-        );
-        assert!(note_for_input(off(-1, -1), &inputs).is_err());
         assert!(note_for_input(off(1, -1), &inputs).is_err());
         for note in [off(2, 60), off(3, 60)] {
             assert_eq!(note_for_input(note, &inputs), Ok(None));
         }
+    }
+
+    /// A partial selection expands wildcards once per selected CLAP input, within the fixed event capacity.
+    #[test]
+    fn sparse_wildcards_keep_native_port_numbers() {
+        let native = NoteInput {
+            supported: NoteDialects::CLAP,
+            routable: true,
+            ..Default::default()
+        };
+        let midi = NoteInput {
+            supported: NoteDialects::MIDI,
+            routable: true,
+            ..Default::default()
+        };
+        let inputs = [native, midi, native, NoteInput::default()];
+        assert!(NoteInputs::bind(&inputs, Some(&[3])).is_err());
+        let all = NoteInputs::bind(&inputs, None).unwrap();
+        assert_eq!(all.wildcard_ports, [-1]);
+        let release = NoteEvent::NoteOff {
+            note_id: None,
+            port: -1,
+            channel: -1,
+            key: -1,
+            velocity: 0.,
+            sample_offset: 0,
+        };
+        let mut events = InputEvents::new(1);
+        assert!(all.push(release, &mut events).is_err());
+        let sparse = NoteInputs::bind(&inputs, Some(&[2, 0, 2])).unwrap();
+        assert_eq!(sparse.wildcard_ports, [0, 2]);
+        let expression = NoteEvent::Expression {
+            note_id: None,
+            port: -1,
+            channel: -1,
+            key: -1,
+            expression: plugin_host_api::NoteExpression::Volume,
+            value: 0.5,
+            sample_offset: 0,
+        };
+        assert!(sparse.push(expression, &mut events).is_err());
+        assert!(events.overflowed);
     }
 
     fn port(name: &str, channels: u16, is_main: bool) -> BusInfo {

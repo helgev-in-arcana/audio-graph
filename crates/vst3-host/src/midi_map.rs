@@ -20,74 +20,86 @@ pub const PITCH_BEND: u16 = ControllerNumbers_::kPitchBend as u16;
 const COUNT: usize = ControllerNumbers_::kCountCtrlNumber as usize;
 const CHANNELS: usize = 16;
 
-/// Controller number and channel to parameter id.
-///
-/// Absent entries are the norm: most plugins map a handful of controllers and
-/// answer `kResultFalse` for the rest.
+/// Indexed by native event bus. Disabled inputs have zero channels, so
+/// omitting a bus never renumbers those after it.
 #[derive(Default)]
 pub struct MidiMap {
-    /// `channel * COUNT + controller`, or empty when the plugin has no mapping.
+    buses: Vec<MidiBus>,
+}
+
+struct MidiBus {
+    channels: u16,
     entries: Vec<Option<u32>>,
 }
 
 impl MidiMap {
-    /// Ask the controller about every channel and controller number.
-    ///
-    /// 2080 calls sounds like a lot; it happens at activation or reassignment, on the main
-    /// thread, and the interface offers no way to enumerate only what exists.
-    pub fn build(mapping: Option<&ComPtr<IMidiMapping>>) -> MidiMap {
-        let Some(mapping) = mapping else {
-            return MidiMap {
-                entries: Vec::new(),
-            };
-        };
-
-        let mut entries = vec![None; CHANNELS * COUNT];
-        for channel in 0..CHANNELS {
-            for controller in 0..COUNT {
-                let mut id = 0u32;
-                let ok = unsafe {
-                    mapping.getMidiControllerAssignment(
-                        0,
-                        channel as i16,
-                        controller as i16,
-                        &mut id,
-                    )
-                };
-                if ok == vst3::Steinberg::kResultOk {
-                    entries[channel * COUNT + controller] = Some(id);
+    pub fn build(mapping: Option<&ComPtr<IMidiMapping>>, widths: &[u16]) -> MidiMap {
+        let buses = widths
+            .iter()
+            .enumerate()
+            .map(|(index, &channels)| {
+                let mut entries = Vec::new();
+                if let Some(mapping) = mapping {
+                    // IMidiMapping only offers individual lookups. Even a wider
+                    // event bus can address at most 16 MIDI 1.0 channels.
+                    let count = usize::from(channels).min(CHANNELS) * COUNT;
+                    entries.reserve_exact(count);
+                    for slot in 0..count {
+                        let mut id = 0u32;
+                        let result = unsafe {
+                            mapping.getMidiControllerAssignment(
+                                index as i32,
+                                (slot / COUNT) as i16,
+                                (slot % COUNT) as i16,
+                                &mut id,
+                            )
+                        };
+                        entries.push((result == vst3::Steinberg::kResultOk).then_some(id));
+                    }
                 }
-            }
-        }
-        MidiMap { entries }
+                MidiBus { channels, entries }
+            })
+            .collect();
+        MidiMap { buses }
     }
 
-    /// A map with no assignments, for tests where the routing is not what is
-    /// under test. Production gets the same thing from `build(None)`.
+    pub fn accepts(&self, port: i16, channel: i16) -> bool {
+        self.buses.get(port as usize).is_some_and(|bus| {
+            bus.channels != 0 && (channel == -1 || (channel as u16) < bus.channels)
+        })
+    }
+
+    pub fn active_ports(&self) -> impl Iterator<Item = i16> + '_ {
+        self.buses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.channels != 0).then_some(i as i16))
+    }
+
     #[cfg(test)]
     pub(crate) fn empty() -> MidiMap {
-        MidiMap {
-            entries: Vec::new(),
-        }
+        MidiMap::build(None, &[16])
     }
 
-    /// Build a map directly from `(channel, controller, param id)` triples.
     #[cfg(test)]
     pub(crate) fn from_assignments(assignments: &[(i16, u16, u32)]) -> MidiMap {
-        let mut entries = vec![None; CHANNELS * COUNT];
+        let mut map = Self::empty();
+        let entries = &mut map.buses[0].entries;
+        entries.resize(CHANNELS * COUNT, None);
         for &(channel, controller, id) in assignments {
             entries[channel as usize * COUNT + usize::from(controller)] = Some(id);
         }
-        MidiMap { entries }
+        map
     }
 
-    /// The parameter a controller drives on a channel. Audio-thread safe.
-    pub fn param(&self, channel: i16, controller: u16) -> Option<u32> {
+    pub fn param(&self, port: i16, channel: i16, controller: u16) -> Option<u32> {
         let channel = usize::try_from(channel).ok()?;
-        if channel >= CHANNELS || usize::from(controller) >= COUNT {
+        if usize::from(controller) >= COUNT {
             return None;
         }
         *self
+            .buses
+            .get(port as usize)?
             .entries
             .get(channel * COUNT + usize::from(controller))?
     }

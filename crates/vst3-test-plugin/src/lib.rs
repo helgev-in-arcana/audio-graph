@@ -57,6 +57,7 @@ const PLUGIN_NAME: &str = "Gain (vst3-rs example plugin)";
 /// A stereo main followed by mono and stereo auxiliaries in both directions, plus two note inputs.
 struct AuxLayout {
     fixed: bool,
+    note_inputs: u8,
     proposal_ok: Cell<bool>,
     /// Three audio inputs, three audio outputs and two event inputs each need an activation decision.
     activation_calls: Cell<u8>,
@@ -65,9 +66,10 @@ struct AuxLayout {
 static NEXT_AUX_LAYOUT: std::sync::Mutex<Option<AuxLayout>> = std::sync::Mutex::new(None);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn audit_vst_next_aux_layout(fixed: bool) {
+pub extern "C" fn audit_vst_next_aux_layout(fixed: bool, note_inputs: u8) {
     *NEXT_AUX_LAYOUT.lock().unwrap() = Some(AuxLayout {
         fixed,
+        note_inputs,
         proposal_ok: Cell::new(fixed),
         activation_calls: Cell::new(0),
     });
@@ -196,17 +198,18 @@ impl IComponentTrait for GainProcessor {
         state: TBool,
     ) -> tresult {
         if let Some(aux) = &self.aux {
+            if !(0..self.getBusCount(media_type, dir)).contains(&index) {
+                return kResultFalse;
+            }
             let (offset, expected) = if media_type == MediaTypes_::kEvent as i32 {
-                (6, index == 0)
+                (6, aux.note_inputs & (1 << index) != 0)
             } else {
                 (
                     3 * dir,
                     index == 0 || (dir == BusDirections_::kInput as i32 && index == 1),
                 )
             };
-            if state != u8::from(expected)
-                || !(0..self.getBusCount(media_type, dir)).contains(&index)
-            {
+            if state != u8::from(expected) {
                 return kResultFalse;
             }
             aux.activation_calls
@@ -319,6 +322,7 @@ impl IAudioProcessorTrait for GainProcessor {
             assert_eq!(queue.addPoint(0, 0.6, &mut index), kResultOk);
         }
 
+        let mut mapped = [0.0; 2];
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
             for param_index in 0..param_count {
@@ -328,14 +332,17 @@ impl IAudioProcessorTrait for GainProcessor {
                     let param_id = param_queue.getParameterId();
                     let point_count = param_queue.getPointCount();
 
-                    if param_id == 0 {
+                    if param_id == 0 || (self.aux.is_some() && param_id == 1) {
                         let mut sample_offset = 0;
                         let mut value = 0.0;
                         let result =
                             param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value);
 
                         if result == kResultTrue {
-                            self.gain.store(value.to_bits(), Ordering::Relaxed);
+                            if param_id == 0 {
+                                self.gain.store(value.to_bits(), Ordering::Relaxed);
+                            }
+                            mapped[param_id as usize] = value as f32;
                         }
                     }
                 }
@@ -346,7 +353,7 @@ impl IAudioProcessorTrait for GainProcessor {
 
         let num_samples = process_data.numSamples as usize;
 
-        if process_data.numInputs != 1 || process_data.numOutputs != 1 {
+        if process_data.numInputs < 1 || process_data.numOutputs < 1 {
             return kResultOk;
         }
 
@@ -373,6 +380,25 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
         let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
 
+        // The routing fixture exposes the native bus and parameter indices on separate channels.
+        if self.aux.is_some() && num_samples >= 2 {
+            output_l.fill(0.);
+            output_r.fill(0.);
+            output_r[..2].copy_from_slice(&mapped);
+            if let Some(events) = ComRef::from_raw(process_data.inputEvents) {
+                for i in 0..events.getEventCount() {
+                    let mut event: Event = std::mem::zeroed();
+                    if events.getEvent(i, &mut event) == kResultOk
+                        && event.r#type == Event_::EventTypes_::kNoteOnEvent as u16
+                        && (0..2).contains(&event.busIndex)
+                    {
+                        output_l[event.busIndex as usize] = event.__field0.noteOn.velocity;
+                    }
+                }
+            }
+            return kResultOk;
+        }
+
         for i in 0..num_samples {
             output_l[i] = gain * input_l[i];
             output_r[i] = gain * input_r[i];
@@ -397,12 +423,13 @@ impl IProcessContextRequirementsTrait for GainProcessor {
 
 struct GainController {
     gain: Cell<f64>,
+    swapped: Cell<bool>,
     /// The normalized value of the stepped "Mode" parameter (id 1).
     mode: Cell<f64>,
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, IMidiMapping);
 }
 
 impl GainController {
@@ -411,6 +438,7 @@ impl GainController {
     fn new() -> GainController {
         GainController {
             gain: Cell::new(1.0),
+            swapped: Cell::new(false),
             mode: Cell::new(0.0),
         }
     }
@@ -426,6 +454,25 @@ impl IPluginBaseTrait for GainController {
 
     unsafe fn terminate(&self) -> tresult {
         CONTROLLER_TERMINATIONS.fetch_add(1, Ordering::Relaxed);
+        kResultOk
+    }
+}
+
+impl IMidiMappingTrait for GainController {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus: i32,
+        channel: i16,
+        cc: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        if !(0..2).contains(&bus)
+            || channel != 2
+            || cc != ControllerNumbers_::kCtrlSustainOnOff as CtrlNumber
+        {
+            return kResultFalse;
+        }
+        *id = if self.swapped.get() { 1 - bus } else { bus } as ParamID;
         kResultOk
     }
 }
@@ -771,6 +818,20 @@ pub extern "C" fn audit_vst_gui_edit(value: f64) {
         handler.endEdit(0);
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn audit_vst_swap_assignments() {
+    if let (Some(controller), Some(handler)) = unsafe {
+        (
+            AUDIT_CONTROLLER.load(Ordering::SeqCst).as_ref(),
+            ComRef::from_raw(AUDIT_HANDLER.load(Ordering::SeqCst)),
+        )
+    } {
+        controller.swapped.set(!controller.swapped.get());
+        unsafe { handler.restartComponent(RestartFlags_::kMidiCCAssignmentChanged as i32) };
+    }
+}
+
 static AUDIT_TO_PLAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// How many times the host has asked for a plain value, ever.
 #[unsafe(no_mangle)]

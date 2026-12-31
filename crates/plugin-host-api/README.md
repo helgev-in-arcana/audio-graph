@@ -144,6 +144,13 @@ including unrouted buses. Each input exposes its supported and preferred
 dialects, routing availability, and `reports_note_end()`. A caller's note-off reclamation policy for other ports must
 track actual deliveries; it must not fabricate native completion events.
 
+`activate(config)` selects the first VST3 event input if available and all
+routable CLAP inputs. Use `activate_with_note_inputs(config, Some(&[1, 3]))`
+to select native inputs 1 and 3, or an empty slice for none. `routable`
+describes which inputs can be selected. Events keep their native port numbers.
+An all-port release may expand to several events, so reserve enough input
+capacity for the expanded batch. Overflow fails the block before processing.
+
 Note identities remain optional. A missing `note_id` is not replaced by a key
 number, and negative port, channel, or key selectors retain their wildcard
 meaning where the event supports it. MIDI 1 encoding is a separate conversion;

@@ -40,22 +40,26 @@ pub fn fill_inputs(
     for event in events {
         match event {
             ApiEvent::Param(p) => fill_param(p, map, changes),
-            // Only event bus zero is active. A note or CC for another port
-            // must never control its counterpart on bus zero.
-            ApiEvent::Note(n)
-                if n.port() != 0
-                    && !matches!(
-                        n,
-                        NoteEvent::NoteOff { port: -1, .. }
-                            | NoteEvent::Expression { port: -1, .. }
-                    ) =>
-            {
-                continue;
-            }
             ApiEvent::Note(n) => {
                 if let Some((controller, channel, value)) = as_controller(n) {
                     fill_controller(n, midi, controller, channel, value, changes);
-                } else if let Some(vst) = to_vst_event(n) {
+                    continue;
+                }
+                let Some(mut vst) = to_vst_event(n) else {
+                    continue;
+                };
+                let Some(channel) = n.channel() else { continue };
+                if matches!(
+                    n,
+                    NoteEvent::NoteOff { port: -1, .. } | NoteEvent::Expression { port: -1, .. }
+                ) {
+                    for port in midi.active_ports() {
+                        vst.busIndex = i32::from(port);
+                        if midi.accepts(port, channel) && !list.push(vst) {
+                            return;
+                        }
+                    }
+                } else if midi.accepts(n.port(), channel) {
                     list.push(vst);
                 }
             }
@@ -98,7 +102,7 @@ fn fill_controller(
 ) {
     // No mapping means the plugin does not answer to this controller. Nothing
     // to approximate: there is no other door.
-    let Some(id) = midi.param(channel, controller) else {
+    let Some(id) = midi.param(event.port(), channel, controller) else {
         return;
     };
     changes.add_point(id, event.sample_offset() as i32, value.clamp(0.0, 1.0));
@@ -139,7 +143,7 @@ fn fill_param(event: &ParamEvent, map: &ParamMap, changes: &ComWrapper<InputChan
 
 fn to_vst_event(event: &NoteEvent) -> Option<VstEvent> {
     let mut vst: VstEvent = unsafe { std::mem::zeroed() };
-    vst.busIndex = 0;
+    vst.busIndex = i32::from(event.port());
     vst.sampleOffset = event.sample_offset() as i32;
 
     match *event {
@@ -477,6 +481,39 @@ mod tests {
 
     /// An unmapped controller has nowhere else to go, and inventing a
     /// parameter for it would drive something the user never touched.
+    /// A release across sparse inputs keeps the native indices and respects channel counts.
+    #[test]
+    fn all_port_releases_expand_only_to_matching_buses() {
+        let changes = InputChanges::new(1, 1);
+        let list = EventList::new(3);
+        let midi = MidiMap::build(None, &[0, 16, 0, 4]);
+        let off = |port, channel| {
+            ApiEvent::Note(NoteEvent::NoteOff {
+                note_id: Some(9),
+                port,
+                channel,
+                key: 60,
+                velocity: 0.5,
+                sample_offset: 7,
+            })
+        };
+        fill_inputs(
+            &[off(3, 4), off(-1, 4), off(-1, 3)],
+            &unit_map(1),
+            &midi,
+            &changes,
+            &list,
+        );
+        assert!(!list.overflowed());
+        let buses: Vec<_> = (0..list.len())
+            .map(|i| list.get(i).unwrap().busIndex)
+            .collect();
+        assert_eq!(buses, [1, 1, 3]);
+        let short = EventList::new(1);
+        fill_inputs(&[off(-1, 3)], &unit_map(1), &midi, &changes, &short);
+        assert!(short.overflowed());
+    }
+
     #[test]
     fn an_unmapped_controller_is_dropped() {
         let changes = InputChanges::new(4, 4);
