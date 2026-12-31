@@ -51,7 +51,7 @@ use vst3::Steinberg::{
 use vst3::{ComPtr, ComWrapper, Interface};
 
 use crate::cid::Cid;
-use crate::host_app::{ComponentHandler, HostApplication};
+use crate::host_app::{ComponentHandler, HostApplication, PendingChanges};
 
 use crate::midi_map::MidiMap;
 use crate::module::{Module, ModuleInner};
@@ -98,7 +98,7 @@ pub struct Vst3Plugin {
     /// `Mutex` is safe on the audio side because the processor only ever
     /// *tries* to lock: an edit that loses the race is delivered one block
     /// later rather than blocking the callback.
-    pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
+    pending: Arc<Mutex<PendingChanges>>,
     feedback: Arc<ParamFeedback>,
     latency: u32,
     /// Whether a view could be created, once one has been tried; see `has_editor`.
@@ -116,9 +116,9 @@ impl Vst3Plugin {
         if let Some(controller) = self.instance.get().controller.as_ref() {
             self.feedback.drain(|id, value| {
                 let queued = self
-                    .pending_edits
+                    .pending
                     .lock()
-                    .is_ok_and(|pending| pending.iter().any(|(other, _)| *other == id));
+                    .is_ok_and(|pending| pending.edits.iter().any(|(other, _)| *other == id));
                 if !queued {
                     unsafe { controller.setParamNormalized(id.0, value) };
                 }
@@ -130,10 +130,22 @@ impl Vst3Plugin {
         }
     }
 
+    fn midi_map(&self) -> MidiMap {
+        MidiMap::build(
+            self.instance
+                .get()
+                .controller
+                .as_ref()
+                .and_then(|c| c.cast::<IMidiMapping>())
+                .as_ref(),
+        )
+    }
+
     fn apply_restart_requests(&mut self) {
         use plugin_host_api::RestartReason;
         use vst3::Steinberg::Vst::RestartFlags_::{
-            kIoChanged, kIoTitlesChanged, kLatencyChanged, kParamTitlesChanged, kParamValuesChanged,
+            kIoChanged, kIoTitlesChanged, kLatencyChanged, kMidiCCAssignmentChanged,
+            kParamTitlesChanged, kParamValuesChanged,
         };
         let mut flags = self.instance.get()._handler.take_restart_requests();
         // Some plugins announce a latency change from every activation, with
@@ -147,6 +159,14 @@ impl Vst3Plugin {
             && unsafe { self.instance.get().processor.getLatencySamples() } == self.latency
         {
             flags &= !kLatencyChanged;
+        }
+        if flags & kMidiCCAssignmentChanged != 0 && self.instance.get().active.get() {
+            // Query the controller outside the lock: it can call the handler back.
+            let midi = self.midi_map();
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.midi = midi;
+                pending.midi_changed = true;
+            }
         }
         if flags & kParamValuesChanged != 0 {
             // Native value invalidation supersedes feedback collected before the notification.
@@ -195,8 +215,11 @@ impl Vst3Plugin {
                 code: 0,
             })?;
 
-        let pending_edits = Arc::new(Mutex::new(Vec::with_capacity(MAX_PARAM_QUEUES)));
-        let handler = ComponentHandler::new(Arc::clone(&pending_edits));
+        let pending = Arc::new(Mutex::new(PendingChanges {
+            edits: Vec::with_capacity(MAX_PARAM_QUEUES),
+            ..Default::default()
+        }));
+        let handler = ComponentHandler::new(Arc::clone(&pending));
         let (controller, controller_is_separate) =
             Self::create_controller(module, &component, controller_cid, host_unknown, &handler)?;
         // Only meaningful between two distinct objects. A single object
@@ -237,7 +260,7 @@ impl Vst3Plugin {
             io: plugin_host_api::IoLayout::default(),
             metadata_dirty: false,
             metadata_structural: false,
-            pending_edits,
+            pending,
             feedback: Arc::new(ParamFeedback::new(&[])),
             latency: 0,
             editor_probe: Cell::new(None),
@@ -809,9 +832,10 @@ impl SubPluginMain for Vst3Plugin {
             return Err(HostError::State("state blob is truncated".into()));
         }
         let component_state = data[8..8 + component_len].to_vec();
-        self.pending_edits
+        self.pending
             .lock()
             .map_err(|_| HostError::InvalidState("parameter queue poisoned".into()))?
+            .edits
             .clear();
         self.feedback.drain(|_, _| {});
         self.metadata_dirty = true;
@@ -900,16 +924,11 @@ impl SubPluginMain for Vst3Plugin {
             }
         };
 
-        // Same thread, same reason: IMidiMapping hangs off IEditController.
-        let midi = MidiMap::build(
-            self.instance
-                .get()
-                .controller
-                .as_ref()
-                .and_then(|c| c.cast::<IMidiMapping>())
-                .as_ref(),
-        );
-
+        let midi = self.midi_map();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.midi_changed = false;
+            pending.midi = MidiMap::default();
+        }
         self.feedback = Arc::new(ParamFeedback::new(&self.params));
         Ok(Processor::new(Vst3Processor::new(
             Arc::clone(&self.instance),
@@ -917,7 +936,7 @@ impl SubPluginMain for Vst3Plugin {
             declared,
             map,
             midi,
-            Arc::clone(&self.pending_edits),
+            Arc::clone(&self.pending),
             Arc::clone(&self.feedback),
         )))
     }
@@ -1018,8 +1037,8 @@ pub struct Vst3Processor {
     param_map: Arc<ParamMap>,
     /// MIDI controller → parameter id, also captured at activate.
     midi_map: MidiMap,
-    /// Shared with the main-thread half; see `Vst3Plugin::pending_edits`.
-    pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
+    /// Shared with the main-thread half; see `Vst3Plugin::pending`.
+    pending: Arc<Mutex<PendingChanges>>,
     feedback: Arc<ParamFeedback>,
     instance: Arc<MainThread<Vst3Instance>>,
 }
@@ -1036,7 +1055,7 @@ impl Vst3Processor {
         declared: DeclaredBuses,
         param_map: Arc<ParamMap>,
         midi_map: MidiMap,
-        pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
+        pending: Arc<Mutex<PendingChanges>>,
         feedback: Arc<ParamFeedback>,
     ) -> Vst3Processor {
         Vst3Processor {
@@ -1054,7 +1073,7 @@ impl Vst3Processor {
             buses: declared,
             param_map,
             midi_map,
-            pending_edits,
+            pending,
             feedback,
             instance,
         }
@@ -1088,9 +1107,14 @@ impl SubPluginProcessor for Vst3Processor {
 
         // Main-thread edits go in first, at offset 0, so an event stream for
         // this block still overrides them.
-        let mut pending = self.pending_edits.try_lock().ok();
-        if let Some(pending) = pending.as_ref() {
-            for &(id, normalized) in pending.iter() {
+        let mut pending = self.pending.try_lock().ok();
+        if let Some(pending) = pending.as_mut() {
+            if pending.midi_changed {
+                // Return the old table for disposal on the main thread.
+                std::mem::swap(&mut pending.midi, &mut self.midi_map);
+                pending.midi_changed = false;
+            }
+            for &(id, normalized) in &pending.edits {
                 self.input_changes.add_point(id.0, 0, normalized);
             }
         }
@@ -1107,7 +1131,7 @@ impl SubPluginProcessor for Vst3Processor {
             return ProcessStatus::Error;
         }
         if let Some(pending) = pending.as_mut() {
-            pending.clear();
+            pending.edits.clear();
         }
         drop(pending);
         // VST3 uses mutable pointers even for read-only input samples.

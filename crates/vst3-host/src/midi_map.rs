@@ -6,7 +6,7 @@
 //! how a plugin says which parameter that is. A host that skips this simply
 //! has no sustain pedal, no mod wheel, and no pitch bend.
 //!
-//! The table is read once at activate, on the main thread, for the same reason
+//! The table is built and refreshed on the main thread for the same reason
 //! [`crate::param_map`] is: `IMidiMapping` lives on `IEditController`, which
 //! the audio thread may not touch.
 
@@ -24,6 +24,7 @@ const CHANNELS: usize = 16;
 ///
 /// Absent entries are the norm: most plugins map a handful of controllers and
 /// answer `kResultFalse` for the rest.
+#[derive(Default)]
 pub struct MidiMap {
     /// `channel * COUNT + controller`, or empty when the plugin has no mapping.
     entries: Vec<Option<u32>>,
@@ -32,7 +33,7 @@ pub struct MidiMap {
 impl MidiMap {
     /// Ask the controller about every channel and controller number.
     ///
-    /// 2080 calls sounds like a lot; it happens once per activate, on the main
+    /// 2080 calls sounds like a lot; it happens at activation or reassignment, on the main
     /// thread, and the interface offers no way to enumerate only what exists.
     pub fn build(mapping: Option<&ComPtr<IMidiMapping>>) -> MidiMap {
         let Some(mapping) = mapping else {

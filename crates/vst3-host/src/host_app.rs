@@ -334,6 +334,13 @@ impl IMessageTrait for HostMessage {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PendingChanges {
+    pub edits: Vec<(plugin_host_api::ParamId, f64)>,
+    pub midi: crate::midi_map::MidiMap,
+    pub midi_changed: bool,
+}
+
 /// Host-side `IComponentHandler`: the interface a plugin GUI uses to report
 /// user edits and request host actions.
 ///
@@ -341,16 +348,14 @@ impl IMessageTrait for HostMessage {
 /// Providing a concrete component handler is essential, as many plugins
 /// disable their UI controls when given a null handler.
 pub struct ComponentHandler {
-    pending: Arc<Mutex<Vec<(plugin_host_api::ParamId, f64)>>>,
+    pending: Arc<Mutex<PendingChanges>>,
     edits: RefCell<Vec<(plugin_host_api::ParamId, f64)>>,
     dirty: AtomicBool,
     restart: AtomicI32,
 }
 
 impl ComponentHandler {
-    pub fn new(
-        pending: Arc<Mutex<Vec<(plugin_host_api::ParamId, f64)>>>,
-    ) -> ComWrapper<ComponentHandler> {
+    pub fn new(pending: Arc<Mutex<PendingChanges>>) -> ComWrapper<ComponentHandler> {
         ComWrapper::new(ComponentHandler {
             pending,
             edits: RefCell::new(Vec::new()),
@@ -371,6 +376,7 @@ impl ComponentHandler {
         let Ok(mut pending) = self.pending.lock() else {
             return false;
         };
+        let pending = &mut pending.edits;
         if pending.len() == pending.capacity() && !pending.iter().any(|(other, _)| *other == id) {
             return false;
         }
@@ -443,7 +449,7 @@ mod notification_tests {
     /// A child's own save cannot retract a change the project has yet to see.
     #[test]
     fn dirty_requests_survive_a_child_save_until_the_next_tick() {
-        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        let handler = ComponentHandler::new(Arc::default());
         unsafe {
             handler.setDirty(0);
             assert!(!handler.take_dirty());
@@ -458,7 +464,7 @@ mod notification_tests {
     /// Taking one batch does not erase requests recorded afterwards.
     #[test]
     fn native_requests_are_coalesced_until_main_takes_them() {
-        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::with_capacity(4))));
+        let handler = ComponentHandler::new(Arc::default());
         unsafe {
             handler.restartComponent(1);
             handler.restartComponent(2);
