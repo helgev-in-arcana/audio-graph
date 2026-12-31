@@ -32,6 +32,10 @@ and 32 DAW automation slots. Graph parameter lanes take precedence over bound
 slots when both target the same parameter. Values sent to a plugin are
 normalized to `0..1`; the backend maps them to its native representation.
 
+AudioGraph reserves space for 256 child output events per block, or 2,048
+when a child has multiple note inputs wired. This budget covers all children
+and chunks. Overflow triggers the same reset as a failed child process call.
+
 Parameter resolution and audio Sub-block are independent patch settings.
 `WrapperState` saves them with the graph, slot bindings, child state blobs, and
 the writing release's version. Plugin folders and pins belong to

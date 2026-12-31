@@ -55,6 +55,11 @@ the next parameter stage as soon as the call returns. The caller decides which
 notes each instance receives; the adapter maps its schedule lanes to plugin
 parameters.
 
+`InstanceIo::note_inputs` lists connected native inputs. An empty list
+disables note delivery. Omitting the entire instance configuration keeps
+the backend default. Changing the list requires reactivation, which also
+sizes the child's input storage for all simultaneous streams.
+
 ### The instance table is sparse, and stays sparse
 
 Callers name a live instance by its runtime index. Unloading frees that slot;
