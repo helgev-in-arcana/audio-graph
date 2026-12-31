@@ -306,6 +306,56 @@ fn playing_with_notes(name: &str) -> Wrapper {
     wrapper
 }
 
+/// Cutting an upstream wire must release held keys even if the child still receives CCs.
+#[test]
+fn a_removed_release_path_cannot_leave_a_child_sounding() {
+    use audio_graph_engine::{ParamToCc, PortKey};
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing_with_notes("upstream-release");
+    let child = wrapper.shared().child_instances()[0].0;
+    let idle = wrapper
+        .shared()
+        .add_plugin(&harness::fixture_as_clap("unused-child"), [0.; 2])
+        .unwrap();
+    let insert = wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+            assert!(graph.connect(source.node, source.port, idle, PortKey::Fixed(0)));
+            let insert = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.; 2]);
+            assert!(graph.connect(source.node, source.port, insert, PortKey::Fixed(1)));
+            assert!(graph.connect(insert, PortKey::Fixed(0), child, PortKey::Fixed(0)));
+            insert
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    let mut daw = Daw::playing();
+    daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: VoiceID::ID(1),
+        channel: Channel::Number(0),
+        key: Key::Number(60),
+        velocity: 1.0,
+    });
+    let mut block = Block::silent(32);
+    block.process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| graph.disconnect(idle, PortKey::Fixed(0)))
+        .unwrap();
+    wrapper.shared().publish_graph();
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| graph.disconnect(insert, PortKey::Fixed(1)))
+        .unwrap();
+    wrapper.shared().publish_graph();
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.);
+}
+
 /// The DAW's reset reaches the sub-plugin: a note it was holding is gone in the next block.
 #[test]
 fn a_daw_reset_reaches_the_sub_plugin() {

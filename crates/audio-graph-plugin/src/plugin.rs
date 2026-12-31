@@ -373,17 +373,6 @@ impl Wrapper {
             Some(state) => state,
             None => return silence(buffer),
         };
-        if std::mem::take(&mut self.reset_processors)
-            && let Some(processor) = state.processor.as_mut()
-        {
-            processor.reset();
-        }
-        if std::mem::take(&mut state.reset_notes) {
-            self.ended_notes.clear();
-            self.engine.reset_notes(&mut self.ended_notes);
-            report_ended(&self.ended_notes, context);
-        }
-
         // Read off the engine rather than off the compiler, so the DAW is told
         // about a program the audio is already coming out of: a sub-plugin that
         // turns its lookahead on is recompiled around on the main thread, and
@@ -405,7 +394,11 @@ impl Wrapper {
         // while a key is down is asked for *now*; a note arriving in this same
         // block is later than the request and is heard.
         let wanted = self.shared.take_reset();
-        let notes_off = all_notes_off(&self.events);
+        let changed = state
+            .reset_after
+            .take_if(|previous| self.engine.publication() > *previous)
+            .is_some();
+        let notes_off = changed || all_notes_off(&self.events);
         if wanted || notes_off {
             self.ended_notes.clear();
             if wanted {
@@ -416,9 +409,12 @@ impl Wrapper {
                 self.engine.reset_notes(&mut self.ended_notes);
             }
             report_ended(&self.ended_notes, context);
-            if let Some(processor) = state.processor.as_mut() {
-                processor.reset();
-            }
+        }
+        let reset_processors = std::mem::take(&mut self.reset_processors);
+        if (reset_processors || wanted || notes_off)
+            && let Some(processor) = state.processor.as_mut()
+        {
+            processor.reset();
         }
 
         // Nothing loaded is not the same as nothing to do: a patch can be a

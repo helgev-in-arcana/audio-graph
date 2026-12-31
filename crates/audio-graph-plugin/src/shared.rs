@@ -35,6 +35,7 @@ mod replacement;
 pub(crate) use recovery::ExportStamp;
 use std::array;
 use std::cell::{RefCell, RefMut};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -48,7 +49,7 @@ use crate::state::{PluginRecord, PluginReference, SavedBinding, Settings, base64
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPublisher, compile};
-use audio_graph_engine::{NodeKind, PluginPorts};
+use audio_graph_engine::{Endpoint, NodeKind, PluginPorts, PortType};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
 use subhost_adapter::{
@@ -110,6 +111,8 @@ pub struct MainState {
     /// on the audio side of the wrapper, and this is needed on the main thread
     /// every time something is re-activated.
     pub instance_io: Vec<InstanceIo>,
+    note_links: NoteLinks,
+    last_publication: u64,
     /// Which sub-plugin parameter each graph-driven lane drives. Read at
     /// activate, like the slot bindings, so a new socket only reaches audio
     /// after a restart.
@@ -117,6 +120,52 @@ pub struct MainState {
     /// The running processors can still use the previous bindings while the canvas has a cycle.
     bound_slots: [Option<ResolvedTarget>; SLOT_COUNT],
     rebind_required: bool,
+}
+
+type NoteLinks = HashSet<(Endpoint, Endpoint)>;
+
+// A generator can keep its output connected while losing the input that
+// would have carried a held key's release. Follow note wires back from the
+// children, ignoring unrelated branches and the order of rows on the canvas.
+fn child_note_links(graph: &Graph, instances: &[(NodeId, u32)], program: &Program) -> NoteLinks {
+    let mut pending = Vec::new();
+    for io in program
+        .instances()
+        .iter()
+        .filter(|io| !io.note_inputs.is_empty())
+    {
+        let Some(&(id, _)) = instances.iter().find(|(_, index)| *index == io.instance) else {
+            continue;
+        };
+        let Some(node) = graph.node(id) else { continue };
+        let NodeKind::Plugin(child) = &node.kind else {
+            continue;
+        };
+        let ports = node.kind.input_ports();
+        for (socket, bus) in child.ports.note_sockets() {
+            if io.note_inputs.contains(&bus) {
+                pending.push(Endpoint::new(id, ports[socket as usize].key));
+            }
+        }
+    }
+
+    let mut links = HashSet::new();
+    while let Some(to) = pending.pop() {
+        if let Some(from) = graph.source_of(to.node, to.port)
+            && links.insert((from, to))
+            && let Some(source) = graph.node(from.node)
+        {
+            pending.extend(
+                source
+                    .kind
+                    .input_ports()
+                    .into_iter()
+                    .filter(|p| p.ty == PortType::Note)
+                    .map(|p| Endpoint::new(source.id, p.key)),
+            );
+        }
+    }
+    links
 }
 
 impl MainState {
@@ -198,7 +247,7 @@ pub struct AudioState {
     pub(crate) document: u64,
     /// Missing or failed hosted processors are represented by silence through NoInstances.
     pub(crate) processor: Option<SubHostProcessors>,
-    pub(crate) reset_notes: bool,
+    pub(crate) reset_after: Option<u64>,
     /// The parameter resolution `processor` was sized for, and so the one the
     /// audio thread runs at: installed with it, so the two cannot disagree
     /// for the block in between. See [`SubHost::set_resolution`].
@@ -328,6 +377,8 @@ impl Shared {
                 children: Children::default(),
                 config: None,
                 instance_io: Vec::new(),
+                note_links: HashSet::new(),
+                last_publication: 0,
                 graph_params: Vec::new(),
                 bound_slots: [None; SLOT_COUNT],
                 rebind_required: false,
@@ -337,7 +388,7 @@ impl Shared {
             audio: Mutex::new(AudioState {
                 document: 0,
                 processor: None,
-                reset_notes: false,
+                reset_after: None,
                 resolution: DEFAULT_RESOLUTION,
                 required_publication: 0,
                 ready: true,
@@ -931,26 +982,28 @@ impl Shared {
         self.main().config = None;
     }
 
-    fn compile_graph(graph: &Graph, children: &Children) -> Result<Program, String> {
+    fn compile_graph(graph: &Graph, children: &Children) -> Result<(Program, NoteLinks), String> {
         let instances: Vec<_> = children
             .iter()
             .map(|(node, source)| (node, source.index))
             .collect();
-        compile(
+        let program = compile(
             graph,
             audio_graph_engine::CompileEnv {
                 slot_count: SLOT_COUNT,
                 instances: &instances,
             },
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let links = child_note_links(graph, &instances, &program);
+        Ok((program, links))
     }
 
-    fn compile_program(&self) -> Result<Program, String> {
+    fn compile_program(&self) -> Result<(Program, NoteLinks), String> {
         let (epoch, graph) = {
             let patch = self.patch();
             let Some(document) = patch.content.editable() else {
-                return Ok(Program::empty());
+                return Ok((Program::empty(), NoteLinks::new()));
             };
             (patch.document, document.graph().clone())
         };
@@ -969,18 +1022,26 @@ impl Shared {
 
     /// Hands `program` to the audio thread, and tells the editor which of its
     /// registers is which socket.
-    fn hand_over(&self, program: audio_graph_engine::Program) -> u64 {
+    fn hand_over(&self, program: Program, links: NoteLinks) -> u64 {
+        // The old plan can keep playing during preparation. Only the first
+        // block that adopts a newer plan can lose a release path.
+        let mut main = self.main();
+        if !main.note_links.is_subset(&links) {
+            self.audio().reset_after = Some(main.last_publication);
+        }
+        main.note_links = links;
         self.sockets
             .publishing(self.document_generation(), program.output_registers());
         let publication = self
             .programs
             .publish(program, f64::from(self.sample_rate()));
+        main.last_publication = publication;
         self.sockets.published(publication);
         publication
     }
 
     fn publish(&self, force_rebind: bool) -> Result<(), String> {
-        let mut program = self.compile_program()?;
+        let (mut program, mut links) = self.compile_program()?;
         // A new resolution rebuilds too: the processors' event buffers are
         // sized for the one they were activated at, so changing it is a
         // reactivation — which cuts what the sub-plugins are sounding, and is
@@ -997,7 +1058,7 @@ impl Shared {
         };
         if !rebuild {
             self.latency.store(program.latency(), Ordering::Relaxed);
-            self.hand_over(program);
+            self.hand_over(program, links);
             return Ok(());
         }
 
@@ -1006,13 +1067,13 @@ impl Shared {
         self.suspend();
         let activated = self.activate_processors(&program, resolution);
         if self.refresh_latencies() {
-            program = self.compile_program()?;
+            (program, links) = self.compile_program()?;
         }
         let (processor, result) = match activated {
             Ok(processor) => (processor, Ok(())),
             Err(error) => (None, Err(error)),
         };
-        self.install_program(program, resolution, processor);
+        self.install_program(program, links, resolution, processor);
         if let Err(error) = &result {
             self.main().rebind_required = true;
             self.report_error(self.document_generation(), ErrorSource::Graph, error);
@@ -1039,6 +1100,7 @@ impl Shared {
     fn install_program(
         &self,
         program: Program,
+        links: NoteLinks,
         resolution: u32,
         processor: Option<SubHostProcessors>,
     ) {
@@ -1050,11 +1112,11 @@ impl Shared {
             state.rebind_required = false;
         }
         self.latency.store(program.latency(), Ordering::Relaxed);
-        let publication = self.hand_over(program);
+        let publication = self.hand_over(program, links);
         *self.audio() = AudioState {
             document: self.document_generation(),
             processor,
-            reset_notes: true,
+            reset_after: Some(0),
             resolution,
             required_publication: publication,
             ready: true,
@@ -1905,7 +1967,7 @@ mod tests {
         shared.suspend();
         shared
             .programs
-            .publish(shared.compile_program().unwrap(), 48_000.0);
+            .publish(shared.compile_program().unwrap().0, 48_000.0);
         assert!(shared.begin_block(&mut engine).is_none());
         assert_eq!(engine.publication(), previous);
         shared.rebind().unwrap();
