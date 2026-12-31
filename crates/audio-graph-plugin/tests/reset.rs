@@ -306,6 +306,73 @@ fn playing_with_notes(name: &str) -> Wrapper {
     wrapper
 }
 
+/// Separate completions for two copies of each voice fit in one block and release each DAW ID once.
+#[test]
+fn a_chord_can_finish_on_two_child_inputs_at_once() {
+    use audio_graph_engine::PortKey;
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing_with_notes("chord.two-notes");
+    let child = wrapper.shared().child_instances()[0].0;
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+            let node = graph.node_mut(child).unwrap();
+            let NodeKind::Plugin(plugin) = &mut node.kind else {
+                unreachable!()
+            };
+            assert!(plugin.ports.show_note_input(1));
+            let extra = node.kind.input_ports().last().unwrap().key;
+            assert!(graph.connect(source.node, source.port, child, extra));
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    let mut daw = Daw::playing();
+    let voices = 129;
+    for id in 0..voices {
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(id),
+            channel: Channel::Number(0),
+            key: Key::Number((id % 128) as u8),
+            velocity: 1.,
+        });
+    }
+    Block::silent(FRAMES).process(&mut wrapper, &mut daw);
+    assert!(daw.outgoing.is_empty());
+    for id in 0..voices {
+        daw.incoming.push(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: VoiceID::ID(id),
+            channel: Channel::Number(0),
+            key: Key::Number((id % 128) as u8),
+            velocity: 0.,
+        });
+    }
+    Block::silent(FRAMES).process(&mut wrapper, &mut daw);
+    wrapper.tick();
+    assert!(
+        wrapper
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::Processing)
+            .is_none()
+    );
+    let mut ended: Vec<_> = daw
+        .outgoing
+        .iter()
+        .filter_map(|event| match event {
+            NoteEvent::VoiceTerminated {
+                voice_id: VoiceID::ID(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, (0..voices).collect::<Vec<_>>());
+}
+
 /// Cutting an upstream wire must release held keys even if the child still receives CCs.
 #[test]
 fn a_removed_release_path_cannot_leave_a_child_sounding() {

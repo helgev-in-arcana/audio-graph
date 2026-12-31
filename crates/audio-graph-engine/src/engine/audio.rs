@@ -25,9 +25,8 @@ impl ChildEvents {
     pub(crate) fn prepare(instances: &[subhost_adapter::InstanceIo]) -> Self {
         let wires = instances
             .iter()
-            .map(|io| io.note_inputs.as_slice())
-            .filter(|ports| *ports != [0])
-            .map(<[_]>::len)
+            .filter(|io| io.note_inputs != [0])
+            .map(|io| io.note_inputs.len())
             .max()
             .unwrap_or(0);
         Self {

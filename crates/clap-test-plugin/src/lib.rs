@@ -294,6 +294,7 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 /// Counts `init`/`deinit` invocations to verify balanced lifecycle initialization.
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
 static MIDI_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
+static SECOND_NATIVE_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
 static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -320,6 +321,7 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
         u32::MAX
     };
     MIDI_PORT.store(midi_port, Ordering::Release);
+    SECOND_NATIVE_INPUT.store(name.ends_with(b".two-notes.clap"), Ordering::Release);
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
     SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
@@ -710,7 +712,10 @@ unsafe fn apply_events(
             }
             CLAP_EVENT_NOTE_ON => {
                 let e = unsafe { *header.cast::<clap_event_note>() };
-                if e.port_index != 0 || MIDI_PORT.load(Ordering::Acquire) == 0 {
+                if (e.port_index != 0
+                    && !(e.port_index == 1 && SECOND_NATIVE_INPUT.load(Ordering::Acquire)))
+                    || MIDI_PORT.load(Ordering::Acquire) == 0
+                {
                     continue;
                 }
                 if let Some(slot) = usize::try_from(e.key)
@@ -1362,7 +1367,9 @@ static EXT_NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
 
 unsafe extern "C" fn note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
     if is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active) {
-        1 + u32::from(MIDI_PORT.load(Ordering::Acquire) == 1)
+        1 + u32::from(
+            MIDI_PORT.load(Ordering::Acquire) == 1 || SECOND_NATIVE_INPUT.load(Ordering::Acquire),
+        )
     } else {
         0
     }
@@ -1388,11 +1395,11 @@ unsafe extern "C" fn note_ports_get(
         write_chars(&mut out.name, "MIDI");
         return true;
     }
-    if index != 0 {
+    if index != 0 && !(index == 1 && SECOND_NATIVE_INPUT.load(Ordering::Acquire)) {
         return false;
     }
     *out = clap_note_port_info {
-        id: 0,
+        id: index,
         supported_dialects: CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI,
         preferred_dialect: CLAP_NOTE_DIALECT_CLAP,
         name: [0; CLAP_NAME_SIZE],

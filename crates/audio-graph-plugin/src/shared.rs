@@ -53,7 +53,8 @@ use audio_graph_engine::{Endpoint, NodeKind, PluginPorts, PortType};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
 use subhost_adapter::{
-    DEFAULT_RESOLUTION, InstanceIo, ParamTarget, ResolvedTarget, SubHost, SubHostProcessors,
+    DEFAULT_RESOLUTION, InstanceEventSink, InstanceIo, ParamTarget, ResolvedTarget, SubHost,
+    SubHostProcessors,
 };
 
 use crate::params::WrapperParams;
@@ -247,6 +248,7 @@ pub struct AudioState {
     pub(crate) document: u64,
     /// Missing or failed hosted processors are represented by silence through NoInstances.
     pub(crate) processor: Option<SubHostProcessors>,
+    pub(crate) out_events: InstanceEventSink,
     pub(crate) reset_after: Option<u64>,
     /// The parameter resolution `processor` was sized for, and so the one the
     /// audio thread runs at: installed with it, so the two cannot disagree
@@ -388,6 +390,7 @@ impl Shared {
             audio: Mutex::new(AudioState {
                 document: 0,
                 processor: None,
+                out_events: InstanceEventSink::new(),
                 reset_after: None,
                 resolution: DEFAULT_RESOLUTION,
                 required_publication: 0,
@@ -1112,10 +1115,23 @@ impl Shared {
             state.rebind_required = false;
         }
         self.latency.store(program.latency(), Ordering::Relaxed);
+        // A shared note may produce a separate completion on every wired
+        // input. Reserve a full native output batch only for multi-port plans.
+        let capacity = if program
+            .instances()
+            .iter()
+            .any(|io| io.note_inputs.len() > 1)
+        {
+            2048
+        } else {
+            audio_graph_engine::MAX_LIVE_NOTES
+        };
+        let out_events = InstanceEventSink::with_capacity(capacity);
         let publication = self.hand_over(program, links);
         *self.audio() = AudioState {
             document: self.document_generation(),
             processor,
+            out_events,
             reset_after: Some(0),
             resolution,
             required_publication: publication,
