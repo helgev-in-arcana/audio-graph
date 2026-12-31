@@ -978,11 +978,6 @@ impl Node for Plugin {
         changed
     }
 
-    /// Why the node is drawn with sockets it cannot currently use.
-    ///
-    /// All that is left in the body: the name moved to the title, the GUI button
-    /// to the title bar, and every parameter to the row of the socket it
-    /// drives.
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, cx: &mut NodeUi<'_>) -> bool {
         let loaded = cx
@@ -994,8 +989,9 @@ impl Node for Plugin {
                 "the plugin could not be found, or is still loading. Its links and \
                  parameter sockets are preserved.",
             );
+            return false;
         }
-        false
+        self.ports.add_note_control(ui)
     }
 
     /// Which parameter a parameter socket drives.
@@ -1183,9 +1179,62 @@ impl Node for Plugin {
 }
 
 #[cfg(feature = "ui")]
+impl PluginPorts {
+    fn add_note_control(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.can_add_input() || self.unselected_notes().next().is_none() {
+            return false;
+        }
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("add-note-input")
+            .selected_text("+ notes")
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (bus, _) in self.unselected_notes() {
+                    if ui
+                        .selectable_label(false, format!("notes {}", bus + 1))
+                        .clicked()
+                    {
+                        picked = Some(bus);
+                    }
+                }
+            });
+        picked.is_some_and(|bus| self.show_note_input(bus))
+    }
+}
+
+#[cfg(feature = "ui")]
 impl Plugin {
     /// The plugin list supplies the identity and file needed to create this node.
     pub(crate) fn catalogue_defaults() -> Vec<(&'static str, Plugin)> {
         Vec::new()
+    }
+}
+
+#[cfg(all(test, feature = "ui"))]
+mod tests {
+    use super::*;
+
+    /// The extra input picker occupies space only when at least one more bus can be exposed.
+    #[test]
+    fn note_picker_needs_an_available_choice() {
+        let check = |ports: &mut PluginPorts, visible| {
+            egui::__run_test_ui(|ui| {
+                let before = ui.next_widget_position();
+                assert!(!ports.add_note_control(ui));
+                assert_eq!(ui.next_widget_position() != before, visible);
+            });
+        };
+        let mut ports = PluginPorts::new(&[], &[2], true, 0).unwrap();
+        check(&mut ports, false);
+        ports.note_candidates.push((2, None));
+        check(&mut ports, true);
+        assert!(ports.show_note_input(2));
+        check(&mut ports, false);
+        let mut node = Plugin { ports };
+        let inputs = node.input_ports();
+        assert_eq!(inputs[0].remove, crate::Remove::None);
+        assert_eq!(inputs[1].remove, crate::Remove::Offered);
+        assert_eq!(node.remove_input(1), 1);
+        check(&mut node.ports, true);
     }
 }
