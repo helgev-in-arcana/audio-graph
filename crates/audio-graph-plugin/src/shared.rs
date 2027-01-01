@@ -281,8 +281,17 @@ impl AudioState {
                 .as_mut()
                 .and_then(|p| p.get_mut(r.instance as usize))
             {
-                complete &= engine
-                    .release_note_input(r.instance, r.port, |event| child.queue_release(event));
+                let port = r.port as i16;
+                complete &= if child.reports_note_end(port) {
+                    // Keep the ID reserved until the child actually reports NOTE_END.
+                    child.queue_release(plugin_host::NoteEvent::Choke {
+                        port,
+                        sample_offset: 0,
+                    })
+                } else {
+                    engine
+                        .release_note_input(r.instance, r.port, |event| child.queue_release(event))
+                };
             }
             false
         });

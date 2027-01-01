@@ -786,14 +786,12 @@ pub struct SubHostProcessor {
 }
 
 impl SubHostProcessor {
+    pub fn reports_note_end(&self, port: i16) -> bool {
+        self.note_end_ports.contains(&port)
+    }
+
     /// Prefix the next chunk with a release, before a key can be struck again.
-    /// CLAP's native choke also stops voices waiting for NOTE_END after release.
     pub fn queue_release(&mut self, event: plugin_host::NoteEvent) -> bool {
-        if let plugin_host::NoteEvent::NoteOff { port, .. } = event
-            && self.note_end_ports.contains(&port)
-        {
-            return true;
-        }
         push(&mut self.scratch, Event::Note(event))
     }
 
@@ -1044,7 +1042,7 @@ impl crate::instances::AudioInstances for BoundInstances<'_> {
             .entries
             .get(instance as usize)
             .and_then(Option::as_ref)
-            .is_some_and(|processor| processor.note_end_ports.contains(&port))
+            .is_some_and(|processor| processor.reports_note_end(port))
     }
 
     fn process(

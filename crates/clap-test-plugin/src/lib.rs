@@ -206,7 +206,8 @@ pub(crate) struct Instance {
     params: Params,
     /// Notes currently held, by key. Bounded by the array, which is all a
     /// fixture needs.
-    held: [[bool; 128]; 2],
+    held: [[Option<(i16, i32)>; 128]; 2],
+    choked: Vec<clap_event_note>,
     /// Kept so the fixture can call back, which is the only way to exercise
     /// the host's side of `request_restart` and the rescan notifications.
     host: *const clap_host_ptr,
@@ -407,7 +408,8 @@ unsafe extern "C" fn factory_create(
             },
             ..Params::default()
         },
-        held: [[false; 128]; 2],
+        held: [[None; 128]; 2],
+        choked: Vec::with_capacity(256),
         host,
         active: false,
         processing: false,
@@ -481,7 +483,8 @@ unsafe extern "C" fn plugin_activate(
 unsafe extern "C" fn plugin_deactivate(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
         instance.active = false;
-        instance.held.fill([false; 128]);
+        instance.held.fill([None; 128]);
+        instance.choked.clear();
         if instance.pending_metadata {
             instance.pending_metadata = false;
             instance.wide_metadata = !instance.wide_metadata;
@@ -508,7 +511,8 @@ unsafe extern "C" fn plugin_stop_processing(plugin: *const clap_plugin) {
 
 unsafe extern "C" fn plugin_reset(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
-        instance.held = [[false; 128]; 2];
+        instance.held = [[None; 128]; 2];
+        instance.choked.clear();
     }
 }
 
@@ -540,6 +544,14 @@ unsafe extern "C" fn plugin_process(
 
     // Events first, at offset 0 only: a fixture that honoured sample offsets
     // would be testing its own scheduler rather than the host's translation.
+    // End choked voices one block later to distinguish the request from its acknowledgement.
+    if !data.out_events.is_null()
+        && let Some(push) = unsafe { (*data.out_events).try_push }
+    {
+        for note in instance.choked.drain(..) {
+            unsafe { push(data.out_events, &note.header) };
+        }
+    }
     unsafe { apply_events(instance, data.in_events, data.out_events) };
     let report_transport = instance.params.ask == ask::REPORT_TRANSPORT;
     if report_transport {
@@ -593,7 +605,7 @@ unsafe extern "C" fn plugin_process(
     }
 
     let frames = data.frames_count as usize;
-    let note_sum = instance.held.iter().flatten().filter(|&&on| on).count() as f32 * NOTE_LEVEL;
+    let note_sum = instance.held.iter().flatten().flatten().count() as f32 * NOTE_LEVEL;
     let gain = instance.params.gain as f32;
     let offset = instance.params.offset as f32;
 
@@ -708,8 +720,8 @@ unsafe fn apply_events(
                         .and_then(|keys| keys.get_mut(usize::from(key)))
                 {
                     match status & 0xf0 {
-                        0x90 => *held = velocity != 0,
-                        0x80 => *held = false,
+                        0x90 => *held = (velocity != 0).then_some((i16::from(status & 15), -1)),
+                        0x80 => *held = None,
                         _ => {}
                     }
                 }
@@ -726,13 +738,25 @@ unsafe fn apply_events(
                     .ok()
                     .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
-                    *slot = true;
+                    *slot = Some((e.channel, e.note_id));
                 }
             }
             CLAP_EVENT_NOTE_CHOKE => {
                 let e = unsafe { *header.cast::<clap_event_note>() };
                 if let Some(keys) = instance.held.get_mut(e.port_index as usize) {
-                    keys.fill(false);
+                    for (key, held) in keys.iter_mut().enumerate() {
+                        if let Some((channel, note_id)) = held.take()
+                            && instance.choked.len() < instance.choked.capacity()
+                        {
+                            let mut end = e;
+                            end.header.type_ = clap_sys::events::CLAP_EVENT_NOTE_END;
+                            end.header.time = 0;
+                            end.channel = channel;
+                            end.key = key as i16;
+                            end.note_id = note_id;
+                            instance.choked.push(end);
+                        }
+                    }
                 }
             }
             CLAP_EVENT_NOTE_OFF => {
@@ -741,7 +765,7 @@ unsafe fn apply_events(
                     .ok()
                     .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
-                    *slot = false;
+                    *slot = None;
                 }
                 if !output.is_null()
                     && let Some(push) = unsafe { (*output).try_push }

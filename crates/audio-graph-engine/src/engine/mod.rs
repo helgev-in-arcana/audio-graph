@@ -623,7 +623,7 @@ impl Engine {
         }
     }
 
-    /// Queue releases before the first block of a rewired child input.
+    /// Queue releases for a rewired input that lacks native voice completion.
     /// A full queue requires the same recovery as an overflowing event batch.
     pub fn release_note_input(
         &mut self,

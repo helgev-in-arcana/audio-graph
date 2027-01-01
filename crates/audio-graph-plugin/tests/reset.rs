@@ -569,6 +569,15 @@ fn a_removed_release_path_cannot_leave_a_child_sounding() {
     wrapper.shared().publish_graph();
     block.fill(0.).process(&mut wrapper, &mut daw);
     assert_eq!(block.peak(), 0.);
+    assert!(daw.outgoing.is_empty(), "choke is not a voice completion");
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert!(matches!(
+        daw.outgoing.as_slice(),
+        [nice_plug::prelude::NoteEvent::VoiceTerminated {
+            voice_id: VoiceID::ID(1),
+            ..
+        }]
+    ));
 }
 
 /// The DAW's reset reaches the sub-plugin: a note it was holding is gone in the next block.
