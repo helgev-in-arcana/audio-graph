@@ -55,12 +55,11 @@ impl Engine {
         // then append that row, after all the parameters have seen it.
         let row = ctx.row as usize;
         if !stage.notes.is_empty() {
-            let mut ranges = [const { 0..0 }; MAX_NOTE_BUFS];
             // Earlier stages may have filled the entire block. This stage's
             // own writers publish their ranges as they append each stream.
             for op in &program.note_ops[..stage.notes.start as usize] {
                 let buf = op.output();
-                ranges[buf as usize] = self.note_range(buf, row, row + 1);
+                self.notes.bufs[buf as usize].row = self.note_range(buf, row, row + 1);
             }
             self.notes.run_notes_step(
                 &program,
@@ -69,16 +68,12 @@ impl Engine {
                 ctx.offset,
                 ctx.frames,
                 slots,
-                &mut ranges,
+                self.note_marks
+                    .get_mut(row)
+                    .unwrap_or(&mut [0; MAX_NOTE_BUFS]),
                 (ctx.sample_rate, ctx.tempo_bpm),
                 &mut self.ledger,
             );
-            if let Some(marks) = self.note_marks.get_mut(row) {
-                for op in &program.note_ops[stage.notes.range()] {
-                    let buf = op.output() as usize;
-                    marks[buf] = ranges[buf].start as u32;
-                }
-            }
         }
         self.note_rows = self.note_rows.max(row + 1);
 

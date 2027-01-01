@@ -111,6 +111,7 @@ pub(super) struct NoteBuf {
     /// parameter half walks the rows, plus the last row of the block
     /// before it. See [`NoteState`] and [`Engine::note_marks`].
     pub(super) events: Vec<Event>,
+    pub(super) row: std::ops::Range<usize>,
     pub(super) keys: Keys,
     initial: Keys,
     reader: Keys,
@@ -136,11 +137,16 @@ impl NoteBuf {
     pub(super) fn new() -> NoteBuf {
         NoteBuf {
             events: Vec::with_capacity(NOTE_BUF_CAPACITY),
+            row: 0..0,
             keys: Keys::SILENT,
             initial: Keys::SILENT,
             reader: Keys::SILENT,
             reader_row: 0,
         }
+    }
+
+    fn row_events(&self) -> &[Event] {
+        &self.events[self.row.clone()]
     }
 
     pub(super) fn begin_block(&mut self) {
@@ -304,7 +310,7 @@ impl NoteState {
         start: u32,
         frames: u32,
         lanes: &[f64],
-        ranges: &mut [std::ops::Range<usize>; MAX_NOTE_BUFS],
+        marks: &mut [u32; MAX_NOTE_BUFS],
         (sample_rate, tempo_bpm): (f64, f64),
         ledger: &mut NoteLedger,
     ) {
@@ -312,6 +318,7 @@ impl NoteState {
         for op in &program.note_ops[stage.notes.range()] {
             let output = op.output();
             let start_at = self.bufs[output as usize].events.len();
+            marks[output as usize] = start_at as u32;
             match *op {
                 NoteOp::Input { out, bus } => {
                     // One note bus so far. A second would be a second DAW note
@@ -372,7 +379,7 @@ impl NoteState {
                     }
                     if let Some(a) = a {
                         let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
-                        for &passed in &source.events[ranges[a as usize].clone()] {
+                        for &passed in source.row_events() {
                             NoteState::push(&mut dest.events, &mut self.dropped, passed);
                         }
                     }
@@ -392,15 +399,14 @@ impl NoteState {
                     let shut = gate
                         .is_some_and(|lane| !lanes.get(lane as usize).is_some_and(|&v| v >= 0.5));
                     let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
-                    let (source, dest) = (&source.events, &mut dest.events);
-                    for &event in &source[ranges[a as usize].clone()] {
+                    for &event in source.row_events() {
                         if shut && matches!(event, Event::Note(NoteEvent::NoteOn { .. })) {
                             continue;
                         }
                         if !passes(&event, mute, channels, controllers) {
                             continue;
                         }
-                        NoteState::push(dest, &mut self.dropped, event);
+                        NoteState::push(&mut dest.events, &mut self.dropped, event);
                     }
                 }
                 NoteOp::Custom { a, out, index } => {
@@ -409,7 +415,6 @@ impl NoteState {
                         &mut self.bufs,
                         &mut self.dropped,
                         (a, out),
-                        ranges[a as usize].clone(),
                         &row,
                         ledger,
                     );
@@ -428,7 +433,7 @@ impl NoteState {
                     line.run_notes(
                         &spec,
                         mute,
-                        &source.events[ranges[a as usize].clone()],
+                        source.row_events(),
                         &mut dest.events,
                         &mut self.dropped,
                         (start, frames),
@@ -440,7 +445,7 @@ impl NoteState {
                     let count = usize::from(count).min(MAX_MERGE_INPUTS);
                     let mut next = [const { 0..0 }; MAX_MERGE_INPUTS];
                     for (slot, &input) in next.iter_mut().zip(&inputs[..count]) {
-                        *slot = ranges[input as usize].clone();
+                        *slot = self.bufs[input as usize].row.clone();
                     }
                     // Which input each event this row added came from,
                     // so a duplicate is judged against the other inputs only.
@@ -483,8 +488,8 @@ impl NoteState {
                     }
                 }
             }
-            ranges[output as usize] = start_at..self.bufs[output as usize].events.len();
             let buf = &mut self.bufs[output as usize];
+            buf.row = start_at..buf.events.len();
             buf.keys.advance(&buf.events[start_at..]);
         }
     }
@@ -496,13 +501,12 @@ fn run_custom(
     bufs: &mut [NoteBuf],
     dropped: &mut u64,
     (a, out): (u16, u16),
-    range: std::ops::Range<usize>,
     row: &NoteRow<'_>,
     ledger: &mut NoteLedger,
 ) {
     let (source, dest) = index_two(bufs, a as usize, out as usize);
     entry.processor.eval(&mut NoteEvalContext::new(
-        &source.events[range],
+        source.row_events(),
         NoteWriter::new(&mut dest.events, dropped),
         NoteOwnership::new(ledger),
         &entry.parameters,
