@@ -1692,7 +1692,29 @@ impl NoteInputs {
     }
 
     fn push(&self, note: NoteEvent, events: &mut InputEvents) -> std::result::Result<(), ()> {
-        if note.port() == -1 {
+        if let NoteEvent::Choke {
+            port,
+            sample_offset,
+        } = note
+        {
+            let Some(dialect) = self.dialects.get(port as usize) else {
+                return Ok(());
+            };
+            if dialect.contains(NoteDialects::CLAP) {
+                events.push(&Event::Note(note));
+            } else if dialect.contains(NoteDialects::MIDI) {
+                // Release sustain and sostenuto before the channel-mode messages.
+                for channel in 0..16 {
+                    for cc in [64, 66, 123, 120] {
+                        events.push(&Event::Note(NoteEvent::Midi {
+                            port,
+                            data: [0xb0 | channel, cc, 0],
+                            sample_offset,
+                        }));
+                    }
+                }
+            }
+        } else if note.port() == -1 {
             if self.midi_only && matches!(note, NoteEvent::NoteOff { .. }) {
                 return Err(());
             }

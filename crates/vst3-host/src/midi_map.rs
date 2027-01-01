@@ -30,11 +30,12 @@ pub struct MidiMap {
 struct MidiBus {
     channels: u16,
     entries: Vec<Option<u32>>,
+    pedals: Vec<u32>,
 }
 
 impl MidiMap {
     pub fn build(mapping: Option<&ComPtr<IMidiMapping>>, widths: &[u16]) -> MidiMap {
-        let buses = widths
+        let mut buses: Vec<_> = widths
             .iter()
             .enumerate()
             .map(|(index, &channels)| {
@@ -57,9 +58,23 @@ impl MidiMap {
                         entries.push((result == vst3::Steinberg::kResultOk).then_some(id));
                     }
                 }
-                MidiBus { channels, entries }
+                // MIDI controllers 64 and 66 are sustain and sostenuto.
+                let mut pedals = Vec::new();
+                for channel in entries.as_chunks::<COUNT>().0 {
+                    pedals.extend([channel[64], channel[66]].into_iter().flatten());
+                }
+                pedals.sort_unstable();
+                pedals.dedup();
+                MidiBus {
+                    channels,
+                    entries,
+                    pedals,
+                }
             })
             .collect();
+        if buses.len() > 1 {
+            Self::exclude_shared_pedals(&mut buses);
+        }
         MidiMap { buses }
     }
 
@@ -92,6 +107,33 @@ impl MidiMap {
         map
     }
 
+    /// A shared parameter would lift the pedal on an unrelated input too.
+    fn exclude_shared_pedals(buses: &mut [MidiBus]) {
+        let mut owners = std::collections::HashMap::new();
+        for (index, bus) in buses.iter().enumerate() {
+            for id in &bus.pedals {
+                owners.insert(*id, index);
+            }
+        }
+        if owners.is_empty() {
+            return;
+        }
+        for (index, bus) in buses.iter().enumerate() {
+            for id in bus.entries.iter().flatten() {
+                if owners.get(id).is_some_and(|&owner| owner != index) {
+                    owners.remove(id);
+                }
+            }
+        }
+        for bus in buses {
+            bus.pedals.retain(|id| owners.contains_key(id));
+        }
+    }
+
+    pub fn pedals(&self, port: i16) -> &[u32] {
+        self.buses.get(port as usize).map_or(&[], |bus| &bus.pedals)
+    }
+
     pub fn param(&self, port: i16, channel: i16, controller: u16) -> Option<u32> {
         let channel = usize::try_from(channel).ok()?;
         if usize::from(controller) >= COUNT {
@@ -102,5 +144,30 @@ impl MidiMap {
             .get(port as usize)?
             .entries
             .get(channel * COUNT + usize::from(controller))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Releasing one bus must not move a parameter also mapped from another bus.
+    #[test]
+    fn only_exclusive_pedals_can_be_released() {
+        let mut buses = [
+            MidiBus {
+                channels: 1,
+                entries: vec![Some(8), Some(9)],
+                pedals: vec![8, 9],
+            },
+            MidiBus {
+                channels: 1,
+                entries: vec![Some(9), Some(10)],
+                pedals: vec![10],
+            },
+        ];
+        MidiMap::exclude_shared_pedals(&mut buses);
+        assert_eq!(buses[0].pedals, [8]);
+        assert_eq!(buses[1].pedals, [10]);
     }
 }

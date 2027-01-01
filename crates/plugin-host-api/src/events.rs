@@ -135,6 +135,9 @@ pub fn note_id_to_wire(id: NoteId) -> i32 {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NoteEvent {
+    /// Stop voices on one concrete input. On VST3, pair this request
+    /// with explicit note-offs because a bus has no native choke event.
+    Choke { port: i16, sample_offset: u32 },
     NoteOn {
         note_id: NoteId,
         port: i16,
@@ -347,7 +350,9 @@ impl NoteEvent {
                 ]
             }
             NoteEvent::Midi { data, .. } => data,
-            NoteEvent::NoteEnd { .. } | NoteEvent::Expression { .. } => return None,
+            NoteEvent::Choke { .. } | NoteEvent::NoteEnd { .. } | NoteEvent::Expression { .. } => {
+                return None;
+            }
         })
     }
 
@@ -366,6 +371,7 @@ impl NoteEvent {
             NoteEvent::Cc { .. }
             | NoteEvent::PitchBend { .. }
             | NoteEvent::ChannelPressure { .. }
+            | NoteEvent::Choke { .. }
             | NoteEvent::Midi { .. } => None,
         }
     }
@@ -381,6 +387,7 @@ impl NoteEvent {
             | NoteEvent::Cc { port, .. }
             | NoteEvent::PitchBend { port, .. }
             | NoteEvent::ChannelPressure { port, .. }
+            | NoteEvent::Choke { port, .. }
             | NoteEvent::Midi { port, .. } => port,
         }
     }
@@ -396,6 +403,7 @@ impl NoteEvent {
             | NoteEvent::Cc { port, .. }
             | NoteEvent::PitchBend { port, .. }
             | NoteEvent::ChannelPressure { port, .. }
+            | NoteEvent::Choke { port, .. }
             | NoteEvent::Midi { port, .. } => *port = destination,
         }
         self
@@ -412,7 +420,7 @@ impl NoteEvent {
             | NoteEvent::Cc { channel, .. }
             | NoteEvent::PitchBend { channel, .. }
             | NoteEvent::ChannelPressure { channel, .. } => Some(channel),
-            NoteEvent::Midi { .. } => None,
+            NoteEvent::Choke { .. } | NoteEvent::Midi { .. } => None,
         }
     }
 
@@ -437,6 +445,7 @@ impl NoteEvent {
             | NoteEvent::PitchBend { sample_offset, .. }
             | NoteEvent::ChannelPressure { sample_offset, .. }
             | NoteEvent::PolyPressure { sample_offset, .. }
+            | NoteEvent::Choke { sample_offset, .. }
             | NoteEvent::Midi { sample_offset, .. } => sample_offset,
         }
     }
@@ -451,6 +460,7 @@ impl NoteEvent {
         | NoteEvent::PitchBend { sample_offset, .. }
         | NoteEvent::ChannelPressure { sample_offset, .. }
         | NoteEvent::PolyPressure { sample_offset, .. }
+        | NoteEvent::Choke { sample_offset, .. }
         | NoteEvent::Midi { sample_offset, .. }) = &mut self;
         *sample_offset = offset;
         self

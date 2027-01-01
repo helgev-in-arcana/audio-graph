@@ -40,6 +40,14 @@ pub fn fill_inputs(
     for event in events {
         match event {
             ApiEvent::Param(p) => fill_param(p, map, changes),
+            ApiEvent::Note(NoteEvent::Choke {
+                port,
+                sample_offset,
+            }) => {
+                for &id in midi.pedals(*port) {
+                    changes.add_point(id, *sample_offset as i32, 0.0);
+                }
+            }
             ApiEvent::Note(n) => {
                 if let Some((controller, channel, value)) = as_controller(n) {
                     fill_controller(n, midi, controller, channel, value, changes);
@@ -195,7 +203,7 @@ fn to_vst_event(event: &NoteEvent) -> Option<VstEvent> {
             };
         }
         // NoteEnd travels plugin-to-host only; sending one would be meaningless.
-        NoteEvent::NoteEnd { .. } => return None,
+        NoteEvent::Choke { .. } | NoteEvent::NoteEnd { .. } => return None,
         // Polyphonic aftertouch is the one MIDI channel-voice message VST3
         // carries as an event; it addresses a note, so it belongs here rather
         // than on the parameter side.

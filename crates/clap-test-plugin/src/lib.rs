@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    clap_event_note, clap_event_param_value, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, clap_event_note, clap_event_param_value, clap_input_events,
+    clap_output_events,
 };
 use clap_sys::ext::audio_ports::clap_host_audio_ports;
 use clap_sys::ext::audio_ports::{
@@ -205,7 +206,7 @@ pub(crate) struct Instance {
     params: Params,
     /// Notes currently held, by key. Bounded by the array, which is all a
     /// fixture needs.
-    held: [bool; 128],
+    held: [[bool; 128]; 2],
     /// Kept so the fixture can call back, which is the only way to exercise
     /// the host's side of `request_restart` and the rescan notifications.
     host: *const clap_host_ptr,
@@ -406,7 +407,7 @@ unsafe extern "C" fn factory_create(
             },
             ..Params::default()
         },
-        held: [false; 128],
+        held: [[false; 128]; 2],
         host,
         active: false,
         processing: false,
@@ -480,7 +481,7 @@ unsafe extern "C" fn plugin_activate(
 unsafe extern "C" fn plugin_deactivate(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
         instance.active = false;
-        instance.held.fill(false);
+        instance.held.fill([false; 128]);
         if instance.pending_metadata {
             instance.pending_metadata = false;
             instance.wide_metadata = !instance.wide_metadata;
@@ -507,7 +508,7 @@ unsafe extern "C" fn plugin_stop_processing(plugin: *const clap_plugin) {
 
 unsafe extern "C" fn plugin_reset(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
-        instance.held = [false; 128];
+        instance.held = [[false; 128]; 2];
     }
 }
 
@@ -592,7 +593,7 @@ unsafe extern "C" fn plugin_process(
     }
 
     let frames = data.frames_count as usize;
-    let note_sum = instance.held.iter().filter(|&&on| on).count() as f32 * NOTE_LEVEL;
+    let note_sum = instance.held.iter().flatten().filter(|&&on| on).count() as f32 * NOTE_LEVEL;
     let gain = instance.params.gain as f32;
     let offset = instance.params.offset as f32;
 
@@ -701,7 +702,10 @@ unsafe fn apply_events(
                 let e = unsafe { *header.cast::<clap_sys::events::clap_event_midi>() };
                 let [status, key, velocity] = e.data;
                 if u32::from(e.port_index) == MIDI_PORT.load(Ordering::Acquire)
-                    && let Some(held) = instance.held.get_mut(usize::from(key))
+                    && let Some(held) = instance
+                        .held
+                        .get_mut(usize::from(e.port_index))
+                        .and_then(|keys| keys.get_mut(usize::from(key)))
                 {
                     match status & 0xf0 {
                         0x90 => *held = velocity != 0,
@@ -720,16 +724,22 @@ unsafe fn apply_events(
                 }
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
-                    .and_then(|k| instance.held.get_mut(k))
+                    .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
                     *slot = true;
+                }
+            }
+            CLAP_EVENT_NOTE_CHOKE => {
+                let e = unsafe { *header.cast::<clap_event_note>() };
+                if let Some(keys) = instance.held.get_mut(e.port_index as usize) {
+                    keys.fill(false);
                 }
             }
             CLAP_EVENT_NOTE_OFF => {
                 let mut e = unsafe { *header.cast::<clap_event_note>() };
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
-                    .and_then(|k| instance.held.get_mut(k))
+                    .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
                     *slot = false;
                 }
