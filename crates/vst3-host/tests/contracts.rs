@@ -329,12 +329,13 @@ fn releasing_an_input_respects_other_parameter_edits() {
     play(&mut plugin, &[down]);
     plugin.set_param(ParamId(0), manual).unwrap();
     assert_eq!(play(&mut plugin, &[choke]), manual);
+    plugin.set_param(ParamId(1), 2.).unwrap();
     play(&mut plugin, &[down]);
     unsafe { swap() };
     plugin.tick();
-    let before = plugin.snapshot().get(ParamId(1));
+    assert_eq!(plugin.snapshot().get(ParamId(1)), Some(2.));
     play(&mut plugin, &[choke]);
-    assert_eq!(plugin.snapshot().get(ParamId(1)), before);
+    assert_eq!(plugin.snapshot().get(ParamId(1)), Some(2.));
 }
 
 /// Native input numbers survive sparse activation, and reassignment changes only the CC destinations.
