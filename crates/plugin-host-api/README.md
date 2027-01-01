@@ -150,6 +150,8 @@ to select native inputs 1 and 3, or an empty slice for none. `routable`
 describes which inputs can be selected. Events keep their native port numbers.
 An all-port release may expand to several events, so reserve enough input
 capacity for the expanded batch. Overflow fails the block before processing.
+VST3 note-offs require a concrete channel and key. A release targeting
+an enabled bus without that address fails the block and requires a reset.
 
 Note identities remain optional. A missing `note_id` is not replaced by a key
 number, and negative port, channel, or key selectors retain their wildcard
