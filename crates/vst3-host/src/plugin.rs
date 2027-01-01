@@ -1126,14 +1126,13 @@ impl SubPluginProcessor for Vst3Processor {
             }
         }
 
-        vst_events::fill_inputs(
+        if !vst_events::fill_inputs(
             events,
             &self.param_map,
             &self.midi_map,
             &self.input_changes,
             &self.input_events,
-        );
-        if self.input_changes.overflowed() || self.input_events.overflowed() {
+        ) {
             buffers.clear_output();
             return ProcessStatus::Error;
         }

@@ -63,9 +63,11 @@ impl MidiMap {
         MidiMap { buses }
     }
 
-    pub fn accepts(&self, port: i16, channel: i16) -> bool {
+    /// A missing channel can target any active bus, even when the event
+    /// itself cannot represent a wildcard in VST3.
+    pub fn matches_input(&self, port: i16, channel: i16) -> bool {
         self.buses.get(port as usize).is_some_and(|bus| {
-            bus.channels != 0 && (channel == -1 || (channel as u16) < bus.channels)
+            bus.channels != 0 && (channel < 0 || (channel as u16) < bus.channels)
         })
     }
 

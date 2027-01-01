@@ -352,6 +352,58 @@ fn note_inputs_route_independently_of_controller_assignments() {
     assert_eq!(play(&mut processor), [0.; 4]);
 }
 
+/// A release without a VST3 address rejects the block before DSP and preserves queued edits.
+#[test]
+fn unrepresentable_note_off_preserves_main_edits() {
+    use plugin_host_api::*;
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    unsafe { next(false, 0b10) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let config = AudioConfig {
+        aux_inputs: AuxBuses::new(&[1]),
+        ..AudioConfig::default()
+    };
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[1]))
+        .unwrap();
+    let mut run = |port, channel, key| {
+        let mut output = [9.0; 4];
+        let mut buffers = AudioBuffers::new(&[0.; 6], &mut output, 3, 2, 2, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        let off = Event::Note(NoteEvent::NoteOff {
+            note_id: Some(9),
+            port,
+            channel,
+            key,
+            velocity: 0.,
+            sample_offset: 0,
+        });
+        let status = processor.process(
+            &mut buffers,
+            &[off],
+            &TimeContext::default(),
+            &mut EventSink::with_capacity(4),
+        );
+        (status, output)
+    };
+    plugin.set_param(ParamId(0), 0.5).unwrap();
+    let before = plugin.save_state().unwrap();
+    for (port, channel, key) in [(-1, -1, 60), (1, 2, -1), (1, 2, 128)] {
+        assert_eq!(run(port, channel, key), (ProcessStatus::Error, [0.; 4]));
+        assert_eq!(plugin.save_state().unwrap(), before);
+    }
+    // The inactive input cannot own a voice, so its release does not block the edit.
+    assert_eq!(run(0, -1, -1), (ProcessStatus::Continue, [0., 0., 0.5, 0.]));
+}
+
 /// Refused widths and missing buses cannot yield a processor for a different configuration.
 #[test]
 fn activation_requires_the_actual_requested_bus_layout() {
