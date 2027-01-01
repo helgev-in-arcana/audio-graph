@@ -1217,6 +1217,76 @@ fn a_parameter_reaches_the_plugin_as_a_controller() {
     ));
 }
 
+/// Audio-driven CCs must interleave with earlier-stage notes exactly once at their original offsets.
+#[test]
+fn audio_driven_cc_preserves_notes_across_stages() {
+    let mut graph = Graph::new();
+    let input = stereo_in(&mut graph);
+    let follower = graph.add(
+        NodeKind::EnvelopeFollower(EnvelopeFollower {
+            detect: Detect::Peak,
+            attack: 0.0,
+            release: 0.0,
+        }),
+        [0.0; 2],
+    );
+    let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+    let pedal = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0; 2]);
+    let direct = note_plugin(&mut graph);
+    let synth = note_plugin(&mut graph);
+    let mix = graph.add(NodeKind::Mix(Mix::new(2, vec![0.0; 2])), [0.0; 2]);
+    let out = stereo_out(&mut graph);
+    graph.connect_at(input, 0, follower, 0);
+    graph.connect_at(follower, 0, pedal, 0);
+    graph.connect_at(notes, 0, pedal, 1);
+    graph.connect_at(pedal, 0, synth, 0);
+    graph.connect_at(notes, 0, direct, 0);
+    graph.connect_at(direct, 0, mix, 0);
+    graph.connect_at(synth, 0, mix, 2);
+    graph.connect_at(mix, 0, out, 0);
+
+    let mut engine = Engine::new();
+    engine.prepare(64, &[2]);
+    load(&mut engine, &graph);
+    let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
+    let mut schedule = SlotSchedule::new(width, 64, 32).unwrap();
+    let mut audio = [0.0; 128];
+    audio[32..64].fill(1.0);
+    let mut heard = Heard::default();
+    assert!(engine.run_block(
+        &mut schedule,
+        &[],
+        &[note_on(60, 7), note_off(60, 43)],
+        64,
+        Granularity {
+            resolution: 32,
+            quantum: 32
+        },
+        RATE,
+        120.0,
+        &audio,
+        &mut [0.0; 128],
+        &mut heard,
+    ));
+    assert_eq!(engine.notes_dropped(), 0);
+    let direct = &heard.0[&0];
+    assert_eq!(direct.len(), 2);
+    assert_eq!(
+        [direct[0].sample_offset(), direct[1].sample_offset()],
+        [7, 43]
+    );
+    let cc = |sample_offset, value| {
+        Event::Note(NoteEvent::Cc {
+            port: 0,
+            channel: 0,
+            cc: 64,
+            value,
+            sample_offset,
+        })
+    };
+    assert_eq!(heard.0[&1], [cc(0, 0.0), direct[0], cc(32, 1.0), direct[1]]);
+}
+
 /// An unchanged controller is not an event. Re-sending it every sub-block
 /// would fill a plugin's parameter queue with nothing and retrigger the
 /// smoothing on plugins that ramp towards each incoming point.
