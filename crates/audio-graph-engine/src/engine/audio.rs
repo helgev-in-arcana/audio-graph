@@ -147,53 +147,19 @@ impl Engine {
         self.program = Some(program);
     }
 
-    /// Where the events of samples `window` sit in note buffer `buf`, given
-    /// that they lie in rows `first..end`.
-    ///
-    /// The buffer holds the whole block, so this is how the audio half asks
-    /// for its own chunk's events without the note half having to run again.
-    /// A row past what the parameter half has filled reads to the end, which
-    /// is what makes the last chunk right whether or not the block divides
-    /// evenly by the resolution.
-    ///
-    /// The rows find the stretch; the window trims it. A row coarser than the
-    /// chunk holds events on both sides of it, and an instance is owed exactly
-    /// what falls inside its own call.
+    /// A parameter row can span several audio chunks, so trim to this call.
     fn note_slice(
         &self,
         buf: u16,
         (first, end): (usize, usize),
         window: std::ops::Range<usize>,
     ) -> std::ops::Range<usize> {
-        let len = self
-            .notes
-            .bufs
-            .get(buf as usize)
-            .map_or(0, |buf| buf.events.len());
-        let mark = |row: usize| {
-            self.note_marks
-                .get(row)
-                .and_then(|marks| marks.get(buf as usize))
-                .map_or(len, |&at| (at as usize).min(len))
+        let range = self.note_range(buf, first, end);
+        let Some(source) = self.notes.bufs.get(buf as usize) else {
+            return range;
         };
-        // Not zero for row 0: what sits before it is the carry-over from the
-        // previous block, which the parameter half reads and the plugins have
-        // already been handed.
-        let from = mark(first);
-        let to = if end >= self.note_rows {
-            len
-        } else {
-            mark(end)
-        }
-        .max(from);
-        let Some(events) = self
-            .notes
-            .bufs
-            .get(buf as usize)
-            .map(|b| &b.events[from..to])
-        else {
-            return from..to;
-        };
+        let from = range.start;
+        let events = &source.events[range];
         let before = |at: usize| move |e: &Event| (e.sample_offset() as usize) < at;
         from + events.partition_point(before(window.start))
             ..from + events.partition_point(before(window.end))

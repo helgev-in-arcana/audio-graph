@@ -5,6 +5,35 @@ use super::tremolo::TremoloLine;
 use super::*;
 use crate::ir::{CustomNote, NoteOwnership};
 
+impl Engine {
+    /// Row zero starts after the previous block's tail. The end of the
+    /// last completed row is the buffer's current length.
+    pub(super) fn note_range(&self, buf: u16, first: usize, end: usize) -> std::ops::Range<usize> {
+        let len = self
+            .notes
+            .bufs
+            .get(buf as usize)
+            .map_or(0, |buf| buf.events.len());
+        let mark = |row: usize| {
+            self.note_marks
+                .get(row)
+                .and_then(|marks| marks.get(buf as usize))
+                .map_or(len, |&at| (at as usize).min(len))
+        };
+        // Not zero for row 0: what sits before it is the carry-over from the
+        // previous block, which the parameter half reads and the plugins have
+        // already been handed.
+        let from = mark(first);
+        let to = if end >= self.note_rows {
+            len
+        } else {
+            mark(end)
+        }
+        .max(from);
+        from..to
+    }
+}
+
 /// Two disjoint `&mut` into one pool, for an op that copies between buffers.
 ///
 /// The compiler never gives a filter the same buffer for both ends — a filter
@@ -204,7 +233,7 @@ impl NoteState {
     }
 
     /// One row's worth of the note half, appended to what the buffers
-    /// already hold. `base` is where each of them stood beforehand.
+    /// already hold. Each input range covers just this row, even across stages.
     ///
     /// On [`NoteState`] rather than on the engine, so the stream it reads can
     /// be handed in by shared reference from the same call. An engine method
@@ -219,12 +248,14 @@ impl NoteState {
         start: u32,
         frames: u32,
         lanes: &[f64],
-        base: &[usize; MAX_NOTE_BUFS],
+        ranges: &mut [std::ops::Range<usize>; MAX_NOTE_BUFS],
         (sample_rate, tempo_bpm): (f64, f64),
         ledger: &mut NoteLedger,
     ) {
         let row = NoteRow::new(lanes, start, frames, sample_rate, tempo_bpm);
         for op in &program.note_ops[stage.notes.range()] {
+            let output = op.output();
+            let start_at = self.bufs[output as usize].events.len();
             match *op {
                 NoteOp::Input { out, bus } => {
                     // One note bus so far. A second would be a second DAW note
@@ -245,7 +276,6 @@ impl NoteState {
                             event,
                         );
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Emit {
                     a,
@@ -277,28 +307,17 @@ impl NoteState {
                         // the buffer sorted.
                         sample_offset: start,
                     });
-                    match a {
-                        Some(a) => {
-                            let from = base[a as usize];
-                            let (source, dest) =
-                                index_two(&mut self.bufs, a as usize, out as usize);
-                            let (source, dest) = (&source.events, &mut dest.events);
-                            if moved {
-                                NoteState::push(dest, &mut self.dropped, event);
-                            }
-                            for &passed in &source[from.min(source.len())..] {
-                                NoteState::push(dest, &mut self.dropped, passed);
-                            }
-                        }
-                        None => {
-                            let dropped = &mut self.dropped;
-                            if moved {
-                                NoteState::push(
-                                    &mut self.bufs[out as usize].events,
-                                    dropped,
-                                    event,
-                                );
-                            }
+                    if moved {
+                        NoteState::push(
+                            &mut self.bufs[out as usize].events,
+                            &mut self.dropped,
+                            event,
+                        );
+                    }
+                    if let Some(a) = a {
+                        let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
+                        for &passed in &source.events[ranges[a as usize].clone()] {
+                            NoteState::push(&mut dest.events, &mut self.dropped, passed);
                         }
                     }
                 }
@@ -316,10 +335,9 @@ impl NoteState {
                     // loud one.
                     let shut = gate
                         .is_some_and(|lane| !lanes.get(lane as usize).is_some_and(|&v| v >= 0.5));
-                    let from = base[a as usize];
                     let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
                     let (source, dest) = (&source.events, &mut dest.events);
-                    for &event in &source[from.min(source.len())..] {
+                    for &event in &source[ranges[a as usize].clone()] {
                         if shut && matches!(event, Event::Note(NoteEvent::NoteOn { .. })) {
                             continue;
                         }
@@ -328,7 +346,6 @@ impl NoteState {
                         }
                         NoteState::push(dest, &mut self.dropped, event);
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Custom { a, out, index } => {
                     run_custom(
@@ -336,11 +353,10 @@ impl NoteState {
                         &mut self.bufs,
                         &mut self.dropped,
                         (a, out),
-                        base[a as usize],
+                        ranges[a as usize].clone(),
                         &row,
                         ledger,
                     );
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Tremolo {
                     a,
@@ -352,26 +368,23 @@ impl NoteState {
                     let Some(line) = self.tremolos.get_mut(state as usize) else {
                         continue;
                     };
-                    let from = base[a as usize];
                     let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
                     line.run_notes(
                         &spec,
                         mute,
-                        &source.events[from.min(source.events.len())..],
+                        &source.events[ranges[a as usize].clone()],
                         &mut dest.events,
                         &mut self.dropped,
                         (start, frames),
                         (sample_rate, tempo_bpm),
                         ledger,
                     );
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Merge { inputs, count, out } => {
                     let count = usize::from(count).min(MAX_MERGE_INPUTS);
-                    let start_at = base[out as usize];
-                    let mut next = [0usize; MAX_MERGE_INPUTS];
+                    let mut next = [const { 0..0 }; MAX_MERGE_INPUTS];
                     for (slot, &input) in next.iter_mut().zip(&inputs[..count]) {
-                        *slot = base[input as usize].min(self.bufs[input as usize].events.len());
+                        *slot = ranges[input as usize].clone();
                     }
                     // Which input each event this row added came from,
                     // so a duplicate is judged against the other inputs only.
@@ -382,7 +395,8 @@ impl NoteState {
                         let mut pick: Option<(usize, u32)> = None;
                         for (index, &input) in inputs[..count].iter().enumerate() {
                             let events = &self.bufs[input as usize].events;
-                            if let Some(event) = events.get(next[index]) {
+                            if !next[index].is_empty() {
+                                let event = &events[next[index].start];
                                 let at = event.sample_offset();
                                 if pick.is_none_or(|(_, best)| at < best) {
                                     pick = Some((index, at));
@@ -392,10 +406,10 @@ impl NoteState {
                         let Some((index, _)) = pick else {
                             break;
                         };
-                        let event = self.bufs[inputs[index] as usize].events[next[index]];
-                        next[index] += 1;
+                        let event = self.bufs[inputs[index] as usize].events[next[index].start];
+                        next[index].start += 1;
                         let dest = &self.bufs[out as usize].events;
-                        let added = &dest[start_at.min(dest.len())..];
+                        let added = &dest[start_at..];
                         let seen = added.iter().zip(origin.iter()).any(|(earlier, &from)| {
                             usize::from(from) != index && *earlier == event
                         });
@@ -411,9 +425,10 @@ impl NoteState {
                             event,
                         );
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
             }
+            ranges[output as usize] = start_at..self.bufs[output as usize].events.len();
+            self.follow_notes(output, start_at);
         }
     }
 
@@ -458,13 +473,13 @@ fn run_custom(
     bufs: &mut [NoteBuf],
     dropped: &mut u64,
     (a, out): (u16, u16),
-    from: usize,
+    range: std::ops::Range<usize>,
     row: &NoteRow<'_>,
     ledger: &mut NoteLedger,
 ) {
     let (source, dest) = index_two(bufs, a as usize, out as usize);
     entry.processor.eval(&mut NoteEvalContext::new(
-        &source.events[from.min(source.events.len())..],
+        &source.events[range],
         NoteWriter::new(&mut dest.events, dropped),
         NoteOwnership::new(ledger),
         &entry.parameters,

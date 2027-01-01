@@ -51,7 +51,6 @@ MIDI 1.0では、キーとチャンネルの両方が具体的なノートを変
 
 ## 製品とエンジンの保留案
 
-- [Param → CC](../crates/audio-graph-engine/src/engine/notes.rs#L250) はノートを出力に渡しても、後段が読む押鍵状態を更新しない。`NoteIn → ParamToCc → NoteFollow(Gate)` に鍵盤の60と64を入力すると、変更前後ともゲートは0のまま。直結では1になる。比較用の環境で `Emit` にも [押鍵状態の更新](../crates/audio-graph-engine/src/engine/notes.rs#L425)を加えると、両鍵を離すまで1を保てた。修正する場合は全ノート操作の末尾に更新を集め、既存パッチでゲートやキー操作が新たに反応することを確認する。
 - [MainState](../crates/audio-graph-plugin/src/shared.rs#L101)の公開フィールドを直接変更すると、音声への反映、画面の世代更新、保存のいずれかを飛ばせる。読み取り用の窓口と編集操作を分け、差し替え失敗時の復帰までを1操作に含める。直接操作しているテストと組み込み側に移行が必要になる。
 - [NodeKind と分岐](../crates/audio-graph-engine/src/nodes/mod.rs#L342)、[保存用の登録](../crates/audio-graph-engine/src/nodes/persistence.rs#L194)、[追加メニュー](../crates/audio-graph-engine/src/nodes/mod.rs#L621)に同じ種類の一覧がある。まず登録漏れの検出を1か所に集める。宣言をまとめる場合は `NoteIn`、製品側で状態を持つ `Plugin`、UIなしビルドの扱いを先に決める。
 

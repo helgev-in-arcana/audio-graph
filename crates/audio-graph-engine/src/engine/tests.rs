@@ -1287,6 +1287,106 @@ fn audio_driven_cc_preserves_notes_across_stages() {
     assert_eq!(heard.0[&1], [cc(0, 0.0), direct[0], cc(32, 1.0), direct[1]]);
 }
 
+mod cross_stage_notes {
+    use super::*;
+
+    fn check(wire: impl FnOnce(&mut Graph, NodeId, NodeId) -> NodeId) {
+        let mut graph = Graph::new();
+        let input = stereo_in(&mut graph);
+        let follower = graph.add(
+            NodeKind::EnvelopeFollower(EnvelopeFollower::default()),
+            [0.0; 2],
+        );
+        let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+        graph.connect_at(input, 0, follower, 0);
+        let stream = wire(&mut graph, notes, follower);
+        let synth = note_plugin(&mut graph);
+        let out = stereo_out(&mut graph);
+        graph.connect_at(stream, 0, synth, 0);
+        graph.connect_at(synth, 0, out, 0);
+
+        let mut engine = Engine::new();
+        engine.prepare(64, &[2]);
+        load(&mut engine, &graph);
+        let blocks = [
+            vec![note_on(60, 7), note_off(60, 32)],
+            vec![],
+            vec![note_on(62, 63)],
+        ];
+        let (heard, _) = hear_blocks(&mut engine, 0, &blocks);
+        assert_eq!(
+            notes_only(&heard),
+            [(7, "on", 60), (32, "off", 60), (191, "on", 62)]
+        );
+    }
+
+    /// An open gate passes notes once even when its control waits for audio.
+    #[test]
+    fn gate() {
+        check(|graph, notes, level| {
+            let gate = graph.add(
+                NodeKind::NoteGate(NoteGate {
+                    threshold: 0.5,
+                    invert: true,
+                }),
+                [0.0; 2],
+            );
+            graph.connect_at(notes, 0, gate, 0);
+            graph.connect_at(level, 0, gate, 1);
+            gate
+        });
+    }
+
+    /// A delay with a zero time derived from silent audio preserves the original stream.
+    #[test]
+    fn delay() {
+        check(|graph, notes, level| {
+            let delay = midi_delay(graph, 1.0, false);
+            graph.connect_at(notes, 0, delay, 0);
+            graph.connect_at(level, 0, delay, 1);
+            delay
+        });
+    }
+
+    /// Merging a late controller with an early stream cannot discard or replay notes.
+    #[test]
+    fn merge() {
+        check(|graph, notes, level| {
+            let pedal = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0; 2]);
+            let merge = graph.add(NodeKind::NoteMerge(crate::NoteMerge::new(2)), [0.0; 2]);
+            graph.connect_at(level, 0, pedal, 0);
+            graph.connect_at(notes, 0, merge, 0);
+            graph.connect_at(pedal, 0, merge, 1);
+            merge
+        });
+    }
+}
+
+/// Adding a controller preserves the key state seen by downstream parameter nodes.
+#[test]
+fn a_gate_follows_notes_passed_through_a_controller() {
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+    let pedal = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0; 2]);
+    let follow = graph.add(
+        NodeKind::NoteFollow(NoteFollow { what: Follow::Gate }),
+        [0.0; 2],
+    );
+    let sink = param_sink(&mut graph);
+    graph.connect_at(notes, 0, pedal, 1);
+    graph.connect_at(pedal, 0, follow, 0);
+    graph.connect_at(follow, 0, sink, 0);
+    let mut engine = Engine::new();
+    load(&mut engine, &graph);
+    let mut keys = Keyboard::default();
+    let mut slots = vec![0.0; SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES];
+    for (event, expected) in [(note_on(60, 0), 1.0), (note_off(60, 0), 0.0)] {
+        keys.pending.push(event);
+        keys.run(&mut engine, 8, &mut slots);
+        assert_eq!(slots[SINK], expected);
+    }
+}
+
 /// An unchanged controller is not an event. Re-sending it every sub-block
 /// would fill a plugin's parameter queue with nothing and retrigger the
 /// smoothing on plugins that ramp towards each incoming point.

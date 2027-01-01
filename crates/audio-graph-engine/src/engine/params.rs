@@ -51,44 +51,35 @@ impl Engine {
 
         self.eval_row(&program, stage, ctx, slots);
 
-        // Last, so that a reader in *this* row saw the previous one's
-        // stream. A parameter signal has the resolution of a row, so the value it
-        // wants is the one in effect at the boundary it just crossed, not one
-        // from the middle of the row about to start.
-        //
-        // The buffers are appended to rather than refilled, so where they
-        // stand now is both what this row's ops must skip and where the audio
-        // half will later find this row's events.
+        // A parameter reads the state at the start of its row. Note ops
+        // then append that row, after all the parameters have seen it.
         let row = ctx.row as usize;
-        let mut base = [0usize; MAX_NOTE_BUFS];
-        for (slot, buf) in base.iter_mut().zip(self.notes.bufs.iter()) {
-            *slot = buf.events.len();
-        }
-        // Only for the buffers this stage fills. A later stage passing over
-        // the same rows would otherwise overwrite every mark with the length
-        // the buffer finished at, and the audio half would read the whole
-        // block as one row.
-        if let Some(marks) = self.note_marks.get_mut(row) {
-            for (buf, mark) in marks.iter_mut().enumerate() {
-                if stage.note_bufs & (1 << buf) != 0 {
-                    *mark = base[buf] as u32;
+        if !stage.notes.is_empty() {
+            let mut ranges = [const { 0..0 }; MAX_NOTE_BUFS];
+            // Earlier stages may have filled the entire block. This stage's
+            // own writers publish their ranges as they append each stream.
+            for op in &program.note_ops[..stage.notes.start as usize] {
+                let buf = op.output();
+                ranges[buf as usize] = self.note_range(buf, row, row + 1);
+            }
+            self.notes.run_notes_step(
+                &program,
+                stage,
+                &self.translated,
+                ctx.offset,
+                ctx.frames,
+                slots,
+                &mut ranges,
+                (ctx.sample_rate, ctx.tempo_bpm),
+                &mut self.ledger,
+            );
+            if let Some(marks) = self.note_marks.get_mut(row) {
+                for op in &program.note_ops[stage.notes.range()] {
+                    let buf = op.output() as usize;
+                    marks[buf] = ranges[buf].start as u32;
                 }
             }
         }
-        // Two disjoint fields, which is the whole reason the note half's
-        // state is a type of its own: the pass wants the block's stream by
-        // shared reference and everything it fills by exclusive one.
-        self.notes.run_notes_step(
-            &program,
-            stage,
-            &self.translated,
-            ctx.offset,
-            ctx.frames,
-            slots,
-            &base,
-            (ctx.sample_rate, ctx.tempo_bpm),
-            &mut self.ledger,
-        );
         self.note_rows = self.note_rows.max(row + 1);
 
         self.program = Some(program);
