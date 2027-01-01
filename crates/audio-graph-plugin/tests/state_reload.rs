@@ -49,7 +49,10 @@ fn a_selected_child_note_input_survives_reload_and_removal() {
     use nice_plug::prelude::NoteEvent;
 
     fn play(wrapper: &mut Wrapper, port: u16) {
-        assert_eq!(wrapper.shared().main().instance_io[0].note_inputs, [port]);
+        assert_eq!(
+            wrapper.shared().main().instance_io[0].note_inputs,
+            (0..=port).collect::<Vec<_>>()
+        );
         let mut daw = Daw::playing();
         daw.incoming.push(NoteEvent::NoteOn {
             timing: 0,

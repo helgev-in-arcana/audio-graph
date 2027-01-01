@@ -127,7 +127,7 @@ impl AudioInstances for NoInstances {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceIo {
     pub instance: u32,
-    /// Native note input numbers, including only wired destinations.
+    /// Native inputs available for routing throughout this activation.
     pub note_inputs: Vec<u16>,
     /// Channel count of the main input bus. Zero for an instrument.
     pub input_channels: u16,

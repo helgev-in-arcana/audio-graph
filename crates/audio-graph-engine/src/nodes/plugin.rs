@@ -799,13 +799,18 @@ impl Node for Plugin {
         let single = out_buses.len() == 1;
         let readers = cx.readers();
         let output = cx.alloc_avoiding(out_total, if single { readers } else { 1 }, &[input])?;
-        let mut notes: Vec<_> = self
-            .ports
-            .note_sockets()
-            .filter_map(|(socket, port)| cx.note_source_of(socket).map(|buf| (port, buf)))
-            .collect();
+        // Keep exposed inputs active so their last releases can reach the
+        // same processor after the user pulls a wire.
+        let mut note_inputs = Vec::new();
+        let mut notes = Vec::new();
+        for (socket, port) in self.ports.note_sockets() {
+            note_inputs.push(port);
+            if let Some(buf) = cx.note_source_of(socket) {
+                notes.push((port, buf));
+            }
+        }
+        note_inputs.sort_unstable();
         notes.sort_unstable_by_key(|&(port, _)| port);
-        let note_inputs = notes.iter().map(|&(port, _)| port).collect();
         cx.emit(AudioOp::Plugin {
             instance: cx.instance(),
             input,

@@ -893,7 +893,7 @@ fn sparse_inputs_merge_by_sample_then_native_port() {
     graph.connect_at(split, 0, child, 1);
     graph.connect_at(split, 1, child, 2);
     let program = compile(&graph, SLOTS).unwrap();
-    assert_eq!(program.instances()[0].note_inputs, [2, 7]);
+    assert_eq!(program.instances()[0].note_inputs, [0, 2, 7]);
 
     let pedal = Event::Note(NoteEvent::Cc {
         port: 0,

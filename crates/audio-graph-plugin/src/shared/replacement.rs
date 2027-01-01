@@ -74,7 +74,7 @@ impl Shared {
             }
             let mut audio = self.audio();
             audio.processor = processor;
-            audio.reset_after = Some(0);
+            audio.reset_notes = true;
             audio.ready = ready;
             return Err(error);
         }

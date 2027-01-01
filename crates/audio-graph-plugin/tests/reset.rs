@@ -275,14 +275,15 @@ fn check_processing_failure(name: &str, trigger: impl FnOnce(&Wrapper, &mut Daw)
 
 /// A running wrapper with the fixture wired in to out and notes wired to it.
 fn playing_with_notes(name: &str) -> Wrapper {
+    playing_with_child(&harness::fixture_as_clap(name))
+}
+
+fn playing_with_child(path: &std::path::Path) -> Wrapper {
     let mut wrapper = Wrapper::default();
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .expect("the wrapper activates");
-    wrapper
-        .shared()
-        .load(&harness::fixture_as_clap(name))
-        .expect("the fixture loads");
+    wrapper.shared().load(path).expect("the fixture loads");
     wrapper.shared().adopt_default_patch();
     wrapper
         .shared()
@@ -371,6 +372,94 @@ fn a_chord_can_finish_on_two_child_inputs_at_once() {
         .collect();
     ended.sort_unstable();
     assert_eq!(ended, (0..voices).collect::<Vec<_>>());
+}
+
+/// Unplugging one copy of a key preserves the sibling bus and another child.
+#[test]
+fn disconnecting_one_input_keeps_the_other_voices_alive() {
+    use audio_graph_engine::PortKey;
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = plugin_test_support::copy_as(plugin_test_support::VST3, "disconnect.vst3");
+    let library = plugin_module::Library::open(&path).unwrap();
+    let enable = library.symbol("audit_vst_play_notes").unwrap();
+    // SAFETY: the fixture exports this no-argument function and stays loaded throughout the test.
+    unsafe { std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn()>(enable)() };
+    for layout in ["two-notes", "midi-input", "vst3"] {
+        let mut wrapper = if layout == "vst3" {
+            playing_with_child(&path)
+        } else {
+            playing_with_notes(&format!("disconnect.{layout}"))
+        };
+        let shared = wrapper.shared().clone();
+        let child = shared.child_instances()[0].0;
+        let other = shared
+            .add_plugin(
+                &harness::fixture_as_clap(&format!("sibling-{layout}")),
+                [0.; 2],
+            )
+            .unwrap();
+        let extra = shared
+            .edit_graph_data(|graph| {
+                let out = graph
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.kind, NodeKind::AudioOut(_)))
+                    .unwrap()
+                    .id;
+                let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+                let node = graph.node_mut(child).unwrap();
+                let NodeKind::Plugin(plugin) = &mut node.kind else {
+                    unreachable!()
+                };
+                assert!(plugin.ports.show_note_input(1));
+                let extra = node.kind.input_ports().last().unwrap().key;
+                assert!(graph.connect(source.node, source.port, child, extra));
+                assert!(graph.connect(source.node, source.port, other, PortKey::Fixed(0)));
+                support::connect(graph, child, 0, other, 0);
+                support::connect(graph, other, 0, out, 0);
+                extra
+            })
+            .unwrap();
+        shared.publish_graph();
+        let mut daw = Daw::playing();
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(1),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 1.,
+        });
+        let mut block = Block::silent(32);
+        block.process(&mut wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.75, "{layout}");
+        for (port, expected) in [(extra, 0.5), (PortKey::Fixed(0), 0.25)] {
+            shared
+                .edit_graph_data(|g| g.disconnect(child, port))
+                .unwrap();
+            shared.publish_graph();
+            shared.publish_graph();
+            block.fill(0.).process(&mut wrapper, &mut daw);
+            assert_eq!(block.peak(), expected, "{layout}");
+            assert!(daw.outgoing.is_empty());
+        }
+        daw.incoming.push(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: VoiceID::ID(1),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 0.,
+        });
+        block.fill(0.).process(&mut wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.);
+        assert!(matches!(
+            daw.outgoing.as_slice(),
+            [NoteEvent::VoiceTerminated {
+                voice_id: VoiceID::ID(1),
+                ..
+            }]
+        ));
+    }
 }
 
 /// Cutting an upstream wire must release held keys even if the child still receives CCs.

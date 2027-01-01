@@ -391,11 +391,12 @@ impl Wrapper {
         // while a key is down is asked for *now*; a note arriving in this same
         // block is later than the request and is heard.
         let wanted = self.shared.take_reset();
-        let changed = state
-            .reset_after
-            .take_if(|previous| self.engine.publication() > *previous)
-            .is_some();
-        let notes_off = changed || all_notes_off(&self.events);
+        let releases_ok = state.release_disconnected(&mut self.engine);
+        if !releases_ok {
+            self.shared.report_processing_error(state.document);
+        }
+        let notes_off =
+            std::mem::take(&mut state.reset_notes) || !releases_ok || all_notes_off(&self.events);
         if wanted || notes_off {
             self.ended_notes.clear();
             if wanted {

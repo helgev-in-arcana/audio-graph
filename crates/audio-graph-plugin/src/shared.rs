@@ -123,7 +123,13 @@ pub struct MainState {
     rebind_required: bool,
 }
 
-type NoteLinks = HashSet<(Endpoint, Endpoint)>;
+type NoteLinks = HashSet<((u32, u16), Endpoint, Endpoint)>;
+
+struct Release {
+    instance: u32,
+    port: u16,
+    after: u64,
+}
 
 // A generator can keep its output connected while losing the input that
 // would have carried a held key's release. Follow note wires back from the
@@ -144,16 +150,17 @@ fn child_note_links(graph: &Graph, instances: &[(NodeId, u32)], program: &Progra
         };
         let ports = node.kind.input_ports();
         for (socket, bus) in child.ports.note_sockets() {
-            if io.note_inputs.contains(&bus) {
-                pending.push(Endpoint::new(id, ports[socket as usize].key));
-            }
+            pending.push((
+                (io.instance, bus),
+                Endpoint::new(id, ports[socket as usize].key),
+            ));
         }
     }
 
     let mut links = HashSet::new();
-    while let Some(to) = pending.pop() {
+    while let Some((destination, to)) = pending.pop() {
         if let Some(from) = graph.source_of(to.node, to.port)
-            && links.insert((from, to))
+            && links.insert((destination, from, to))
             && let Some(source) = graph.node(from.node)
         {
             pending.extend(
@@ -162,7 +169,7 @@ fn child_note_links(graph: &Graph, instances: &[(NodeId, u32)], program: &Progra
                     .input_ports()
                     .into_iter()
                     .filter(|p| p.ty == PortType::Note)
-                    .map(|p| Endpoint::new(source.id, p.key)),
+                    .map(|p| (destination, Endpoint::new(source.id, p.key))),
             );
         }
     }
@@ -249,13 +256,38 @@ pub struct AudioState {
     /// Missing or failed hosted processors are represented by silence through NoInstances.
     pub(crate) processor: Option<SubHostProcessors>,
     pub(crate) out_events: InstanceEventSink,
-    pub(crate) reset_after: Option<u64>,
+    pub(crate) reset_notes: bool,
+    releases: Vec<Release>,
     /// The parameter resolution `processor` was sized for, and so the one the
     /// audio thread runs at: installed with it, so the two cannot disagree
     /// for the block in between. See [`SubHost::set_resolution`].
     pub(crate) resolution: u32,
     required_publication: u64,
     ready: bool,
+}
+
+impl AudioState {
+    pub(crate) fn release_disconnected(&mut self, engine: &mut audio_graph_engine::Engine) -> bool {
+        if self.releases.is_empty() {
+            return true;
+        }
+        let mut complete = true;
+        self.releases.retain(|r| {
+            if engine.publication() <= r.after {
+                return true;
+            }
+            if let Some(child) = self
+                .processor
+                .as_mut()
+                .and_then(|p| p.get_mut(r.instance as usize))
+            {
+                complete &= engine
+                    .release_note_input(r.instance, r.port, |event| child.queue_release(event));
+            }
+            false
+        });
+        complete
+    }
 }
 
 /// The handle both halves of the plugin hold.
@@ -391,7 +423,8 @@ impl Shared {
                 document: 0,
                 processor: None,
                 out_events: InstanceEventSink::new(),
-                reset_after: None,
+                reset_notes: false,
+                releases: Vec::new(),
                 resolution: DEFAULT_RESOLUTION,
                 required_publication: 0,
                 ready: true,
@@ -1029,8 +1062,28 @@ impl Shared {
         // The old plan can keep playing during preparation. Only the first
         // block that adopts a newer plan can lose a release path.
         let mut main = self.main();
-        if !main.note_links.is_subset(&links) {
-            self.audio().reset_after = Some(main.last_publication);
+        let lost: std::collections::BTreeSet<_> = main
+            .note_links
+            .difference(&links)
+            .map(|&(destination, _, _)| destination)
+            .collect();
+        if !lost.is_empty() {
+            let mut audio = self.audio();
+            for (instance, port) in lost {
+                if let Some(queued) = audio
+                    .releases
+                    .iter_mut()
+                    .find(|r| (r.instance, r.port) == (instance, port))
+                {
+                    queued.after = main.last_publication;
+                } else {
+                    audio.releases.push(Release {
+                        instance,
+                        port,
+                        after: main.last_publication,
+                    });
+                }
+            }
         }
         main.note_links = links;
         self.sockets
@@ -1132,7 +1185,8 @@ impl Shared {
             document: self.document_generation(),
             processor,
             out_events,
-            reset_after: Some(0),
+            reset_notes: true,
+            releases: Vec::new(),
             resolution,
             required_publication: publication,
             ready: true,
