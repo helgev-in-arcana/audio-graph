@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    clap_event_note, clap_event_param_value, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, clap_event_note, clap_event_param_value, clap_input_events,
+    clap_output_events,
 };
 use clap_sys::ext::audio_ports::clap_host_audio_ports;
 use clap_sys::ext::audio_ports::{
@@ -205,7 +206,8 @@ pub(crate) struct Instance {
     params: Params,
     /// Notes currently held, by key. Bounded by the array, which is all a
     /// fixture needs.
-    held: [bool; 128],
+    held: [[Option<(i16, i32)>; 128]; 2],
+    choked: Vec<clap_event_note>,
     /// Kept so the fixture can call back, which is the only way to exercise
     /// the host's side of `request_restart` and the rescan notifications.
     host: *const clap_host_ptr,
@@ -294,6 +296,7 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 /// Counts `init`/`deinit` invocations to verify balanced lifecycle initialization.
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
 static MIDI_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
+static SECOND_NATIVE_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
 static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -320,6 +323,7 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
         u32::MAX
     };
     MIDI_PORT.store(midi_port, Ordering::Release);
+    SECOND_NATIVE_INPUT.store(name.ends_with(b".two-notes.clap"), Ordering::Release);
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
     SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
@@ -404,7 +408,8 @@ unsafe extern "C" fn factory_create(
             },
             ..Params::default()
         },
-        held: [false; 128],
+        held: [[None; 128]; 2],
+        choked: Vec::with_capacity(256),
         host,
         active: false,
         processing: false,
@@ -478,7 +483,8 @@ unsafe extern "C" fn plugin_activate(
 unsafe extern "C" fn plugin_deactivate(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
         instance.active = false;
-        instance.held.fill(false);
+        instance.held.fill([None; 128]);
+        instance.choked.clear();
         if instance.pending_metadata {
             instance.pending_metadata = false;
             instance.wide_metadata = !instance.wide_metadata;
@@ -505,7 +511,8 @@ unsafe extern "C" fn plugin_stop_processing(plugin: *const clap_plugin) {
 
 unsafe extern "C" fn plugin_reset(plugin: *const clap_plugin) {
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
-        instance.held = [false; 128];
+        instance.held = [[None; 128]; 2];
+        instance.choked.clear();
     }
 }
 
@@ -537,6 +544,14 @@ unsafe extern "C" fn plugin_process(
 
     // Events first, at offset 0 only: a fixture that honoured sample offsets
     // would be testing its own scheduler rather than the host's translation.
+    // End choked voices one block later to distinguish the request from its acknowledgement.
+    if !data.out_events.is_null()
+        && let Some(push) = unsafe { (*data.out_events).try_push }
+    {
+        for note in instance.choked.drain(..) {
+            unsafe { push(data.out_events, &note.header) };
+        }
+    }
     unsafe { apply_events(instance, data.in_events, data.out_events) };
     let report_transport = instance.params.ask == ask::REPORT_TRANSPORT;
     if report_transport {
@@ -590,7 +605,7 @@ unsafe extern "C" fn plugin_process(
     }
 
     let frames = data.frames_count as usize;
-    let note_sum = instance.held.iter().filter(|&&on| on).count() as f32 * NOTE_LEVEL;
+    let note_sum = instance.held.iter().flatten().flatten().count() as f32 * NOTE_LEVEL;
     let gain = instance.params.gain as f32;
     let offset = instance.params.offset as f32;
 
@@ -699,34 +714,58 @@ unsafe fn apply_events(
                 let e = unsafe { *header.cast::<clap_sys::events::clap_event_midi>() };
                 let [status, key, velocity] = e.data;
                 if u32::from(e.port_index) == MIDI_PORT.load(Ordering::Acquire)
-                    && let Some(held) = instance.held.get_mut(usize::from(key))
+                    && let Some(held) = instance
+                        .held
+                        .get_mut(usize::from(e.port_index))
+                        .and_then(|keys| keys.get_mut(usize::from(key)))
                 {
                     match status & 0xf0 {
-                        0x90 => *held = velocity != 0,
-                        0x80 => *held = false,
+                        0x90 => *held = (velocity != 0).then_some((i16::from(status & 15), -1)),
+                        0x80 => *held = None,
                         _ => {}
                     }
                 }
             }
             CLAP_EVENT_NOTE_ON => {
                 let e = unsafe { *header.cast::<clap_event_note>() };
-                if e.port_index != 0 || MIDI_PORT.load(Ordering::Acquire) == 0 {
+                if (e.port_index != 0
+                    && !(e.port_index == 1 && SECOND_NATIVE_INPUT.load(Ordering::Acquire)))
+                    || MIDI_PORT.load(Ordering::Acquire) == 0
+                {
                     continue;
                 }
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
-                    .and_then(|k| instance.held.get_mut(k))
+                    .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
-                    *slot = true;
+                    *slot = Some((e.channel, e.note_id));
+                }
+            }
+            CLAP_EVENT_NOTE_CHOKE => {
+                let e = unsafe { *header.cast::<clap_event_note>() };
+                if let Some(keys) = instance.held.get_mut(e.port_index as usize) {
+                    for (key, held) in keys.iter_mut().enumerate() {
+                        if let Some((channel, note_id)) = held.take()
+                            && instance.choked.len() < instance.choked.capacity()
+                        {
+                            let mut end = e;
+                            end.header.type_ = clap_sys::events::CLAP_EVENT_NOTE_END;
+                            end.header.time = 0;
+                            end.channel = channel;
+                            end.key = key as i16;
+                            end.note_id = note_id;
+                            instance.choked.push(end);
+                        }
+                    }
                 }
             }
             CLAP_EVENT_NOTE_OFF => {
                 let mut e = unsafe { *header.cast::<clap_event_note>() };
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
-                    .and_then(|k| instance.held.get_mut(k))
+                    .and_then(|k| instance.held.get_mut(e.port_index as usize)?.get_mut(k))
                 {
-                    *slot = false;
+                    *slot = None;
                 }
                 if !output.is_null()
                     && let Some(push) = unsafe { (*output).try_push }
@@ -1362,7 +1401,9 @@ static EXT_NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
 
 unsafe extern "C" fn note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
     if is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active) {
-        1 + u32::from(MIDI_PORT.load(Ordering::Acquire) == 1)
+        1 + u32::from(
+            MIDI_PORT.load(Ordering::Acquire) == 1 || SECOND_NATIVE_INPUT.load(Ordering::Acquire),
+        )
     } else {
         0
     }
@@ -1388,11 +1429,11 @@ unsafe extern "C" fn note_ports_get(
         write_chars(&mut out.name, "MIDI");
         return true;
     }
-    if index != 0 {
+    if index != 0 && !(index == 1 && SECOND_NATIVE_INPUT.load(Ordering::Acquire)) {
         return false;
     }
     *out = clap_note_port_info {
-        id: 0,
+        id: index,
         supported_dialects: CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI,
         preferred_dialect: CLAP_NOTE_DIALECT_CLAP,
         name: [0; CLAP_NAME_SIZE],

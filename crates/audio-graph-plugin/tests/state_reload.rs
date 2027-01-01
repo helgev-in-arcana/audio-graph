@@ -41,6 +41,84 @@ fn reload(wrapper: &mut Wrapper, state: &WrapperState) {
         .unwrap();
 }
 
+/// A saved wire to MIDI-only input one plays there until the row is removed and rewired to input zero.
+#[test]
+fn a_selected_child_note_input_survives_reload_and_removal() {
+    use audio_graph_engine::PortKey;
+    use nice_plug::midi::{Channel, Key, VoiceID};
+    use nice_plug::prelude::NoteEvent;
+
+    fn play(wrapper: &mut Wrapper, port: u16) {
+        assert_eq!(
+            wrapper.shared().main().instance_io[0].note_inputs,
+            (0..=port).collect::<Vec<_>>()
+        );
+        let mut daw = Daw::playing();
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(17),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 1.0,
+        });
+        let mut block = Block::silent(64);
+        block.process(wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.25);
+        daw.incoming.push(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: VoiceID::ID(17),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 0.0,
+        });
+        block.fill(0.).process(wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.);
+    }
+
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, child, _) = prepared("selected-notes.midi-input");
+    let extra = wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let notes = graph.add(NodeKind::NoteIn, [0.; 2]);
+            let node = graph.node_mut(child).unwrap();
+            let NodeKind::Plugin(plugin) = &mut node.kind else {
+                panic!()
+            };
+            assert!(plugin.ports.show_note_input(1));
+            let key = node.kind.input_ports().last().unwrap().key;
+            assert!(graph.connect(notes, PortKey::Fixed(0), child, key));
+            key
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    play(&mut wrapper, 1);
+    wrapper.store_state();
+    let mut state = saved(&wrapper);
+    assert_eq!(record(&mut state, &wrapper, child).data_version, 2);
+    drop(wrapper);
+
+    let mut wrapper = Wrapper::default();
+    reload(&mut wrapper, &state);
+    play(&mut wrapper, 1);
+    let child = wrapper.shared().child_instances()[0].0;
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let notes = graph.source_of(child, extra).unwrap();
+            assert!(graph.remove_input(child, extra));
+            assert!(graph.connect(notes.node, notes.port, child, PortKey::Fixed(0)));
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    play(&mut wrapper, 0);
+    wrapper.store_state();
+    assert_eq!(
+        record(&mut saved(&wrapper), &wrapper, child).data_version,
+        1
+    );
+}
+
 /// Native metadata changes retain the identity of a connected parameter row.
 #[test]
 fn native_port_refresh_preserves_parameter_targets() {

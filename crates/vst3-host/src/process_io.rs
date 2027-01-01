@@ -246,6 +246,7 @@ impl IParameterChangesTrait for ParameterChanges {
 /// the stream, and what it says.
 #[derive(Clone, Copy)]
 struct Point {
+    pedal_down: bool,
     id: ParamID,
     seq: u32,
     offset: int32,
@@ -368,6 +369,26 @@ impl InputChanges {
     /// point already recorded for it. Returns false, and remembers it, when
     /// the budget is spent.
     pub fn add_point(&self, id: ParamID, sample_offset: int32, value: ParamValue) -> bool {
+        self.add_input(id, sample_offset, value, false)
+    }
+
+    // The most recent source of a parameter value wins even within one block.
+    pub fn pedal_down(&self, id: ParamID, previous: bool) -> bool {
+        self.store
+            .borrow()
+            .iter()
+            .rev()
+            .find(|p| p.id == id)
+            .map_or(previous, |p| p.pedal_down)
+    }
+
+    pub fn add_input(
+        &self,
+        id: ParamID,
+        sample_offset: int32,
+        value: ParamValue,
+        pedal_down: bool,
+    ) -> bool {
         let mut store = self.store.borrow_mut();
         if store.len() == store.capacity() {
             self.overflowed.set(true);
@@ -375,6 +396,7 @@ impl InputChanges {
         }
         let seq = store.len() as u32;
         store.push(Point {
+            pedal_down,
             id,
             seq,
             offset: sample_offset,
@@ -420,10 +442,10 @@ impl InputChanges {
         out
     }
 
-    pub fn for_each_last(&self, mut apply: impl FnMut(ParamID, ParamValue)) {
+    pub fn for_each_last(&self, mut apply: impl FnMut(ParamID, ParamValue, bool)) {
         for queue in &self.queues[..self.used.get()] {
             if let Some(point) = queue.len.get().checked_sub(1).and_then(|i| queue.point(i)) {
-                apply(queue.id.get(), point.value);
+                apply(queue.id.get(), point.value, point.pedal_down);
             }
         }
     }

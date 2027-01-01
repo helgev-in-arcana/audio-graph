@@ -32,7 +32,9 @@ use crate::ir::{
 };
 use crate::nodes::db_to_linear;
 use crate::notes::{Ended, NoteLedger};
-use subhost_adapter::{AudioChunk, AudioInstances, MIN_RESOLUTION, ScheduleView, SlotSchedule};
+use subhost_adapter::{
+    AudioChunk, AudioInstances, InstanceEvent, MIN_RESOLUTION, ScheduleView, SlotSchedule,
+};
 
 mod audio;
 mod audio_context;
@@ -48,6 +50,7 @@ mod params;
 mod tests;
 mod tremolo;
 
+pub(crate) use audio::ChildEvents;
 use audio::Window;
 pub(crate) use audio_context::{AudioEvalContext, AudioIo, AudioSamples};
 use lines::{DelayLine, DspState, Latch, Lfo, Peek, Slot, adopt_rings, reorder};
@@ -381,14 +384,8 @@ impl Engine {
         if !handoff.take(&mut self.program) {
             return false;
         }
-        self.ledger.adopt_destinations(
-            &mut self
-                .program
-                .as_mut()
-                .expect("take reported a swap")
-                .fallback_destinations,
-        );
         let next = self.program.as_mut().expect("take reported a swap");
+        self.ledger.adopt_destinations(&mut next.note_destinations);
         kernel_runtime::adopt(
             &mut self.custom_audio,
             &mut next.custom_audio,
@@ -626,22 +623,34 @@ impl Engine {
         }
     }
 
+    /// Queue releases for a rewired input that lacks native voice completion.
+    /// A full queue requires the same recovery as an overflowing event batch.
+    pub fn release_note_input(
+        &mut self,
+        instance: u32,
+        port: u16,
+        send: impl FnMut(NoteEvent) -> bool,
+    ) -> bool {
+        self.ledger.release_input(instance, port, send)
+    }
+
     /// Settle the block and collect the notes the graph has finished with.
     ///
-    /// `from_plugins` is what the sub-plugins emitted; a `NoteEnd` in it is one
-    /// of them saying it is done with a note. `ended` comes back holding the
-    /// notes to report to the DAW, addressed the way the DAW will recognise.
+    /// Each `NoteEnd` releases only the delivery to its source instance and port.
+    /// `ended` receives the original DAW addresses once all deliveries finish.
     pub fn end_block<'a>(
         &mut self,
-        from_plugins: impl IntoIterator<Item = &'a Event>,
+        from_plugins: impl IntoIterator<Item = &'a InstanceEvent>,
         ended: &mut Vec<Ended>,
     ) {
-        for event in from_plugins {
+        for output in from_plugins {
             if let Event::Note(NoteEvent::NoteEnd {
-                note_id: Some(id), ..
-            }) = event
+                note_id: Some(id),
+                port,
+                ..
+            }) = output.event
             {
-                self.ledger.finished(*id);
+                self.ledger.released_to(id, output.source.index, port);
             }
         }
         self.ledger.end_block(ended);

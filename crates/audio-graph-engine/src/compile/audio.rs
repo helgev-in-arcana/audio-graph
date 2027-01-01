@@ -704,7 +704,7 @@ mod tests {
             .filter_map(|op| match op {
                 AudioOp::Plugin {
                     instance, notes, ..
-                } => Some((*instance, *notes)),
+                } => Some((*instance, notes.first().map(|&(_, buf)| buf))),
                 _ => None,
             })
             .collect()

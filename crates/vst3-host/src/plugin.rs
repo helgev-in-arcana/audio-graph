@@ -1180,10 +1180,14 @@ impl SubPluginProcessor for Vst3Processor {
             return ProcessStatus::Error;
         }
 
-        self.input_changes
-            .for_each_last(|id, value| self.feedback.publish(id, value));
-        self.output_changes
-            .for_each_last(|id, value| self.feedback.publish(id, value));
+        self.input_changes.for_each_last(|id, value, pedal_down| {
+            self.midi_map.record(id, pedal_down);
+            self.feedback.publish(id, value);
+        });
+        self.output_changes.for_each_last(|id, value| {
+            self.midi_map.record(id, false);
+            self.feedback.publish(id, value);
+        });
         self.output_changes
             .for_each_point(|id, offset, normalized| {
                 if let Some(value) = self.param_map.denormalize(ParamId(id), normalized) {

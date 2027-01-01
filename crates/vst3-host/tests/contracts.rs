@@ -263,6 +263,81 @@ fn negotiation_keeps_the_inactive_suffix() {
     }
 }
 
+/// Disconnecting an input may only lift a pedal that still controls the assigned parameter.
+#[test]
+fn releasing_an_input_respects_other_parameter_edits() {
+    use plugin_host_api::*;
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let swap =
+        unsafe { observer.get::<unsafe extern "C" fn()>(b"audit_vst_swap_assignments") }.unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let config = AudioConfig {
+        aux_inputs: AuxBuses::new(&[1]),
+        ..Default::default()
+    };
+    unsafe { next(false, 0b11) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[0, 1]))
+        .unwrap();
+    let mut play = |plugin: &mut Vst3Plugin, events: &[Event]| {
+        let mut output = [0.; 4];
+        let mut buffers = AudioBuffers::new(&[0.; 6], &mut output, 3, 2, 2, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                events,
+                &TimeContext::default(),
+                &mut EventSink::with_capacity(2)
+            ),
+            ProcessStatus::Continue
+        );
+        plugin.tick();
+        plugin.snapshot().get(ParamId(0)).unwrap()
+    };
+    let choke = Event::Note(NoteEvent::Choke {
+        port: 0,
+        sample_offset: 0,
+    });
+    let down = Event::Note(NoteEvent::Cc {
+        port: 0,
+        channel: 2,
+        cc: 64,
+        value: 1.,
+        sample_offset: 0,
+    });
+    let edit = Event::Param(ParamEvent::SetNormalized {
+        id: ParamId(0),
+        target: Default::default(),
+        value: 0.5,
+        sample_offset: 0,
+    });
+    let manual = play(&mut plugin, &[edit]);
+    assert!(manual > 0.);
+    assert_eq!(play(&mut plugin, &[choke]), manual);
+    play(&mut plugin, &[down]);
+    assert_eq!(play(&mut plugin, &[choke]), 0.);
+    assert_eq!(play(&mut plugin, &[down, edit, choke]), manual);
+    play(&mut plugin, &[down]);
+    plugin.set_param(ParamId(0), manual).unwrap();
+    assert_eq!(play(&mut plugin, &[choke]), manual);
+    plugin.set_param(ParamId(1), 2.).unwrap();
+    play(&mut plugin, &[down]);
+    unsafe { swap() };
+    plugin.tick();
+    assert_eq!(plugin.snapshot().get(ParamId(1)), Some(2.));
+    play(&mut plugin, &[choke]);
+    assert_eq!(plugin.snapshot().get(ParamId(1)), Some(2.));
+}
+
 /// Native input numbers survive sparse activation, and reassignment changes only the CC destinations.
 #[test]
 fn note_inputs_route_independently_of_controller_assignments() {

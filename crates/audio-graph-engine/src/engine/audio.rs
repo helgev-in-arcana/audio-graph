@@ -1,6 +1,75 @@
 //! The audio half: the buffer pool, sub-plugin calls and delay lines.
 
 use super::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// At most one event from each input competes for the next sample.
+/// Native port order breaks ties independently of the order of the UI rows.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Cursor {
+    offset: u32,
+    port: u16,
+    buffer: u16,
+    index: usize,
+    end: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ChildEvents {
+    next: BinaryHeap<Reverse<Cursor>>,
+    events: Vec<Event>,
+}
+
+impl ChildEvents {
+    pub(crate) fn prepare(instances: &[subhost_adapter::InstanceIo]) -> Self {
+        let wires = instances
+            .iter()
+            .filter(|io| io.note_inputs != [0])
+            .map(|io| io.note_inputs.len())
+            .max()
+            .unwrap_or(0);
+        Self {
+            next: BinaryHeap::with_capacity(wires),
+            events: Vec::with_capacity(wires * NOTE_BUF_CAPACITY),
+        }
+    }
+
+    fn merge(
+        &mut self,
+        engine: &Engine,
+        wires: &[(u16, u16)],
+        rows: (usize, usize),
+        win: Window,
+    ) -> &[Event] {
+        self.events.clear();
+        for &(port, buffer) in wires {
+            let range = engine.note_slice(buffer, rows, win.start..win.start + win.frames);
+            if !range.is_empty() {
+                self.next.push(Reverse(Cursor {
+                    offset: engine.notes.bufs[buffer as usize].events[range.start].sample_offset(),
+                    port,
+                    buffer,
+                    index: range.start,
+                    end: range.end,
+                }));
+            }
+        }
+        while let Some(Reverse(mut cursor)) = self.next.pop() {
+            let source = &engine.notes.bufs[cursor.buffer as usize].events;
+            self.events.push(match source[cursor.index] {
+                Event::Note(note) => Event::Note(note.with_port(cursor.port as i16)),
+                other => other,
+            });
+            cursor.index += 1;
+            if cursor.index < cursor.end {
+                cursor.offset = source[cursor.index].sample_offset();
+                self.next.push(Reverse(cursor));
+            }
+        }
+        &self.events
+    }
+}
 
 /// Where one chunk of a block sits inside the buffer pool.
 ///
@@ -57,7 +126,7 @@ impl Engine {
         if self.stride == 0 || total > self.stride {
             return;
         }
-        let Some(program) = self.program.take() else {
+        let Some(mut program) = self.program.take() else {
             return;
         };
         if let Some(&stage) = program.stages.get(stage) {
@@ -70,7 +139,7 @@ impl Engine {
             let mut start = 0usize;
             while start < total {
                 let len = step.min(total - start);
-                self.run_chunk(&program, stage, ctx, nodes, daw_in, daw_out, start, len);
+                self.run_chunk(&mut program, stage, ctx, nodes, daw_in, daw_out, start, len);
                 start += len;
             }
         }
@@ -140,7 +209,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn run_chunk(
         &mut self,
-        program: &Program,
+        prepared: &mut PreparedProgram,
         stage: Stage,
         ctx: &AudioContext<'_>,
         nodes: &mut dyn AudioInstances,
@@ -149,6 +218,7 @@ impl Engine {
         start: usize,
         frames: usize,
     ) {
+        let program = &prepared.program;
         let block = ctx.frames as usize;
         let Ok(schedule) = ScheduleView::from_parts(
             ctx.lanes,
@@ -281,9 +351,15 @@ impl Engine {
                 } => {
                     // Worked out before the pool is split, because that borrow
                     // covers the rest of the arm.
-                    let heard = notes.map(|buf| {
-                        self.note_slice(buf, (first_row, end_row), start..start + frames)
-                    });
+                    let rows = (first_row, end_row);
+                    let events: &[Event] = match notes.as_slice() {
+                        [] => &[],
+                        [(0, buf)] => {
+                            let range = self.note_slice(*buf, rows, start..start + frames);
+                            &self.notes.bufs[*buf as usize].events[range]
+                        }
+                        wires => prepared.child_events.merge(self, wires, rows, win),
+                    };
                     // The compiler guarantees these differ, so the two regions
                     // cannot overlap and `split_at_mut` is enough to prove it.
                     let span = MAX_BUFFER_CHANNELS * self.stride;
@@ -325,13 +401,6 @@ impl Engine {
                                 .copy_from_slice(&source[from..from + frames]);
                         }
                     }
-                    // An unwired notes port hears nothing, which is not the
-                    // same as hearing an empty buffer only because this chunk
-                    // was quiet.
-                    let events: &[Event] = match (notes, heard) {
-                        (Some(buf), Some(range)) => &self.notes.bufs[*buf as usize].events[range],
-                        _ => &[],
-                    };
                     // Counted here, where the note is actually handed over, and
                     // not where a wire branches: a branch a gate later swallows
                     // would never be counted back down, and the note would
@@ -341,14 +410,12 @@ impl Engine {
                             Event::Note(NoteEvent::NoteOn {
                                 note_id: Some(id),
                                 port,
+                                channel,
+                                key,
                                 ..
-                            }) => {
-                                if nodes.reports_note_end(*instance, *port) {
-                                    self.ledger.delivered(*id);
-                                } else {
-                                    self.ledger.delivered_with_fallback(*id, *instance, *port);
-                                }
-                            }
+                            }) => self
+                                .ledger
+                                .delivered_to(*id, *instance, *port, *channel, *key),
                             Event::Note(NoteEvent::NoteOff {
                                 note_id: Some(id),
                                 port,

@@ -160,6 +160,7 @@ fn partial_activation_can_be_retried() {
     host.load(2, &path, None).unwrap();
     let mono = subhost_adapter::InstanceIo {
         instance: 2,
+        note_inputs: vec![],
         input_channels: 2,
         output_channels: 1,
         aux_inputs: vec![],
@@ -199,6 +200,7 @@ fn activation_validates_lanes_and_instance_io() {
     );
     let mut io = InstanceIo {
         instance: 0,
+        note_inputs: vec![],
         input_channels: 2,
         output_channels: 2,
         aux_inputs: vec![],

@@ -106,7 +106,7 @@ impl Shared {
         candidate.replace_plugin(node, reference, ports)?;
         let mut children = self.main().children.clone();
         children.insert(node, source);
-        let mut program = Self::compile_graph(candidate.graph(), &children)?;
+        let (mut program, mut links) = Self::compile_graph(candidate.graph(), &children)?;
         Self::project_slots(
             &mut self.main().host,
             &children,
@@ -116,7 +116,7 @@ impl Shared {
         let processors = self.activate_processors(&program, resolution)?;
         let latencies = Self::read_latencies(&mut self.main().host, &children);
         if candidate.edit_graph(|g| Self::set_latencies(g, latencies))? {
-            program = Self::compile_graph(candidate.graph(), &children)?;
+            (program, links) = Self::compile_graph(candidate.graph(), &children)?;
         }
         {
             let mut patch = self.patch();
@@ -134,7 +134,7 @@ impl Shared {
             patch.notifications.clear_child(node);
         }
         self.main().children = children;
-        self.install_program(program, resolution, processors);
+        self.install_program(program, links, resolution, processors);
         Ok(())
     }
 }

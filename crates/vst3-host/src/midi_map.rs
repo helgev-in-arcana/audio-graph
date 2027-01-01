@@ -25,6 +25,7 @@ const CHANNELS: usize = 16;
 #[derive(Default)]
 pub struct MidiMap {
     buses: Vec<MidiBus>,
+    pedals: std::collections::BTreeMap<u32, Pedal>,
 }
 
 struct MidiBus {
@@ -32,9 +33,14 @@ struct MidiBus {
     entries: Vec<Option<u32>>,
 }
 
+struct Pedal {
+    port: i16,
+    down: bool,
+}
+
 impl MidiMap {
     pub fn build(mapping: Option<&ComPtr<IMidiMapping>>, widths: &[u16]) -> MidiMap {
-        let buses = widths
+        let buses: Vec<_> = widths
             .iter()
             .enumerate()
             .map(|(index, &channels)| {
@@ -60,7 +66,35 @@ impl MidiMap {
                 MidiBus { channels, entries }
             })
             .collect();
-        MidiMap { buses }
+        Self::from_buses(buses)
+    }
+
+    fn from_buses(buses: Vec<MidiBus>) -> Self {
+        let mut pedals = std::collections::BTreeMap::new();
+        for (port, bus) in buses.iter().enumerate() {
+            for channel in bus.entries.as_chunks::<COUNT>().0 {
+                for id in [channel[64], channel[66]].into_iter().flatten() {
+                    pedals.insert(
+                        id,
+                        Pedal {
+                            port: port as i16,
+                            down: false,
+                        },
+                    );
+                }
+            }
+        }
+        // A shared parameter would lift the pedal on another input too.
+        if !pedals.is_empty() && buses.len() > 1 {
+            for (port, bus) in buses.iter().enumerate() {
+                for id in bus.entries.iter().flatten() {
+                    if pedals.get(id).is_some_and(|p| p.port != port as i16) {
+                        pedals.remove(id);
+                    }
+                }
+            }
+        }
+        Self { buses, pedals }
     }
 
     /// A missing channel can target any active bus, even when the event
@@ -91,7 +125,19 @@ impl MidiMap {
         for &(channel, controller, id) in assignments {
             entries[channel as usize * COUNT + usize::from(controller)] = Some(id);
         }
-        map
+        Self::from_buses(map.buses)
+    }
+
+    pub fn pedals(&self, port: i16) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.pedals
+            .iter()
+            .filter_map(move |(&id, p)| (p.port == port).then_some((id, p.down)))
+    }
+
+    pub fn record(&mut self, id: u32, pedal_down: bool) {
+        if let Some(p) = self.pedals.get_mut(&id) {
+            p.down = pedal_down;
+        }
     }
 
     pub fn param(&self, port: i16, channel: i16, controller: u16) -> Option<u32> {
@@ -104,5 +150,24 @@ impl MidiMap {
             .get(port as usize)?
             .entries
             .get(channel * COUNT + usize::from(controller))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Releasing one bus must not move a parameter also mapped from another bus.
+    #[test]
+    fn only_exclusive_pedals_can_be_released() {
+        let bus = |assignments: &[(i16, u16, u32)]| {
+            MidiMap::from_assignments(assignments).buses.pop().unwrap()
+        };
+        let map = MidiMap::from_buses(vec![
+            bus(&[(0, 64, 8), (1, 66, 9)]),
+            bus(&[(0, 1, 9), (0, 64, 10)]),
+        ]);
+        assert_eq!(map.pedals(0).collect::<Vec<_>>(), [(8, false)]);
+        assert_eq!(map.pedals(1).collect::<Vec<_>>(), [(10, false)]);
     }
 }

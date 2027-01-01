@@ -144,14 +144,9 @@ pub enum AudioOp {
         /// common case; more only when a patch reads a plugin's extra
         /// outputs.
         output_buses: Vec<u16>,
-        /// The note buffer this instance hears, or `None` when nothing is
-        /// wired to its notes port.
-        ///
-        /// `None` rather than an empty buffer because an unwired instrument
-        /// has to hear nothing: handing every instance whatever the DAW sent
-        /// is the tempting default and the wrong one — two synths then play in
-        /// unison whatever the patch says.
-        notes: Option<NoteBuf>,
+        /// Native input and source buffer per wire. A shared buffer can
+        /// intentionally reach more than one input on the same child.
+        notes: Vec<(u16, NoteBuf)>,
     },
     /// Copy one bus out of a plugin's output region.
     ///

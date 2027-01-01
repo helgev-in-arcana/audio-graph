@@ -67,6 +67,7 @@ fn partial_activation_is_fully_returned() {
     host.load(1, &path, None).unwrap();
     let incompatible = InstanceIo {
         instance: 1,
+        note_inputs: vec![],
         input_channels: 2,
         output_channels: 1,
         aux_inputs: Vec::new(),

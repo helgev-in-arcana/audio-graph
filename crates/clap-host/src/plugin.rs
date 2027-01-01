@@ -1247,6 +1247,9 @@ impl SubPluginProcessor for ClapProcessor {
 
         self.in_events.clear();
         self.out_events.clear();
+        if !events.is_empty() {
+            self.note_inputs.begin_batch();
+        }
 
         // Main-thread edits go in first, at offset 0, so this block's own
         // event stream still overrides them.
@@ -1325,6 +1328,9 @@ impl SubPluginProcessor for ClapProcessor {
         };
 
         self.steady_time += i64::from(frames);
+        if status != CLAP_PROCESS_ERROR && !events.is_empty() {
+            self.note_inputs.commit_batch();
+        }
         if self
             .out_events
             .drain_into(out_events, |id| self.ranges.writable(id))
@@ -1349,6 +1355,7 @@ impl SubPluginProcessor for ClapProcessor {
             let _guard = AudioThreadGuard::enter();
             unsafe { reset(self.plugin) };
         }
+        self.note_inputs.reset();
         // `steady_time` keeps counting: CLAP requires it to advance by at
         // least the frames of every call, reset or not.
     }
@@ -1642,15 +1649,24 @@ unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
     Ok(layout)
 }
 
+#[derive(Clone, Copy, Default)]
+struct NoteRoute {
+    dialects: NoteDialects,
+    // A native choke stops voices, but does not reset MIDI controllers.
+    // One bit per channel for sustain and sostenuto, including half-pedaling.
+    delivered: [u16; 2],
+    staged: [u16; 2],
+}
+
 struct NoteInputs {
-    dialects: Vec<NoteDialects>,
+    routes: Vec<NoteRoute>,
     wildcard_ports: Vec<i16>,
     midi_only: bool,
 }
 
 impl NoteInputs {
     fn bind(inputs: &[NoteInput], ports: Option<&[u16]>) -> Result<Self> {
-        let mut dialects = vec![NoteDialects::NONE; inputs.len()];
+        let mut routes = vec![NoteRoute::default(); inputs.len()];
         if let Some(ports) = ports {
             for &port in ports {
                 let index = usize::from(port);
@@ -1659,12 +1675,12 @@ impl NoteInputs {
                         "unavailable note input {port}"
                     )));
                 };
-                dialects[index] = input.supported;
+                routes[index].dialects = input.supported;
             }
         } else {
-            for (dialect, input) in dialects.iter_mut().zip(inputs) {
+            for (route, input) in routes.iter_mut().zip(inputs) {
                 if input.routable {
-                    *dialect = input.supported;
+                    route.dialects = input.supported;
                 }
             }
         }
@@ -1673,26 +1689,81 @@ impl NoteInputs {
         // reach deselected ports, so constrain it before entering the plugin.
         let mut wildcard_ports = Vec::new();
         let mut midi_only = false;
-        for (index, dialect) in dialects.iter().enumerate() {
-            if dialect.contains(NoteDialects::CLAP) {
+        for (index, route) in routes.iter().enumerate() {
+            if route.dialects.contains(NoteDialects::CLAP) {
                 if ports.is_some() {
                     wildcard_ports.push(index as i16);
                 } else if wildcard_ports.is_empty() {
                     wildcard_ports.push(-1);
                 }
-            } else if dialect.contains(NoteDialects::MIDI) {
+            } else if route.dialects.contains(NoteDialects::MIDI) {
                 midi_only = true;
             }
         }
         Ok(Self {
-            dialects,
+            routes,
             wildcard_ports,
             midi_only,
         })
     }
 
-    fn push(&self, note: NoteEvent, events: &mut InputEvents) -> std::result::Result<(), ()> {
-        if note.port() == -1 {
+    // A choke must see earlier CCs in the batch, but an invalid release or
+    // capacity error can still prevent the entire batch reaching the plugin.
+    fn begin_batch(&mut self) {
+        for route in &mut self.routes {
+            route.staged = route.delivered;
+        }
+    }
+
+    fn commit_batch(&mut self) {
+        for route in &mut self.routes {
+            route.delivered = route.staged;
+        }
+    }
+
+    fn reset(&mut self) {
+        for route in &mut self.routes {
+            route.delivered = [0; 2];
+            route.staged = [0; 2];
+        }
+    }
+
+    fn push(&mut self, note: NoteEvent, events: &mut InputEvents) -> std::result::Result<(), ()> {
+        if let NoteEvent::Choke {
+            port,
+            sample_offset,
+        } = note
+        {
+            let Some(route) = self.routes.get_mut(port as usize) else {
+                return Ok(());
+            };
+            let native = route.dialects.contains(NoteDialects::CLAP);
+            if route.dialects.contains(NoteDialects::MIDI) {
+                let [sustain, sostenuto] = std::mem::take(&mut route.staged);
+                for channel in 0..16 {
+                    let mut release = |cc| {
+                        events.push(&Event::Note(NoteEvent::Midi {
+                            port,
+                            data: [0xb0 | channel, cc, 0],
+                            sample_offset,
+                        }));
+                    };
+                    if !native || sustain & (1 << channel) != 0 {
+                        release(64);
+                    }
+                    if !native || sostenuto & (1 << channel) != 0 {
+                        release(66);
+                    }
+                    if !native {
+                        release(123);
+                        release(120);
+                    }
+                }
+            }
+            if native {
+                events.push(&Event::Note(note));
+            }
+        } else if note.port() == -1 {
             if self.midi_only && matches!(note, NoteEvent::NoteOff { .. }) {
                 return Err(());
             }
@@ -1707,7 +1778,7 @@ impl NoteInputs {
                     }
                 }
             }
-        } else if let Some(note) = note_for_input(note, &self.dialects)? {
+        } else if let Some(note) = note_for_input(note, &mut self.routes)? {
             events.push(&Event::Note(note));
         }
         Ok(())
@@ -1719,12 +1790,13 @@ impl NoteInputs {
 // resets held notes on an error, before accepting another block.
 fn note_for_input(
     note: NoteEvent,
-    inputs: &[NoteDialects],
+    inputs: &mut [NoteRoute],
 ) -> std::result::Result<Option<NoteEvent>, ()> {
     let port = note.port();
-    let Some(&supported) = inputs.get(port as usize) else {
+    let Some(input) = inputs.get_mut(port as usize) else {
         return Ok(None);
     };
+    let supported = input.dialects;
     if matches!(note, NoteEvent::NoteEnd { .. }) {
         return Ok(None);
     }
@@ -1749,7 +1821,21 @@ fn note_for_input(
             Ok(None)
         };
     }
-    Ok(note.to_midi().map(|data| NoteEvent::Midi {
+    let Some(data) = note.to_midi() else {
+        return Ok(None);
+    };
+    if supported.contains(NoteDialects::CLAP)
+        && let [status @ 0xb0..=0xbf, cc @ (64 | 66), value] = data
+    {
+        let channels = &mut input.staged[usize::from(cc == 66)];
+        let bit = 1 << (status & 0x0f);
+        if value == 0 {
+            *channels &= !bit;
+        } else {
+            *channels |= bit;
+        }
+    }
+    Ok(Some(NoteEvent::Midi {
         port,
         data,
         sample_offset: note.sample_offset(),
@@ -1847,7 +1933,13 @@ mod tests {
     /// An unavailable port or dialect must never play a key on the first port.
     #[test]
     fn midi_conversion_is_scoped_to_the_addressed_input() {
-        let inputs = [NoteDialects::CLAP, NoteDialects::MIDI, NoteDialects::MIDI2];
+        let mut inputs =
+            [NoteDialects::CLAP, NoteDialects::MIDI, NoteDialects::MIDI2].map(|dialects| {
+                NoteRoute {
+                    dialects,
+                    ..Default::default()
+                }
+            });
         let off = |port, key| NoteEvent::NoteOff {
             port,
             key,
@@ -1856,18 +1948,21 @@ mod tests {
             velocity: 0.,
             sample_offset: 9,
         };
-        assert_eq!(note_for_input(off(0, 60), &inputs), Ok(Some(off(0, 60))));
         assert_eq!(
-            note_for_input(off(1, 60), &inputs),
+            note_for_input(off(0, 60), &mut inputs),
+            Ok(Some(off(0, 60)))
+        );
+        assert_eq!(
+            note_for_input(off(1, 60), &mut inputs),
             Ok(Some(NoteEvent::Midi {
                 port: 1,
                 data: [0x84, 60, 0],
                 sample_offset: 9
             }))
         );
-        assert!(note_for_input(off(1, -1), &inputs).is_err());
+        assert!(note_for_input(off(1, -1), &mut inputs).is_err());
         for note in [off(2, 60), off(3, 60)] {
-            assert_eq!(note_for_input(note, &inputs), Ok(None));
+            assert_eq!(note_for_input(note, &mut inputs), Ok(None));
         }
     }
 
@@ -1886,7 +1981,7 @@ mod tests {
         };
         let inputs = [native, midi, native, NoteInput::default()];
         assert!(NoteInputs::bind(&inputs, Some(&[3])).is_err());
-        let all = NoteInputs::bind(&inputs, None).unwrap();
+        let mut all = NoteInputs::bind(&inputs, None).unwrap();
         assert_eq!(all.wildcard_ports, [-1]);
         let release = NoteEvent::NoteOff {
             note_id: None,
@@ -1898,7 +1993,7 @@ mod tests {
         };
         let mut events = InputEvents::new(1);
         assert!(all.push(release, &mut events).is_err());
-        let sparse = NoteInputs::bind(&inputs, Some(&[2, 0, 2])).unwrap();
+        let mut sparse = NoteInputs::bind(&inputs, Some(&[2, 0, 2])).unwrap();
         assert_eq!(sparse.wildcard_ports, [0, 2]);
         let expression = NoteEvent::Expression {
             note_id: None,
@@ -1911,6 +2006,88 @@ mod tests {
         };
         assert!(sparse.push(expression, &mut events).is_err());
         assert!(events.overflowed);
+    }
+
+    /// A native choke silences voices but cannot lift MIDI pedals held on that input.
+    #[test]
+    fn a_native_choke_lifts_only_the_addressed_inputs_held_pedals() {
+        use clap_sys::events::{CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE, clap_event_midi};
+
+        let native = NoteInput {
+            supported: NoteDialects::CLAP,
+            routable: true,
+            ..Default::default()
+        };
+        let both = NoteInput {
+            supported: NoteDialects::CLAP | NoteDialects::MIDI,
+            ..native
+        };
+        let mut inputs = NoteInputs::bind(&[native, both, both], None).unwrap();
+        let mut events = InputEvents::new(8);
+        inputs.begin_batch();
+        for (port, data) in [
+            (0, [0xb0, 64, 127]),
+            (1, [0xb2, 64, 127]),
+            (1, [0xb2, 66, 127]),
+            (1, [0xb2, 66, 0]),
+            (1, [0xbf, 66, 127]),
+            (2, [0xb0, 66, 127]),
+        ] {
+            let cc = NoteEvent::from_midi(port, data, 0);
+            inputs.push(cc, &mut events).unwrap();
+        }
+        inputs.commit_batch();
+
+        let choke = |port| NoteEvent::Choke {
+            port,
+            sample_offset: 3,
+        };
+        let mut one = InputEvents::new(1);
+        inputs.begin_batch();
+        inputs.push(choke(1), &mut one).unwrap();
+        assert!(one.overflowed);
+
+        for (port, expected) in [
+            (1, &[[0xb2, 64, 0], [0xbf, 66, 0]][..]),
+            (1, &[]),
+            (0, &[]),
+            (2, &[[0xb0, 66, 0]]),
+        ] {
+            events.clear();
+            inputs.begin_batch();
+            inputs.push(choke(port), &mut events).unwrap();
+            inputs.commit_batch();
+            let raw = events.as_raw();
+            // The list owns the events until the next clear.
+            unsafe {
+                assert_eq!((*raw).size.unwrap()(raw) as usize, expected.len() + 1);
+                let get = (*raw).get.unwrap();
+                for (i, data) in expected.iter().enumerate() {
+                    let header = get(raw, i as u32);
+                    assert_eq!((*header).type_, CLAP_EVENT_MIDI);
+                    let midi = &*header.cast::<clap_event_midi>();
+                    assert_eq!(
+                        (midi.port_index, midi.header.time, midi.data),
+                        (port as u16, 3, *data)
+                    );
+                }
+                assert_eq!(
+                    (*get(raw, expected.len() as u32)).type_,
+                    CLAP_EVENT_NOTE_CHOKE
+                );
+            }
+        }
+
+        events.clear();
+        inputs.begin_batch();
+        let held = NoteEvent::from_midi(1, [0xb2, 64, 127], 0);
+        inputs.push(held, &mut events).unwrap();
+        inputs.commit_batch();
+        inputs.reset();
+        inputs.begin_batch();
+        one.clear();
+        inputs.push(choke(1), &mut one).unwrap();
+        assert!(!one.overflowed);
     }
 
     fn port(name: &str, channels: u16, is_main: bool) -> BusInfo {

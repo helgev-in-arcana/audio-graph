@@ -641,10 +641,16 @@ impl SubHost {
         // lane times every row would be room for parameters nothing is bound
         // to.
         let rows = rows_for(config.max_block_size, self.resolution) + 1;
-        let capacity = |targets: usize| {
+        let capacity = |targets: usize, ports: usize| {
+            // A rewired input can release a full chord and send one choke
+            // before the new wire delivers a full block in the same call.
+            let incoming = ports
+                .checked_mul(2 * InstanceIo::EVENTS_PER_NOTE_INPUT + 1)
+                .ok_or("event capacity overflow")?
+                .max(INCOMING_EVENT_CAPACITY);
             targets
                 .checked_mul(rows)
-                .and_then(|n| n.checked_add(INCOMING_EVENT_CAPACITY))
+                .and_then(|n| n.checked_add(incoming))
                 .filter(|n| {
                     *n <= isize::MAX as usize / size_of::<Event>() && *n <= i32::MAX as usize
                 })
@@ -659,15 +665,20 @@ impl SubHost {
             };
             let loaded = loaded.get_mut();
             let targets = loaded.targets_for(&self.slots, self.config.target_priority, direct)?;
-            let capacity = capacity(targets.len())?;
+            let entry = io.iter().find(|e| e.instance as usize == instance);
+            let ports = entry.map(|io| io.note_inputs.as_slice());
+            let capacity = capacity(targets.len(), ports.map_or(0, <[_]>::len))?;
             let config = AudioConfig {
                 max_input_events: capacity as u32,
-                ..match io.iter().find(|e| e.instance as usize == instance) {
+                ..match entry {
                     Some(entry) => entry.configure(config)?,
                     None => config,
                 }
             };
-            let processor = loaded.plugin.activate(config).map_err(|e| e.to_string())?;
+            let processor = loaded
+                .plugin
+                .activate_with_note_inputs(config, ports)
+                .map_err(|e| e.to_string())?;
             let latency = loaded.plugin.latency_samples();
             let note_end_ports = loaded
                 .plugin
@@ -675,7 +686,9 @@ impl SubHost {
                 .note_inputs
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.reports_note_end())
+                .filter(|(i, p)| {
+                    p.reports_note_end() && ports.is_none_or(|ports| ports.contains(&(*i as u16)))
+                })
                 .filter_map(|(i, _)| i16::try_from(i).ok())
                 .collect();
             let interpolation = loaded.plugin.capabilities().param_interpolation;
@@ -773,6 +786,15 @@ pub struct SubHostProcessor {
 }
 
 impl SubHostProcessor {
+    pub fn reports_note_end(&self, port: i16) -> bool {
+        self.note_end_ports.contains(&port)
+    }
+
+    /// Prefix the next chunk with a release, before a key can be struck again.
+    pub fn queue_release(&mut self, event: plugin_host::NoteEvent) -> bool {
+        push(&mut self.scratch, Event::Note(event))
+    }
+
     pub fn source(&self) -> InstanceId {
         self.source
     }
@@ -811,9 +833,9 @@ impl SubHostProcessor {
         }) else {
             buffers.clear_output();
             self.forget_values();
+            self.scratch.clear();
             return ProcessStatus::Error;
         };
-        self.scratch.clear();
         let mut complete = true;
         // At equal offsets automation precedes incoming events, including
         // the final point of a linear ramp.
@@ -927,6 +949,7 @@ impl SubHostProcessor {
             buffers.clear_output();
             ProcessStatus::Error
         };
+        self.scratch.clear();
         if status == ProcessStatus::Error {
             self.forget_values();
         }
@@ -934,6 +957,7 @@ impl SubHostProcessor {
     }
 
     pub fn reset(&mut self) {
+        self.scratch.clear();
         self.processor.reset();
         // After a reset the sub-plugin's idea of its parameters is no longer
         // something we can assume, so force a resend.
@@ -1018,7 +1042,7 @@ impl crate::instances::AudioInstances for BoundInstances<'_> {
             .entries
             .get(instance as usize)
             .and_then(Option::as_ref)
-            .is_some_and(|processor| processor.note_end_ports.contains(&port))
+            .is_some_and(|processor| processor.reports_note_end(port))
     }
 
     fn process(

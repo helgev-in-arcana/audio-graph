@@ -322,7 +322,7 @@ fn changing_parameter_bindings_keeps_each_block_consistent() {
                 [0.0, 0.0],
             );
             let mut ports = PluginPorts::from_layout(&layout, 0).unwrap();
-            let first_parameter = ports.input_count() + usize::from(ports.accepts_notes);
+            let first_parameter = ports.first_param_input();
             let ids = if reverse { [1, 0] } else { [0, 1] };
             for id in ids {
                 assert!(ports.add_param(id, id.to_string()));

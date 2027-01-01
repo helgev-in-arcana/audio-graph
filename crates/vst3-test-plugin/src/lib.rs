@@ -75,8 +75,16 @@ pub extern "C" fn audit_vst_next_aux_layout(fixed: bool, note_inputs: u8) {
     });
 }
 
+static PLAY_NOTES: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn audit_vst_play_notes() {
+    PLAY_NOTES.store(true, Ordering::Relaxed);
+}
+
 struct GainProcessor {
     gain: AtomicU64,
+    held: Option<[Cell<Option<NoteOnEvent>>; 2]>,
     aux: Option<AuxLayout>,
 }
 
@@ -105,6 +113,9 @@ impl GainProcessor {
     fn new() -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            held: PLAY_NOTES
+                .load(Ordering::Relaxed)
+                .then(|| std::array::from_fn(|_| Cell::new(None))),
             aux: NEXT_AUX_LAYOUT.lock().unwrap().take(),
         }
     }
@@ -139,7 +150,7 @@ impl IComponentTrait for GainProcessor {
             self.audio_bus_count(dir)
         } else if mediaType == MediaTypes_::kEvent as i32
             && dir == BusDirections_::kInput as i32
-            && self.aux.is_some()
+            && (self.aux.is_some() || self.held.is_some())
         {
             2
         } else {
@@ -307,7 +318,14 @@ impl IAudioProcessorTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        if state == 0
+            && let Some(held) = &self.held
+        {
+            for voice in held {
+                voice.set(None);
+            }
+        }
         kResultOk
     }
 
@@ -379,6 +397,37 @@ impl IAudioProcessorTrait for GainProcessor {
         let input_r = slice::from_raw_parts(input_channels[1], num_samples);
         let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
         let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
+
+        // Only a matching release can stop a voice. A processor restart
+        // clears both inputs, so resetting an unrelated voice is observable.
+        if let Some(held) = &self.held {
+            if let Some(events) = ComRef::from_raw(process_data.inputEvents) {
+                for i in 0..events.getEventCount() {
+                    let mut e: Event = std::mem::zeroed();
+                    if events.getEvent(i, &mut e) != kResultOk {
+                        continue;
+                    }
+                    let Some(slot) = held.get(e.busIndex as usize) else {
+                        return kResultFalse;
+                    };
+                    if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
+                        slot.set(Some(e.__field0.noteOn));
+                    } else if e.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
+                        let off = e.__field0.noteOff;
+                        if slot.get().is_some_and(|on| {
+                            (on.channel, on.pitch, on.noteId)
+                                == (off.channel, off.pitch, off.noteId)
+                        }) {
+                            slot.set(None);
+                        }
+                    }
+                }
+            }
+            let level = held.iter().filter(|v| v.get().is_some()).count() as f32 * 0.25;
+            output_l.fill(level);
+            output_r.fill(level);
+            return kResultOk;
+        }
 
         // The routing fixture exposes the native bus and parameter indices on separate channels.
         if self.aux.is_some() && num_samples >= 2 {

@@ -49,7 +49,6 @@ pub struct Wrapper {
     /// notice adds the two, because to the user a note lost here and one lost
     /// inside the graph are the same missing note.
     events_dropped: u64,
-    out_events: InstanceEventSink,
     /// Notes the graph has finished with, to be handed back to the DAW.
     ///
     /// Owned and sized at activate: the audio thread may not allocate, and the
@@ -98,7 +97,6 @@ impl Default for Wrapper {
             daw_slots: Vec::with_capacity(SLOT_COUNT),
             events: Vec::new(),
             events_dropped: 0,
-            out_events: InstanceEventSink::new(),
             ended_notes: Vec::new(),
             input_scratch: Vec::new(),
             daw_inputs: Vec::new(),
@@ -290,7 +288,6 @@ impl Wrapper {
         self.output_scratch = vec![0.0; (self.channels * max_block) as usize];
         self.events = Vec::with_capacity(1024);
         self.events_dropped = 0;
-        self.out_events = InstanceEventSink::with_capacity(256);
         self.ended_notes = Vec::with_capacity(MAX_LIVE_NOTES);
         // Every allocation the audio path needs happens here. `SlotSchedule`
         // is sized for the finest resolution on offer, so the user can change
@@ -373,17 +370,6 @@ impl Wrapper {
             Some(state) => state,
             None => return silence(buffer),
         };
-        if std::mem::take(&mut self.reset_processors)
-            && let Some(processor) = state.processor.as_mut()
-        {
-            processor.reset();
-        }
-        if std::mem::take(&mut state.reset_notes) {
-            self.ended_notes.clear();
-            self.engine.reset_notes(&mut self.ended_notes);
-            report_ended(&self.ended_notes, context);
-        }
-
         // Read off the engine rather than off the compiler, so the DAW is told
         // about a program the audio is already coming out of: a sub-plugin that
         // turns its lookahead on is recompiled around on the main thread, and
@@ -405,7 +391,12 @@ impl Wrapper {
         // while a key is down is asked for *now*; a note arriving in this same
         // block is later than the request and is heard.
         let wanted = self.shared.take_reset();
-        let notes_off = all_notes_off(&self.events);
+        let releases_ok = state.release_disconnected(&mut self.engine);
+        if !releases_ok {
+            self.shared.report_processing_error(state.document);
+        }
+        let notes_off =
+            std::mem::take(&mut state.reset_notes) || !releases_ok || all_notes_off(&self.events);
         if wanted || notes_off {
             self.ended_notes.clear();
             if wanted {
@@ -416,9 +407,12 @@ impl Wrapper {
                 self.engine.reset_notes(&mut self.ended_notes);
             }
             report_ended(&self.ended_notes, context);
-            if let Some(processor) = state.processor.as_mut() {
-                processor.reset();
-            }
+        }
+        let reset_processors = std::mem::take(&mut self.reset_processors);
+        if (reset_processors || wanted || notes_off)
+            && let Some(processor) = state.processor.as_mut()
+        {
+            processor.reset();
         }
 
         // Nothing loaded is not the same as nothing to do: a patch can be a
@@ -427,6 +421,7 @@ impl Wrapper {
         // exists to make visible. The graph runs either way; a plugin node with
         // no plugin behind it produces silence, which `NoInstances` is.
         let granularity = self.shared.granularity(state.resolution);
+        let state = &mut *state;
         let processor = state.processor.as_mut();
 
         self.params.slot_values(&mut self.daw_slots);
@@ -466,14 +461,14 @@ impl Wrapper {
             loop_range_seconds: transport.loop_range_seconds(),
         };
 
-        self.out_events.clear();
+        state.out_events.clear();
         // The engine owns schedule setup and stage ordering. The wrapper only
         // adapts DAW buffers and binds the sub-plugin processors for this block.
         let mut loaded;
         let mut empty = subhost_adapter::NoInstances;
         let nodes: &mut dyn subhost_adapter::AudioInstances = match processor {
             Some(processor) => {
-                loaded = processor.bind(&time, &mut self.out_events);
+                loaded = processor.bind(&time, &mut state.out_events);
                 &mut loaded
             }
             None => &mut empty,
@@ -493,7 +488,7 @@ impl Wrapper {
         // CLAP reports an edit made in the plugin's window while it is
         // processing as an output event, here, rather than through the host
         // context; VST3 reports it there instead.
-        for output in self.out_events.events() {
+        for output in state.out_events.events() {
             if let Event::Param(
                 ParamEvent::GestureBegin { id, .. }
                 | ParamEvent::SetValue {
@@ -506,7 +501,7 @@ impl Wrapper {
                 self.shared.touched().record(output.source, id.0);
             }
         }
-        if self.out_events.overflowed()
+        if state.out_events.overflowed()
             || state
                 .processor
                 .as_ref()
@@ -519,7 +514,7 @@ impl Wrapper {
                 processor.reset();
             }
             report_ended(&self.ended_notes, context);
-            self.out_events.clear();
+            state.out_events.clear();
         }
         self.shared.report_note_losses(
             self.engine.notes_dropped() + self.events_dropped,
@@ -544,7 +539,7 @@ impl Wrapper {
         // sub-plugin and where the sub-plugin's answer comes back.
         settle_notes(
             &mut self.engine,
-            &self.out_events,
+            &state.out_events,
             &mut self.ended_notes,
             context,
         );
@@ -587,10 +582,7 @@ fn settle_notes<P: Plugin>(
     context: &mut impl ProcessContext<P>,
 ) {
     ended.clear();
-    engine.end_block(
-        from_plugins.events().iter().map(|output| &output.event),
-        ended,
-    );
+    engine.end_block(from_plugins.events(), ended);
     report_ended(ended, context);
 }
 

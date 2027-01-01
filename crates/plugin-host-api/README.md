@@ -153,6 +153,11 @@ capacity for the expanded batch. Overflow fails the block before processing.
 VST3 note-offs require a concrete channel and key. A release targeting
 an enabled bus without that address fails the block and requires a reset.
 
+`NoteEvent::Choke` targets one concrete input. CLAP uses a native note choke
+or MIDI pedal and channel-mode messages according to the port's dialect.
+VST3 can release sustain and sostenuto parameters mapped exclusively to that
+input. Supply individual note-offs for held VST3 notes as well.
+
 Note identities remain optional. A missing `note_id` is not replaced by a key
 number, and negative port, channel, or key selectors retain their wildcard
 meaning where the event supports it. MIDI 1 encoding is a separate conversion;
