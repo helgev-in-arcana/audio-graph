@@ -3,8 +3,8 @@
 use std::ffi::c_void;
 
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_END,
-    CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE,
+    CLAP_EVENT_NOTE_END, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
     CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_MOD,
     CLAP_EVENT_PARAM_VALUE, CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION,
     CLAP_NOTE_EXPRESSION_PAN, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING,
@@ -174,6 +174,23 @@ fn encode(event: &Event) -> Option<RawEvent> {
                     CLAP_EVENT_PARAM_GESTURE_END,
                 ),
                 param_id: id.0,
+            };
+        }
+        Event::Note(NoteEvent::Choke {
+            port,
+            sample_offset,
+        }) => {
+            raw.note = clap_event_note {
+                header: header(
+                    size_of::<clap_event_note>(),
+                    sample_offset,
+                    CLAP_EVENT_NOTE_CHOKE,
+                ),
+                port_index: port,
+                note_id: -1,
+                channel: -1,
+                key: -1,
+                velocity: 0.0,
             };
         }
         Event::Note(NoteEvent::NoteOn {

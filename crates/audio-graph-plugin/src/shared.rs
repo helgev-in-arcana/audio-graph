@@ -35,6 +35,7 @@ mod replacement;
 pub(crate) use recovery::ExportStamp;
 use std::array;
 use std::cell::{RefCell, RefMut};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -48,11 +49,12 @@ use crate::state::{PluginRecord, PluginReference, SavedBinding, Settings, base64
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPublisher, compile};
-use audio_graph_engine::{NodeKind, PluginPorts};
+use audio_graph_engine::{Endpoint, NodeKind, PluginPorts, PortType};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
 use subhost_adapter::{
-    DEFAULT_RESOLUTION, InstanceIo, ParamTarget, ResolvedTarget, SubHost, SubHostProcessors,
+    DEFAULT_RESOLUTION, InstanceEventSink, InstanceIo, ParamTarget, ResolvedTarget, SubHost,
+    SubHostProcessors,
 };
 
 use crate::params::WrapperParams;
@@ -110,6 +112,8 @@ pub struct MainState {
     /// on the audio side of the wrapper, and this is needed on the main thread
     /// every time something is re-activated.
     pub instance_io: Vec<InstanceIo>,
+    note_links: NoteLinks,
+    last_publication: u64,
     /// Which sub-plugin parameter each graph-driven lane drives. Read at
     /// activate, like the slot bindings, so a new socket only reaches audio
     /// after a restart.
@@ -117,6 +121,59 @@ pub struct MainState {
     /// The running processors can still use the previous bindings while the canvas has a cycle.
     bound_slots: [Option<ResolvedTarget>; SLOT_COUNT],
     rebind_required: bool,
+}
+
+type NoteLinks = HashSet<((u32, u16), Endpoint, Endpoint)>;
+
+struct Release {
+    instance: u32,
+    port: u16,
+    after: u64,
+}
+
+// A generator can keep its output connected while losing the input that
+// would have carried a held key's release. Follow note wires back from the
+// children, ignoring unrelated branches and the order of rows on the canvas.
+fn child_note_links(graph: &Graph, instances: &[(NodeId, u32)], program: &Program) -> NoteLinks {
+    let mut pending = Vec::new();
+    for io in program
+        .instances()
+        .iter()
+        .filter(|io| !io.note_inputs.is_empty())
+    {
+        let Some(&(id, _)) = instances.iter().find(|(_, index)| *index == io.instance) else {
+            continue;
+        };
+        let Some(node) = graph.node(id) else { continue };
+        let NodeKind::Plugin(child) = &node.kind else {
+            continue;
+        };
+        let ports = node.kind.input_ports();
+        for (socket, bus) in child.ports.note_sockets() {
+            pending.push((
+                (io.instance, bus),
+                Endpoint::new(id, ports[socket as usize].key),
+            ));
+        }
+    }
+
+    let mut links = HashSet::new();
+    while let Some((destination, to)) = pending.pop() {
+        if let Some(from) = graph.source_of(to.node, to.port)
+            && links.insert((destination, from, to))
+            && let Some(source) = graph.node(from.node)
+        {
+            pending.extend(
+                source
+                    .kind
+                    .input_ports()
+                    .into_iter()
+                    .filter(|p| p.ty == PortType::Note)
+                    .map(|p| (destination, Endpoint::new(source.id, p.key))),
+            );
+        }
+    }
+    links
 }
 
 impl MainState {
@@ -198,13 +255,48 @@ pub struct AudioState {
     pub(crate) document: u64,
     /// Missing or failed hosted processors are represented by silence through NoInstances.
     pub(crate) processor: Option<SubHostProcessors>,
+    pub(crate) out_events: InstanceEventSink,
     pub(crate) reset_notes: bool,
+    releases: Vec<Release>,
     /// The parameter resolution `processor` was sized for, and so the one the
     /// audio thread runs at: installed with it, so the two cannot disagree
     /// for the block in between. See [`SubHost::set_resolution`].
     pub(crate) resolution: u32,
     required_publication: u64,
     ready: bool,
+}
+
+impl AudioState {
+    pub(crate) fn release_disconnected(&mut self, engine: &mut audio_graph_engine::Engine) -> bool {
+        if self.releases.is_empty() {
+            return true;
+        }
+        let mut complete = true;
+        self.releases.retain(|r| {
+            if engine.publication() <= r.after {
+                return true;
+            }
+            if let Some(child) = self
+                .processor
+                .as_mut()
+                .and_then(|p| p.get_mut(r.instance as usize))
+            {
+                let port = r.port as i16;
+                complete &= if child.reports_note_end(port) {
+                    // Keep the ID reserved until the child actually reports NOTE_END.
+                    child.queue_release(plugin_host::NoteEvent::Choke {
+                        port,
+                        sample_offset: 0,
+                    })
+                } else {
+                    engine
+                        .release_note_input(r.instance, r.port, |event| child.queue_release(event))
+                };
+            }
+            false
+        });
+        complete
+    }
 }
 
 /// The handle both halves of the plugin hold.
@@ -328,6 +420,8 @@ impl Shared {
                 children: Children::default(),
                 config: None,
                 instance_io: Vec::new(),
+                note_links: HashSet::new(),
+                last_publication: 0,
                 graph_params: Vec::new(),
                 bound_slots: [None; SLOT_COUNT],
                 rebind_required: false,
@@ -337,7 +431,9 @@ impl Shared {
             audio: Mutex::new(AudioState {
                 document: 0,
                 processor: None,
+                out_events: InstanceEventSink::new(),
                 reset_notes: false,
+                releases: Vec::new(),
                 resolution: DEFAULT_RESOLUTION,
                 required_publication: 0,
                 ready: true,
@@ -931,26 +1027,28 @@ impl Shared {
         self.main().config = None;
     }
 
-    fn compile_graph(graph: &Graph, children: &Children) -> Result<Program, String> {
+    fn compile_graph(graph: &Graph, children: &Children) -> Result<(Program, NoteLinks), String> {
         let instances: Vec<_> = children
             .iter()
             .map(|(node, source)| (node, source.index))
             .collect();
-        compile(
+        let program = compile(
             graph,
             audio_graph_engine::CompileEnv {
                 slot_count: SLOT_COUNT,
                 instances: &instances,
             },
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let links = child_note_links(graph, &instances, &program);
+        Ok((program, links))
     }
 
-    fn compile_program(&self) -> Result<Program, String> {
+    fn compile_program(&self) -> Result<(Program, NoteLinks), String> {
         let (epoch, graph) = {
             let patch = self.patch();
             let Some(document) = patch.content.editable() else {
-                return Ok(Program::empty());
+                return Ok((Program::empty(), NoteLinks::new()));
             };
             (patch.document, document.graph().clone())
         };
@@ -969,18 +1067,46 @@ impl Shared {
 
     /// Hands `program` to the audio thread, and tells the editor which of its
     /// registers is which socket.
-    fn hand_over(&self, program: audio_graph_engine::Program) -> u64 {
+    fn hand_over(&self, program: Program, links: NoteLinks) -> u64 {
+        // The old plan can keep playing during preparation. Only the first
+        // block that adopts a newer plan can lose a release path.
+        let mut main = self.main();
+        let lost: std::collections::BTreeSet<_> = main
+            .note_links
+            .difference(&links)
+            .map(|&(destination, _, _)| destination)
+            .collect();
+        if !lost.is_empty() {
+            let mut audio = self.audio();
+            for (instance, port) in lost {
+                if let Some(queued) = audio
+                    .releases
+                    .iter_mut()
+                    .find(|r| (r.instance, r.port) == (instance, port))
+                {
+                    queued.after = main.last_publication;
+                } else {
+                    audio.releases.push(Release {
+                        instance,
+                        port,
+                        after: main.last_publication,
+                    });
+                }
+            }
+        }
+        main.note_links = links;
         self.sockets
             .publishing(self.document_generation(), program.output_registers());
         let publication = self
             .programs
             .publish(program, f64::from(self.sample_rate()));
+        main.last_publication = publication;
         self.sockets.published(publication);
         publication
     }
 
     fn publish(&self, force_rebind: bool) -> Result<(), String> {
-        let mut program = self.compile_program()?;
+        let (mut program, mut links) = self.compile_program()?;
         // A new resolution rebuilds too: the processors' event buffers are
         // sized for the one they were activated at, so changing it is a
         // reactivation — which cuts what the sub-plugins are sounding, and is
@@ -997,7 +1123,7 @@ impl Shared {
         };
         if !rebuild {
             self.latency.store(program.latency(), Ordering::Relaxed);
-            self.hand_over(program);
+            self.hand_over(program, links);
             return Ok(());
         }
 
@@ -1006,13 +1132,13 @@ impl Shared {
         self.suspend();
         let activated = self.activate_processors(&program, resolution);
         if self.refresh_latencies() {
-            program = self.compile_program()?;
+            (program, links) = self.compile_program()?;
         }
         let (processor, result) = match activated {
             Ok(processor) => (processor, Ok(())),
             Err(error) => (None, Err(error)),
         };
-        self.install_program(program, resolution, processor);
+        self.install_program(program, links, resolution, processor);
         if let Err(error) = &result {
             self.main().rebind_required = true;
             self.report_error(self.document_generation(), ErrorSource::Graph, error);
@@ -1039,6 +1165,7 @@ impl Shared {
     fn install_program(
         &self,
         program: Program,
+        links: NoteLinks,
         resolution: u32,
         processor: Option<SubHostProcessors>,
     ) {
@@ -1050,11 +1177,25 @@ impl Shared {
             state.rebind_required = false;
         }
         self.latency.store(program.latency(), Ordering::Relaxed);
-        let publication = self.hand_over(program);
+        // A shared note may produce a separate completion on every wired
+        // input. Reserve a full native output batch only for multi-port plans.
+        let capacity = if program
+            .instances()
+            .iter()
+            .any(|io| io.note_inputs.len() > 1)
+        {
+            2048
+        } else {
+            audio_graph_engine::MAX_LIVE_NOTES
+        };
+        let out_events = InstanceEventSink::with_capacity(capacity);
+        let publication = self.hand_over(program, links);
         *self.audio() = AudioState {
             document: self.document_generation(),
             processor,
+            out_events,
             reset_notes: true,
+            releases: Vec::new(),
             resolution,
             required_publication: publication,
             ready: true,
@@ -1905,7 +2046,7 @@ mod tests {
         shared.suspend();
         shared
             .programs
-            .publish(shared.compile_program().unwrap(), 48_000.0);
+            .publish(shared.compile_program().unwrap().0, 48_000.0);
         assert!(shared.begin_block(&mut engine).is_none());
         assert_eq!(engine.publication(), previous);
         shared.rebind().unwrap();

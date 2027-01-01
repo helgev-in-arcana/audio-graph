@@ -2,10 +2,9 @@
 //! produce a replacement, and the regular reader has the last word on its validity.
 
 use super::{
-    Document, NodeData, NodeRecord, PLUGIN_DATA_VERSION, STATE_VERSION, SavedLink, WrapperState,
-    decode_payload,
+    Document, NodeData, NodeRecord, STATE_VERSION, SavedLink, WrapperState, decode_payload,
     files::{NodeFile, NodePreset},
-    unique_json,
+    plugin_reader_version, unique_json,
 };
 use audio_graph_engine::{
     DelayRead, DelayWrite, Graph, NodeInstanceId, Plugin, PortKey, PortType, builtin_node_types,
@@ -277,7 +276,7 @@ fn inspect(raw: &str, range: Range<usize>, standalone: bool) -> RecoveryNode {
                 .iter()
                 .find(|t| t.type_uuid == data.type_uuid);
             let (name, version) = if data.type_uuid == Plugin::TYPE_ID {
-                ("Plugin", Some(PLUGIN_DATA_VERSION))
+                ("Plugin", Some(plugin_reader_version(data.data_version)))
             } else {
                 metadata.map_or(("Unknown", None), |t| (t.name, Some(t.data_version)))
             };

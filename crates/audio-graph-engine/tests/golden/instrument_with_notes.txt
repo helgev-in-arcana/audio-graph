@@ -27,9 +27,12 @@ Program {
             output_buses: [
                 2,
             ],
-            notes: Some(
-                0,
-            ),
+            notes: [
+                (
+                    0,
+                    0,
+                ),
+            ],
         },
         Output {
             a: 1,
@@ -62,6 +65,9 @@ Program {
     instances: [
         InstanceIo {
             instance: 0,
+            note_inputs: [
+                0,
+            ],
             input_channels: 0,
             aux_inputs: [],
             output_channels: 2,

@@ -173,25 +173,94 @@ fn bad_execution_settings_block_partial_recovery() {
     assert!(report.preview(&[Keep, Keep, Repair], false).is_err());
 }
 
-/// A malformed child chunk can be dropped without losing valid wiring or slot assignments.
-#[test]
-fn corrupt_base64_has_a_scoped_repair() {
-    let mut input: Value = serde_json::from_str(include_str!(
+fn child_project() -> Value {
+    serde_json::from_str(include_str!(
         "../../../compatibility/fixtures/projects/document-v2/missing-child.json"
     ))
+    .unwrap()
+}
+
+fn child_with_note_input() -> Value {
+    let mut input = child_project();
+    let child = &mut input["graph"]["nodes"][2];
+    child["data_version"] = json!(2);
+    let ports = &mut child["data"]["ports"];
+    ports["next_row_id"] = json!(7);
+    ports["note_inputs"] = json!([{"id":6, "bus":1, "native_id":74, "available":false}]);
+    input
+}
+
+/// A malformed child chunk can be dropped without losing valid wiring, slot assignments or dormant inputs.
+#[test]
+fn corrupt_base64_has_a_scoped_repair() {
+    for mut input in [child_project(), child_with_note_input()] {
+        input["graph"]["nodes"][2]["data"]["state"] = json!("not base64!");
+        let report = failure(&input.to_string());
+        assert_eq!(report.nodes()[2].stage, Some(FailureStage::Settings));
+        assert!(report.impact(2, Repair)[0].contains("child state"));
+        let restored = report.preview(&[Keep, Keep, Repair], false).unwrap();
+        let value: Value = serde_json::from_str(&restored.encode().unwrap()).unwrap();
+        input["graph"]["nodes"][2]["data"]["state"] = Value::Null;
+        assert_eq!(value["slots"], input["slots"]);
+        assert_eq!(value["graph"]["links"], input["graph"]["links"]);
+        let child = &value["graph"]["nodes"][2];
+        assert_eq!(
+            child["data_version"],
+            input["graph"]["nodes"][2]["data_version"]
+        );
+        assert_eq!(child["data"], input["graph"]["nodes"][2]["data"]);
+    }
+}
+
+/// Mismatched versions cannot conceal a new socket or authorize dropping the vendor chunk.
+#[test]
+fn plugin_versions_require_their_own_note_input_shape() {
+    for (mut input, version) in [
+        (child_with_note_input(), 1),
+        (child_project(), 2),
+        (child_with_note_input(), 3),
+    ] {
+        input["graph"]["nodes"][2]["data_version"] = json!(version);
+        let raw = input.to_string();
+        let report = failure(&raw);
+        assert_eq!(report.original(), raw.as_bytes());
+        assert!(!report.nodes()[2].can_repair());
+        assert!(!report.nodes()[2].can_reset());
+    }
+    for (version, rows) in [
+        (1, json!([])),
+        (2, json!([])),
+        (2, json!([[6, 1, 74, false]])),
+    ] {
+        let mut input = child_with_note_input();
+        let child = &mut input["graph"]["nodes"][2];
+        child["data_version"] = json!(version);
+        child["data"]["ports"]["note_inputs"] = rows;
+        assert!(Document::decode(&input.to_string()).is_err());
+    }
+}
+
+/// A preset retains dormant note rows, and removing the last row restores the v1 wire format.
+#[test]
+fn only_explicit_additional_note_rows_require_plugin_v2() {
+    let mut doc = Document::decode(&child_with_note_input().to_string()).unwrap();
+    let preset = doc.encode_node(2).unwrap();
+    let file: Value = serde_json::from_str(&preset).unwrap();
+    assert_eq!(file["version"], 1);
+    assert_eq!(file["data_version"], 2);
+    let restored = NodePreset::from_bytes(preset.as_bytes()).unwrap();
+    assert_eq!(restored.kind(), &doc.graph().node(2).unwrap().kind);
+    doc.edit_graph(|g| {
+        let NodeKind::Plugin(plugin) = &mut g.node_mut(2).unwrap().kind else {
+            panic!()
+        };
+        plugin.ports.note_inputs.clear();
+    })
     .unwrap();
-    input["graph"]["nodes"][2]["data"]["state"] = json!("not base64!");
-    let report = failure(&input.to_string());
-    assert!(report.impact(2, Repair)[0].contains("child state"));
-    let restored = report.preview(&[Keep, Keep, Repair], false).unwrap();
-    let value: Value = serde_json::from_str(&restored.encode().unwrap()).unwrap();
-    input["graph"]["nodes"][2]["data"]["state"] = Value::Null;
-    assert_eq!(value["slots"], input["slots"]);
-    assert_eq!(value["graph"]["links"], input["graph"]["links"]);
-    assert_eq!(
-        value["graph"]["nodes"][2]["data"],
-        input["graph"]["nodes"][2]["data"]
-    );
+    let saved: Value = serde_json::from_str(&doc.encode().unwrap()).unwrap();
+    let child = &saved["graph"]["nodes"][2];
+    assert_eq!(child["data_version"], 1);
+    assert!(child["data"]["ports"].get("note_inputs").is_none());
 }
 
 fn activate(wrapper: &mut Wrapper, raw: &str) {

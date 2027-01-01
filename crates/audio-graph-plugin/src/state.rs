@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub const STATE_VERSION: u32 = 2;
 const FIRST_BETA_DOCUMENT_VERSION: u32 = 2;
-pub const PLUGIN_DATA_VERSION: u32 = 1;
+const PLUGIN_DATA_VERSION: u32 = 2;
 pub const THIS_RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 struct DocumentMigration {
@@ -176,14 +176,32 @@ pub(crate) fn validate_product_settings(kind: &NodeKind) -> Result<(), String> {
     }
 }
 
+// Both schemas are still written. The v1 reader supplies an empty list through
+// PluginPorts' default, so a damaged v1 child remains eligible for state repair.
+fn plugin_reader_version(saved: u32) -> u32 {
+    if saved == 1 { 1 } else { PLUGIN_DATA_VERSION }
+}
+
 pub(crate) fn decode_payload(data: NodeData) -> Result<(NodeKind, Option<PluginRecord>), String> {
     if data.type_uuid != Plugin::TYPE_ID {
         let kind = decode_node_data(data).map_err(|e| e.to_string())?;
         validate_product_settings(&kind)?;
         return Ok((kind, None));
     }
-    let payload = audio_graph_engine::migrate_node_data(data, PLUGIN_DATA_VERSION, &[])
-        .map_err(|e| e.to_string())?;
+    let version = plugin_reader_version(data.data_version);
+    let payload =
+        audio_graph_engine::migrate_node_data(data, version, &[]).map_err(|e| e.to_string())?;
+    let ports = payload["ports"].as_object().ok_or("invalid plugin ports")?;
+    match (version, ports.get("note_inputs")) {
+        (1, None) => {}
+        (2, Some(serde_json::Value::Array(rows)))
+            if !rows.is_empty() && rows.iter().all(serde_json::Value::is_object) => {}
+        _ => {
+            return Err(format!(
+                "note inputs do not match plugin data version {version}"
+            ));
+        }
+    }
     let payload: PluginData = serde_json::from_value(payload).map_err(|e| e.to_string())?;
     payload.ports.validate()?;
     if payload
@@ -216,7 +234,11 @@ pub(crate) fn encode_payload(
     let child = child.ok_or("plugin node has no document-owned state")?;
     Ok(NodeData {
         type_uuid: Plugin::TYPE_ID,
-        data_version: PLUGIN_DATA_VERSION,
+        data_version: if plugin.ports.note_inputs.is_empty() {
+            1
+        } else {
+            PLUGIN_DATA_VERSION
+        },
         data: serde_json::to_value(PluginData {
             reference: child.reference.clone(),
             state: child.state.clone(),

@@ -1446,7 +1446,7 @@ fn inject_graph(state: &str, rate: f64) -> Result<String, String> {
         .and_then(|id| u32::try_from(id).ok())
         .ok_or("invalid parameter ID")?;
     let name = binding["param_name"].as_str().unwrap_or("bound");
-    let param_port = ports.input_count() + usize::from(ports.accepts_notes);
+    let param_port = ports.first_param_input();
     if !ports.add_param(param, name) {
         return Err("the parameter socket could not be added".into());
     }
@@ -2866,7 +2866,7 @@ fn inject_sidechain(
     {
         return Err(format!("{} declares no aux input bus", short(comp)));
     }
-    let parameter = comp_ports.input_count() + usize::from(comp_ports.accepts_notes);
+    let parameter = comp_ports.first_param_input();
     if let Some((param, _)) = switch
         && !comp_ports.add_param(param, "SC Active")
     {

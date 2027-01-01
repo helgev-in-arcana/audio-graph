@@ -11,7 +11,9 @@ mod support;
 use harness::{Block, Daw, LIVE, fx_layout};
 use nice_plug::midi::{Channel, Key, VoiceID};
 
-use audio_graph_engine::{AudioIn, AudioOut, DelayRead, DelayWrite, Graph, NodeKind, PortType};
+use audio_graph_engine::{
+    AudioIn, AudioOut, DelayRead, DelayWrite, Graph, NodeId, NodeKind, PortKey, PortType,
+};
 use audio_graph_plugin::{Wrapper, WrapperKind};
 
 /// One block, and the delay's length.
@@ -275,14 +277,15 @@ fn check_processing_failure(name: &str, trigger: impl FnOnce(&Wrapper, &mut Daw)
 
 /// A running wrapper with the fixture wired in to out and notes wired to it.
 fn playing_with_notes(name: &str) -> Wrapper {
+    playing_with_child(&harness::fixture_as_clap(name))
+}
+
+fn playing_with_child(path: &std::path::Path) -> Wrapper {
     let mut wrapper = Wrapper::default();
     wrapper
         .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
         .expect("the wrapper activates");
-    wrapper
-        .shared()
-        .load(&harness::fixture_as_clap(name))
-        .expect("the fixture loads");
+    wrapper.shared().load(path).expect("the fixture loads");
     wrapper.shared().adopt_default_patch();
     wrapper
         .shared()
@@ -304,6 +307,277 @@ fn playing_with_notes(name: &str) -> Wrapper {
         .rebind()
         .expect("the notes reach the plugin");
     wrapper
+}
+
+fn playing_with_vst_notes(name: &str) -> Wrapper {
+    let path = plugin_test_support::copy_as(plugin_test_support::VST3, name);
+    let library = plugin_module::Library::open(&path).unwrap();
+    let enable = library.symbol("audit_vst_play_notes").unwrap();
+    // SAFETY: the fixture exports this no-argument function and is loaded for the call.
+    unsafe { std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn()>(enable)() };
+    playing_with_child(&path)
+}
+
+fn connect_both_inputs(wrapper: &Wrapper) -> (NodeId, PortKey) {
+    let child = wrapper.shared().child_instances()[0].0;
+    let extra = wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+            let node = graph.node_mut(child).unwrap();
+            let NodeKind::Plugin(plugin) = &mut node.kind else {
+                unreachable!()
+            };
+            assert!(plugin.ports.show_note_input(1));
+            let extra = node.kind.input_ports().last().unwrap().key;
+            assert!(graph.connect(source.node, source.port, child, extra));
+            extra
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    (child, extra)
+}
+
+/// Rewiring both ports must fit every old key release and both new streams in the same block.
+#[test]
+fn dense_input_can_follow_a_full_chord_on_both_ports() {
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing_with_vst_notes("dense-rewire.vst3");
+    let (child, extra) = connect_both_inputs(&wrapper);
+    let mut daw = Daw::playing();
+    let mut block = Block::silent(FRAMES);
+    for id in 0..audio_graph_engine::MAX_LIVE_NOTES {
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(id as i32),
+            channel: Channel::Number((id / 128) as u8),
+            key: Key::Number((id % 128) as u8),
+            velocity: 1.,
+        });
+    }
+    block.process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.5);
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let next = graph.add(NodeKind::NoteIn, [0.; 2]);
+            for port in [PortKey::Fixed(0), extra] {
+                assert!(graph.connect(next, PortKey::Fixed(0), child, port));
+            }
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    for _ in 0..subhost_adapter::InstanceIo::EVENTS_PER_NOTE_INPUT {
+        daw.incoming.push(NoteEvent::MidiCC {
+            timing: 0,
+            channel: 0,
+            cc: 7,
+            value: 1.,
+        });
+    }
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    wrapper.tick();
+    assert_eq!(
+        wrapper
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::Processing),
+        None
+    );
+    assert_eq!(block.peak(), 0.);
+}
+
+/// Separate completions for two copies of each voice fit in one block and release each DAW ID once.
+#[test]
+fn a_chord_can_finish_on_two_child_inputs_at_once() {
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing_with_notes("chord.two-notes");
+    connect_both_inputs(&wrapper);
+    let mut daw = Daw::playing();
+    let voices = 129;
+    for id in 0..voices {
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(id),
+            channel: Channel::Number(0),
+            key: Key::Number((id % 128) as u8),
+            velocity: 1.,
+        });
+    }
+    Block::silent(FRAMES).process(&mut wrapper, &mut daw);
+    assert!(daw.outgoing.is_empty());
+    for id in 0..voices {
+        daw.incoming.push(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: VoiceID::ID(id),
+            channel: Channel::Number(0),
+            key: Key::Number((id % 128) as u8),
+            velocity: 0.,
+        });
+    }
+    Block::silent(FRAMES).process(&mut wrapper, &mut daw);
+    wrapper.tick();
+    assert!(
+        wrapper
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::Processing)
+            .is_none()
+    );
+    let mut ended: Vec<_> = daw
+        .outgoing
+        .iter()
+        .filter_map(|event| match event {
+            NoteEvent::VoiceTerminated {
+                voice_id: VoiceID::ID(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, (0..voices).collect::<Vec<_>>());
+}
+
+/// Unplugging one copy of a key preserves the sibling bus and another child.
+#[test]
+fn disconnecting_one_input_keeps_the_other_voices_alive() {
+    use nice_plug::prelude::NoteEvent;
+    let _thread = plugin_host::init_thread().unwrap();
+    for layout in ["two-notes", "midi-input", "vst3"] {
+        let mut wrapper = if layout == "vst3" {
+            playing_with_vst_notes("disconnect.vst3")
+        } else {
+            playing_with_notes(&format!("disconnect.{layout}"))
+        };
+        let shared = wrapper.shared().clone();
+        let child = shared.child_instances()[0].0;
+        let other = shared
+            .add_plugin(
+                &harness::fixture_as_clap(&format!("sibling-{layout}")),
+                [0.; 2],
+            )
+            .unwrap();
+        let extra = shared
+            .edit_graph_data(|graph| {
+                let out = graph
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.kind, NodeKind::AudioOut(_)))
+                    .unwrap()
+                    .id;
+                let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+                let node = graph.node_mut(child).unwrap();
+                let NodeKind::Plugin(plugin) = &mut node.kind else {
+                    unreachable!()
+                };
+                assert!(plugin.ports.show_note_input(1));
+                let extra = node.kind.input_ports().last().unwrap().key;
+                assert!(graph.connect(source.node, source.port, child, extra));
+                assert!(graph.connect(source.node, source.port, other, PortKey::Fixed(0)));
+                support::connect(graph, child, 0, other, 0);
+                support::connect(graph, other, 0, out, 0);
+                extra
+            })
+            .unwrap();
+        shared.publish_graph();
+        let mut daw = Daw::playing();
+        daw.incoming.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: VoiceID::ID(1),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 1.,
+        });
+        let mut block = Block::silent(32);
+        block.process(&mut wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.75, "{layout}");
+        for (port, expected) in [(extra, 0.5), (PortKey::Fixed(0), 0.25)] {
+            shared
+                .edit_graph_data(|g| g.disconnect(child, port))
+                .unwrap();
+            shared.publish_graph();
+            shared.publish_graph();
+            block.fill(0.).process(&mut wrapper, &mut daw);
+            assert_eq!(block.peak(), expected, "{layout}");
+            assert!(daw.outgoing.is_empty());
+        }
+        daw.incoming.push(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: VoiceID::ID(1),
+            channel: Channel::Number(0),
+            key: Key::Number(60),
+            velocity: 0.,
+        });
+        block.fill(0.).process(&mut wrapper, &mut daw);
+        assert_eq!(block.peak(), 0.);
+        assert!(matches!(
+            daw.outgoing.as_slice(),
+            [NoteEvent::VoiceTerminated {
+                voice_id: VoiceID::ID(1),
+                ..
+            }]
+        ));
+    }
+}
+
+/// Cutting an upstream wire must release held keys even if the child still receives CCs.
+#[test]
+fn a_removed_release_path_cannot_leave_a_child_sounding() {
+    use audio_graph_engine::ParamToCc;
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut wrapper = playing_with_notes("upstream-release");
+    let child = wrapper.shared().child_instances()[0].0;
+    let idle = wrapper
+        .shared()
+        .add_plugin(&harness::fixture_as_clap("unused-child"), [0.; 2])
+        .unwrap();
+    let insert = wrapper
+        .shared()
+        .edit_graph_data(|graph| {
+            let source = graph.source_of(child, PortKey::Fixed(0)).unwrap();
+            assert!(graph.connect(source.node, source.port, idle, PortKey::Fixed(0)));
+            let insert = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.; 2]);
+            assert!(graph.connect(source.node, source.port, insert, PortKey::Fixed(1)));
+            assert!(graph.connect(insert, PortKey::Fixed(0), child, PortKey::Fixed(0)));
+            insert
+        })
+        .unwrap();
+    wrapper.shared().publish_graph();
+    let mut daw = Daw::playing();
+    daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: VoiceID::ID(1),
+        channel: Channel::Number(0),
+        key: Key::Number(60),
+        velocity: 1.0,
+    });
+    let mut block = Block::silent(32);
+    block.process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| graph.disconnect(idle, PortKey::Fixed(0)))
+        .unwrap();
+    wrapper.shared().publish_graph();
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.25);
+    wrapper
+        .shared()
+        .edit_graph_data(|graph| graph.disconnect(insert, PortKey::Fixed(1)))
+        .unwrap();
+    wrapper.shared().publish_graph();
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert_eq!(block.peak(), 0.);
+    assert!(daw.outgoing.is_empty(), "choke is not a voice completion");
+    block.fill(0.).process(&mut wrapper, &mut daw);
+    assert!(matches!(
+        daw.outgoing.as_slice(),
+        [nice_plug::prelude::NoteEvent::VoiceTerminated {
+            voice_id: VoiceID::ID(1),
+            ..
+        }]
+    ));
 }
 
 /// The DAW's reset reaches the sub-plugin: a note it was holding is gone in the next block.

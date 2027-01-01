@@ -750,6 +750,29 @@ fn named(event: &Event) -> Option<i32> {
     }
 }
 
+fn child_note(index: u32, note: NoteEvent) -> InstanceEvent {
+    InstanceEvent {
+        source: subhost_adapter::InstanceId {
+            index,
+            generation: 1,
+        },
+        event: Event::Note(note),
+    }
+}
+
+fn note_end(index: u32, port: i16, key: i16, note_id: Option<i32>) -> InstanceEvent {
+    child_note(
+        index,
+        NoteEvent::NoteEnd {
+            note_id,
+            port,
+            channel: 0,
+            key,
+            sample_offset: 0,
+        },
+    )
+}
+
 fn note_on(key: i16, at: u32) -> Event {
     Event::Note(NoteEvent::NoteOn {
         note_id: None,
@@ -831,6 +854,115 @@ fn only_the_wired_instrument_hears_the_daw() {
         heard.0.get(&1).is_none_or(Vec::is_empty),
         "an unwired notes port means silence, not everything"
     );
+}
+
+fn multi_input_synth(graph: &mut Graph, extra: &[u16]) -> NodeId {
+    let native = plugin_host::IoLayout {
+        outputs: vec![plugin_host::BusInfo {
+            name: "main".into(),
+            channels: 2,
+            is_aux: false,
+        }],
+        note_inputs: vec![
+            plugin_host::NoteInput {
+                routable: true,
+                ..Default::default()
+            };
+            8
+        ],
+        ..Default::default()
+    };
+    let mut ports = crate::PluginPorts::from_layout(&native, 0).unwrap();
+    for &port in extra {
+        assert!(ports.show_note_input(port));
+    }
+    let synth = graph.add(NodeKind::Plugin(Plugin { ports }), [0.; 2]);
+    let out = stereo_out(graph);
+    graph.connect_at(synth, 0, out, 0);
+    synth
+}
+
+/// A key split can feed two nonadjacent inputs on one child, including the shared pedal.
+#[test]
+fn sparse_inputs_merge_by_sample_then_native_port() {
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [0.; 2]);
+    let split = graph.add(NodeKind::KeySplit(KeySplit::new([60])), [0.; 2]);
+    let child = multi_input_synth(&mut graph, &[7, 2]);
+    graph.connect_at(notes, 0, split, 0);
+    graph.connect_at(split, 0, child, 1);
+    graph.connect_at(split, 1, child, 2);
+    let program = compile(&graph, SLOTS).unwrap();
+    assert_eq!(program.instances()[0].note_inputs, [0, 2, 7]);
+
+    let pedal = Event::Note(NoteEvent::Cc {
+        port: 0,
+        channel: 0,
+        cc: 64,
+        value: 1.,
+        sample_offset: 3,
+    });
+    let heard = hear(
+        &graph,
+        &[note_on(72, 0), note_on(48, 2), pedal, note_off(72, 6)],
+        &[],
+    );
+    let addresses: Vec<_> = heard.0[&0]
+        .iter()
+        .map(|e| {
+            let Event::Note(n) = e else {
+                panic!("expected a note event")
+            };
+            (e.sample_offset(), n.port(), n.key())
+        })
+        .collect();
+    assert_eq!(
+        addresses,
+        [
+            (0, 7, Some(72)),
+            (2, 2, Some(48)),
+            (3, 2, None),
+            (3, 7, None),
+            (6, 7, Some(72))
+        ]
+    );
+    assert_eq!(named(&heard.0[&0][0]), named(&heard.0[&0][4]));
+}
+
+/// Sharing a full stream between inputs retains every copy and the original per-port order.
+#[test]
+fn one_source_can_fill_multiple_inputs_on_the_same_child() {
+    let mut graph = Graph::new();
+    let notes = graph.add(NodeKind::NoteIn, [0.; 2]);
+    let child = multi_input_synth(&mut graph, &[7, 3, 2, 4]);
+    for socket in 0..5 {
+        graph.connect_at(notes, 0, child, socket);
+    }
+    let events: Vec<_> = (0..NOTE_BUF_CAPACITY)
+        .map(|index| {
+            Event::Note(NoteEvent::Cc {
+                port: 0,
+                channel: 0,
+                cc: (index % 128) as u8,
+                value: 1.,
+                sample_offset: 4,
+            })
+        })
+        .collect();
+    let heard = hear(&graph, &events, &[]);
+    let received = &heard.0[&0];
+    assert_eq!(received.len(), 5 * NOTE_BUF_CAPACITY);
+    for (port, chunk) in [0, 2, 3, 4, 7]
+        .into_iter()
+        .zip(received.as_chunks::<NOTE_BUF_CAPACITY>().0)
+    {
+        for (input, actual) in events.iter().zip(chunk) {
+            let Event::Note(n) = input else {
+                unreachable!()
+            };
+            assert_eq!(*actual, Event::Note(n.with_port(port)));
+        }
+    }
 }
 
 /// A shut gate holds the note-ons back and lets the releases through, so a
@@ -1509,17 +1641,15 @@ fn a_delivered_note_is_reported_only_when_the_plugin_ends_it() {
     engine.end_block(&[], &mut ended);
     assert!(ended.is_empty(), "the synth is still playing it");
 
-    // What a CLAP sub-plugin sends when its voice finishes.
     engine.end_block(
-        &[Event::Note(NoteEvent::NoteEnd {
-            note_id: Some(id),
-            port: 0,
-            channel: 0,
-            key: 60,
-            sample_offset: 0,
-        })],
+        &[note_end(1, 0, 60, Some(id)), note_end(0, 1, 60, Some(id))],
         &mut ended,
     );
+    assert!(
+        ended.is_empty(),
+        "only the actual destination can finish it"
+    );
+    engine.end_block(&[note_end(0, 0, 60, Some(id))], &mut ended);
     assert_eq!(ended.len(), 1, "and now it is not");
 }
 
@@ -1610,14 +1740,17 @@ fn completion_policy_can_differ_between_instances() {
         let id = named(&nodes.heard.0[&1][0]).unwrap();
         let mut ended = Vec::with_capacity(8);
         engine.end_block(
-            &[Event::Note(NoteEvent::NoteOff {
-                note_id: Some(id),
-                port: 0,
-                channel: 0,
-                key: 60,
-                velocity: 0.0,
-                sample_offset: 0,
-            })],
+            &[child_note(
+                1,
+                NoteEvent::NoteOff {
+                    note_id: Some(id),
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    velocity: 0.0,
+                    sample_offset: 0,
+                },
+            )],
             &mut ended,
         );
         assert_eq!(
@@ -1626,16 +1759,7 @@ fn completion_policy_can_differ_between_instances() {
             "native={native}, shut={shut}"
         );
         if native {
-            engine.end_block(
-                &[Event::Note(NoteEvent::NoteEnd {
-                    note_id: Some(id),
-                    port: 0,
-                    channel: 0,
-                    key: 60,
-                    sample_offset: 0,
-                })],
-                &mut ended,
-            );
+            engine.end_block(&[note_end(1, 0, 60, Some(id))], &mut ended);
             assert_eq!(ended.len(), 1);
         }
     }
@@ -4417,7 +4541,8 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
     handoff.send(Box::new(PreparedProgram {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
-        fallback_destinations: Vec::new(),
+        note_destinations: Vec::new(),
+        child_events: Default::default(),
         program,
         publication: 0,
     }));
@@ -4445,7 +4570,8 @@ fn a_longer_max_time_gets_a_longer_ring_and_keeps_what_was_in_it() {
     handoff.send(Box::new(PreparedProgram {
         custom_audio: Vec::new(),
         custom_notes: Vec::new(),
-        fallback_destinations: Vec::new(),
+        note_destinations: Vec::new(),
+        child_events: Default::default(),
         program: wider,
         publication: 0,
     }));
@@ -6334,13 +6460,7 @@ mod audio_note_characterization {
         let (heard, reports) = hear_blocks(&mut engine, 1, &[vec![], vec![]]);
         assert_eq!(notes_only(&heard), [(106, "on", 60), (116, "off", 60)]);
         assert!(reports.iter().all(Vec::is_empty));
-        let finished = Event::Note(NoteEvent::NoteEnd {
-            note_id: named(&heard[0].1),
-            port: 0,
-            channel: 0,
-            key: 60,
-            sample_offset: 0,
-        });
+        let finished = note_end(0, 0, 60, named(&heard[0].1));
         let mut ended = Vec::with_capacity(MAX_LIVE_NOTES);
         engine.end_block([&finished], &mut ended);
         assert_eq!(ended.iter().map(|note| note.key).collect::<Vec<_>>(), [60]);
@@ -6433,13 +6553,7 @@ mod audio_note_characterization {
                 let Event::Note(NoteEvent::NoteOn { note_id, key, .. }) = *event else {
                     return None;
                 };
-                Some(Event::Note(NoteEvent::NoteEnd {
-                    note_id,
-                    port: 0,
-                    channel: 0,
-                    key,
-                    sample_offset: 0,
-                }))
+                Some(note_end(0, 0, key, note_id))
             })
             .collect();
         engine.end_block(&finished, &mut ended);

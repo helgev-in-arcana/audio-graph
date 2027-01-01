@@ -155,6 +155,14 @@ tail; new or changed buffers start empty. Buffer storage and boundary indices
 move together without resizing. Controller emitters resend their current value
 after adoption. This matching runs only when a new program is adopted.
 
+The first note socket on a child keeps its fixed key. Additional note sockets
+follow parameter rows. A child with only its first input wired borrows the
+source slice. Other arrangements merge into shared storage sized for the
+largest fan-in in the prepared program. Equal offsets follow native input
+order, preserving each wire's event order and intentional copies across ports.
+`Engine::end_block` takes tagged `InstanceEvent` references so a completion
+can release only a delivery to that particular child and port.
+
 ### The dependency on `subhost-adapter` points this way on purpose
 
 A plugin node has something behind it, but this crate only ever sees it through

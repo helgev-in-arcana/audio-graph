@@ -76,6 +76,7 @@ pub fn replace_graph(
     for node in &graph.nodes {
         let (type_uuid, data_version, data) = match &node.kind {
             NodeKind::Plugin(plugin) => {
+                plugin.ports.validate()?;
                 let reference = children
                     .iter()
                     .find(|(id, _)| *id == node.id)
@@ -83,7 +84,11 @@ pub fn replace_graph(
                     .ok_or_else(|| format!("plugin node {} has no saved reference", node.id))?;
                 (
                     Plugin::TYPE_ID,
-                    1,
+                    if plugin.ports.note_inputs.is_empty() {
+                        1
+                    } else {
+                        2
+                    },
                     json!({
                         "reference": reference,
                         "state": null,
@@ -233,6 +238,44 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// Merely discovering more note buses must not upgrade the saved plugin payload.
+    #[test]
+    fn only_selected_note_inputs_change_the_payload_version() {
+        use audio_graph_plugin::Document;
+        use plugin_host::{IoLayout, NoteInput};
+        let layout = IoLayout {
+            note_inputs: [42, 74]
+                .map(|id| NoteInput {
+                    id: Some(id),
+                    routable: true,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let mut ports = audio_graph_engine::PluginPorts::from_layout(&layout, 0).unwrap();
+        let mut state: Value = serde_json::from_str(&Document::new().encode().unwrap()).unwrap();
+        for version in [1, 2] {
+            if version == 2 {
+                assert!(ports.show_note_input(1));
+            }
+            let mut graph = Graph::new();
+            graph.add(
+                NodeKind::Plugin(Plugin {
+                    ports: ports.clone(),
+                }),
+                [0.; 2],
+            );
+            let reference = json!({"format":"clap", "plugin_id":"example", "path_hint":"", "display_name":"Test"});
+            replace_single_plugin(&mut state, &graph, reference).unwrap();
+            let written = &state["graph"]["nodes"][0];
+            assert_eq!(written["data_version"], version);
+            let document = Document::decode(&state.to_string()).unwrap();
+            let encoded: Value = serde_json::from_str(&document.encode().unwrap()).unwrap();
+            assert_eq!(encoded["graph"]["nodes"][0]["data"], written["data"]);
+        }
     }
 
     /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
