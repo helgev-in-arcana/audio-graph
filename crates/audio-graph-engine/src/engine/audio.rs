@@ -410,8 +410,12 @@ impl Engine {
                             Event::Note(NoteEvent::NoteOn {
                                 note_id: Some(id),
                                 port,
+                                channel,
+                                key,
                                 ..
-                            }) => self.ledger.delivered_to(*id, *instance, *port),
+                            }) => self
+                                .ledger
+                                .delivered_to(*id, *instance, *port, *channel, *key),
                             Event::Note(NoteEvent::NoteOff {
                                 note_id: Some(id),
                                 port,

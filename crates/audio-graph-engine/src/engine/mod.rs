@@ -623,6 +623,17 @@ impl Engine {
         }
     }
 
+    /// Queue releases before the first block of a rewired child input.
+    /// A full queue requires the same recovery as an overflowing event batch.
+    pub fn release_note_input(
+        &mut self,
+        instance: u32,
+        port: u16,
+        send: impl FnMut(NoteEvent) -> bool,
+    ) -> bool {
+        self.ledger.release_input(instance, port, send)
+    }
+
     /// Settle the block and collect the notes the graph has finished with.
     ///
     /// Each `NoteEnd` releases only the delivery to its source instance and port.

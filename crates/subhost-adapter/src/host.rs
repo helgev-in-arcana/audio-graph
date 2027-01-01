@@ -784,6 +784,17 @@ pub struct SubHostProcessor {
 }
 
 impl SubHostProcessor {
+    /// Prefix the next chunk with a release, before a key can be struck again.
+    /// CLAP's native choke also stops voices waiting for NOTE_END after release.
+    pub fn queue_release(&mut self, event: plugin_host::NoteEvent) -> bool {
+        if let plugin_host::NoteEvent::NoteOff { port, .. } = event
+            && self.note_end_ports.contains(&port)
+        {
+            return true;
+        }
+        push(&mut self.scratch, Event::Note(event))
+    }
+
     pub fn source(&self) -> InstanceId {
         self.source
     }
@@ -822,9 +833,9 @@ impl SubHostProcessor {
         }) else {
             buffers.clear_output();
             self.forget_values();
+            self.scratch.clear();
             return ProcessStatus::Error;
         };
-        self.scratch.clear();
         let mut complete = true;
         // At equal offsets automation precedes incoming events, including
         // the final point of a linear ramp.
@@ -938,6 +949,7 @@ impl SubHostProcessor {
             buffers.clear_output();
             ProcessStatus::Error
         };
+        self.scratch.clear();
         if status == ProcessStatus::Error {
             self.forget_values();
         }
@@ -945,6 +957,7 @@ impl SubHostProcessor {
     }
 
     pub fn reset(&mut self) {
+        self.scratch.clear();
         self.processor.reset();
         // After a reset the sub-plugin's idea of its parameters is no longer
         // something we can assume, so force a resend.

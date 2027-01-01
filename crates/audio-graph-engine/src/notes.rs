@@ -127,6 +127,8 @@ pub struct NoteLedger {
 struct Delivery {
     serial: u64,
     count: u16,
+    channel: i16,
+    key: i16,
 }
 
 #[derive(Debug, PartialEq)]
@@ -515,18 +517,74 @@ impl NoteLedger {
         Some((entry, &mut self.destinations[dest].notes[index]))
     }
 
-    pub(crate) fn delivered_to(&mut self, id: i32, instance: u32, port: i16) {
+    pub(crate) fn delivered_to(
+        &mut self,
+        id: i32,
+        instance: u32,
+        port: i16,
+        channel: i16,
+        key: i16,
+    ) {
         let Some((entry, delivery)) = self.delivery(id, instance, port) else {
             return;
         };
-        if delivery.serial != entry.serial {
+        if delivery.count == 0 || delivery.serial != entry.serial {
             *delivery = Delivery {
                 serial: entry.serial,
                 count: 0,
+                channel,
+                key,
             };
         }
         delivery.count = delivery.count.saturating_add(1);
         self.delivered(id);
+    }
+
+    /// A cut bypasses the graph, so the release uses the address actually
+    /// delivered to the child. A reused note slot belongs to another voice.
+    pub(crate) fn release_input(
+        &mut self,
+        instance: u32,
+        port: u16,
+        mut send: impl FnMut(NoteEvent) -> bool,
+    ) -> bool {
+        let Ok(index) = self
+            .destinations
+            .binary_search_by_key(&(instance, port), |d| d.key)
+        else {
+            return true;
+        };
+        let port = port as i16;
+        for (id, (entry, delivery)) in self
+            .entries
+            .iter_mut()
+            .zip(self.destinations[index].notes.iter_mut())
+            .enumerate()
+        {
+            if !entry.live || entry.serial != delivery.serial || delivery.count == 0 {
+                continue;
+            }
+            let off = NoteEvent::NoteOff {
+                note_id: Some(id as i32),
+                port,
+                channel: delivery.channel,
+                key: delivery.key,
+                velocity: 0.,
+                sample_offset: 0,
+            };
+            for _ in 0..delivery.count {
+                if !send(off) {
+                    return false;
+                }
+            }
+            entry.voices = entry.voices.saturating_sub(delivery.count);
+            delivery.count = 0;
+        }
+        // Pedals and release tails can outlive the last pressed key.
+        send(NoteEvent::Choke {
+            port,
+            sample_offset: 0,
+        })
     }
 
     pub(crate) fn released_to(&mut self, id: i32, instance: u32, port: i16) {
@@ -595,6 +653,35 @@ impl NoteLedger {
 mod tests {
     use super::*;
 
+    /// A disconnected wire releases only outstanding deliveries, at their child addresses.
+    #[test]
+    fn disconnect_uses_the_delivered_channel_and_key() {
+        let mut ledger = NoteLedger::new();
+        ledger.adopt_destinations(&mut vec![
+            NoteDestination::new(2, 0),
+            NoteDestination::new(2, 5),
+        ]);
+        let id = id_of(ledger.translate(on(0, 60, Some(7)))).unwrap();
+        ledger.delivered_to(id, 2, 0, 0, 60);
+        ledger.delivered_to(id, 2, 5, 3, 72);
+        ledger.delivered_to(id, 2, 5, 3, 72);
+        ledger.released_to(id, 2, 5);
+        let mut releases = Vec::new();
+        assert!(ledger.release_input(2, 5, |event| {
+            releases.push(event);
+            true
+        }));
+        assert!(matches!(releases.as_slice(), [
+            NoteEvent::NoteOff {note_id: Some(note), port:5, channel:3, key:72, sample_offset:0, ..},
+            NoteEvent::Choke {port:5, sample_offset:0}
+        ] if *note == id));
+        assert_eq!(ledger.entries[id as usize].voices, 1);
+        ledger.released_to(id, 2, 5);
+        assert_eq!(ledger.entries[id as usize].voices, 1);
+        ledger.released_to(id, 2, 0);
+        assert_eq!(ledger.entries[id as usize].voices, 0);
+    }
+
     /// Delivery ownership survives program swaps and cannot attach to a reused note id.
     #[test]
     fn delivery_ownership_survives_swaps_and_expires_with_the_note() {
@@ -604,7 +691,7 @@ mod tests {
             NoteDestination::new(9, 0),
         ]);
         let id = id_of(ledger.translate(on(0, 60, None))).unwrap();
-        ledger.delivered_to(id, 7, 0);
+        ledger.delivered_to(id, 7, 0, 0, 60);
         ledger.delivered(id);
         ledger.adopt_destinations(&mut vec![
             NoteDestination::new(2, 0),
@@ -625,7 +712,7 @@ mod tests {
         ledger.delivered(next);
         ledger.released_to(next, 7, 0);
         assert_eq!(ledger.entries[next as usize].voices, 1);
-        ledger.delivered_to(next, 7, 0);
+        ledger.delivered_to(next, 7, 0, 0, 60);
         ledger.adopt_destinations(&mut vec![NoteDestination::new(9, 0)]);
         assert_eq!(ledger.entries[next as usize].voices, 1);
     }
@@ -640,8 +727,8 @@ mod tests {
                 NoteDestination::new(7, 5),
             ]);
             let id = id_of(ledger.translate(on(0, 60, Some(42)))).unwrap();
-            ledger.delivered_to(id, 7, 0);
-            ledger.delivered_to(id, 7, 5);
+            ledger.delivered_to(id, 7, 0, 0, 60);
+            ledger.delivered_to(id, 7, 5, 0, 60);
             ledger.translate(off(0, 60, Some(42)));
             if disconnect {
                 ledger.adopt_destinations(&mut vec![NoteDestination::new(7, 5)]);
