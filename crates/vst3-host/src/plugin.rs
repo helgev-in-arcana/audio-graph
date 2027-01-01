@@ -277,7 +277,7 @@ impl Vst3Plugin {
             .map(read_params)
             .transpose()?
             .unwrap_or_default();
-        loaded.io = loaded.read_io_layout()?;
+        (loaded.io, _) = loaded.read_io_layout()?;
         Ok(loaded)
     }
 
@@ -441,7 +441,7 @@ impl Vst3Plugin {
         &self.io
     }
 
-    fn read_io_layout(&self) -> Result<plugin_host_api::IoLayout> {
+    fn read_io_layout(&self) -> Result<(plugin_host_api::IoLayout, i32)> {
         use vst3::Steinberg::Vst::{BusDirections_, BusTypes_, MediaTypes_};
 
         let buses = |media: i32, dir: i32| -> Result<Vec<plugin_host_api::BusInfo>> {
@@ -476,7 +476,8 @@ impl Vst3Plugin {
         let event = MediaTypes_::kEvent as i32;
         let input = BusDirections_::kInput as i32;
         let output = BusDirections_::kOutput as i32;
-        Ok(plugin_host_api::IoLayout {
+        let event_outputs = buses(event, output)?.len() as i32;
+        let layout = plugin_host_api::IoLayout {
             inputs: buses(audio, input)?,
             outputs: buses(audio, output)?,
             note_inputs: buses(event, input)?
@@ -488,8 +489,9 @@ impl Vst3Plugin {
                     ..Default::default()
                 })
                 .collect(),
-            emits_notes: !buses(event, output)?.is_empty(),
-        })
+            emits_notes: event_outputs != 0,
+        };
+        Ok((layout, event_outputs))
     }
 
     /// The class's reported I/O, used to decide whether stereo is workable.
@@ -672,7 +674,7 @@ impl SubPluginMain for Vst3Plugin {
             .map(read_params)
             .transpose()?
             .unwrap_or_default();
-        let io = self.read_io_layout()?;
+        let (io, _) = self.read_io_layout()?;
         let mapping_changed = params.len() != self.params.len()
             || params.iter().zip(&self.params).any(|(a, b)| {
                 (a.id, a.min, a.max, a.default, a.flags) != (b.id, b.min, b.max, b.default, b.flags)
@@ -1126,14 +1128,13 @@ impl SubPluginProcessor for Vst3Processor {
             }
         }
 
-        vst_events::fill_inputs(
+        if !vst_events::fill_inputs(
             events,
             &self.param_map,
             &self.midi_map,
             &self.input_changes,
             &self.input_events,
-        );
-        if self.input_changes.overflowed() || self.input_events.overflowed() {
+        ) {
             buffers.clear_output();
             return ProcessStatus::Error;
         }
@@ -1334,7 +1335,7 @@ fn setup_buses(
     let outputs = arrangements(config.output_channels, config.aux_outputs)?;
     plugin.request_arrangements(&inputs, &outputs);
 
-    let io = plugin.read_io_layout()?;
+    let (io, event_outputs) = plugin.read_io_layout()?;
     let prepare =
         |dir, wanted: &[SpeakerArrangement], buses: &[plugin_host_api::BusInfo], channels: u32| {
             if buses.len() < wanted.len() {
@@ -1424,7 +1425,6 @@ fn setup_buses(
     for (index, &width) in event_channels.iter().enumerate() {
         activate(event as i32, input as i32, index, width != 0)?;
     }
-    let event_outputs = unsafe { component.getBusCount(event as i32, output as i32) };
     for index in 0..event_outputs {
         activate(event as i32, output as i32, index as usize, false)?;
     }

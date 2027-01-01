@@ -184,7 +184,7 @@ pub trait SubPluginMain {
     /// Choose the native input indices addressed by [`NoteEvent::port`](crate::NoteEvent::port).
     /// `None` uses the format default (first VST3 bus, all routable CLAP ports).
     /// `Some(&[])` disables note delivery. Unavailable selections fail activation.
-    /// A sparse selection preserves native numbering. Events for unselected
+    /// A sparse selection preserves native numbering. Note events for unselected
     /// ports are ignored, and all-port releases cover only selected inputs.
     fn activate_with_note_inputs(
         &mut self,
