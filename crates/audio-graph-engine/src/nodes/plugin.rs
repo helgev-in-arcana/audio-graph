@@ -67,7 +67,7 @@ pub struct OutputPort {
 
 /// A user-selected note input. CLAP identifies a port independently of its
 /// current index. VST3 event buses are addressed only by their ordinal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoteInputPort {
     pub id: RowId,
@@ -75,11 +75,15 @@ pub struct NoteInputPort {
     #[serde(deserialize_with = "Option::deserialize")]
     pub native_id: Option<u32>,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_from: Option<PluginIdentity>,
 }
 
 impl NoteInputPort {
     fn targets(&self, bus: u16, native_id: Option<u32>) -> bool {
-        self.native_id == native_id && (native_id.is_some() || self.bus == bus)
+        self.detached_from.is_none()
+            && self.native_id == native_id
+            && (native_id.is_some() || self.bus == bus)
     }
 }
 
@@ -215,16 +219,19 @@ impl PluginPorts {
             }
         }
         buses.clear();
-        let mut ids = std::collections::BTreeSet::new();
-        let mut ordinals = std::collections::BTreeSet::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut ordinals = std::collections::HashSet::new();
         for row in &self.note_inputs {
-            if row.bus == 0 || row.bus > i16::MAX as u16 || (row.available && !self.accepts_notes) {
+            if row.bus == 0
+                || row.bus > i16::MAX as u16
+                || (row.available && (!self.accepts_notes || row.detached_from.is_some()))
+            {
                 return Err(format!("invalid additional note input {}", row.bus));
             }
             // Different dormant CLAP ports can have occupied the same ordinal.
             let unique = match row.native_id {
-                Some(id) => ids.insert(id),
-                None => ordinals.insert(row.bus),
+                Some(id) => ids.insert((&row.detached_from, id)),
+                None => ordinals.insert((&row.detached_from, row.bus)),
             };
             if !unique || (row.available && !buses.insert(row.bus)) {
                 return Err(format!("duplicate note input {}", row.bus));
@@ -376,6 +383,7 @@ impl PluginPorts {
             bus,
             native_id,
             available: true,
+            detached_from: None,
         });
         true
     }

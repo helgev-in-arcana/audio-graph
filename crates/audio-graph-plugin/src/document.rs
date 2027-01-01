@@ -193,23 +193,30 @@ impl Document {
         ports: PluginPorts,
     ) -> Result<(), String> {
         let child = self.children.get_mut(&node).ok_or("no plugin node")?;
-        self.graph.update_plugin_ports(node, ports)?;
         let previous = child.reference.identity();
         let replacement = reference.identity();
+        let NodeKind::Plugin(plugin) = &mut self.graph.node_mut(node).ok_or("no plugin node")?.kind
+        else {
+            return Err("no plugin node".into());
+        };
+        let mut current = plugin.ports.clone();
         if previous != replacement {
-            let NodeKind::Plugin(plugin) =
-                &mut self.graph.node_mut(node).expect("updated plugin").kind
-            else {
-                unreachable!("only plugin nodes accept native ports");
+            // Port IDs and parameter IDs are local to a product. Resolve the
+            // owner before matching any IDs against the new native layout.
+            let switch_owner = |owner: &mut Option<plugin_host::PluginIdentity>| match owner {
+                None => *owner = Some(previous.clone()),
+                Some(id) if *id == replacement => *owner = None,
+                Some(_) => {}
             };
-            for row in &mut plugin.ports.params {
-                match &row.detached_from {
-                    None => row.detached_from = Some(previous.clone()),
-                    Some(owner) if *owner == replacement => row.detached_from = None,
-                    Some(_) => {}
-                }
+            for row in &mut current.params {
+                switch_owner(&mut row.detached_from);
+            }
+            for row in &mut current.note_inputs {
+                switch_owner(&mut row.detached_from);
+                row.available = false;
             }
         }
+        plugin.ports = current.refreshed(ports)?;
         *child = PluginRecord {
             reference,
             state: None,
@@ -406,6 +413,67 @@ mod tests {
             .add_plugin(reference, PluginPorts::default(), [0.0; 2])
             .unwrap();
         (document, first, second)
+    }
+
+    /// Identical port IDs on different products must not redirect a saved note wire.
+    #[test]
+    fn extra_note_inputs_belong_to_the_original_product() {
+        let layout = |ids: &[u32]| {
+            let native = plugin_host::IoLayout {
+                note_inputs: ids
+                    .iter()
+                    .map(|&id| plugin_host::NoteInput {
+                        id: Some(id),
+                        routable: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            PluginPorts::from_layout(&native, 0).unwrap()
+        };
+        let (mut document, node, _) = two_children();
+        let original = document.child(node).unwrap().reference.clone();
+        let other = PluginReference {
+            plugin_id: "other".into(),
+            ..original.clone()
+        };
+        document
+            .replace_plugin(node, original.clone(), layout(&[0, 7]))
+            .unwrap();
+        let expose = |document: &mut Document, bus| {
+            document
+                .edit_graph(|graph| {
+                    let NodeKind::Plugin(plugin) = &mut graph.node_mut(node).unwrap().kind else {
+                        unreachable!()
+                    };
+                    assert!(plugin.ports.show_note_input(bus));
+                    plugin.ports.note_inputs.last().unwrap().id
+                })
+                .unwrap()
+        };
+        let first = expose(&mut document, 1);
+        document
+            .replace_plugin(node, other, layout(&[0, 3, 7]))
+            .unwrap();
+        let NodeKind::Plugin(plugin) = &document.graph().node(node).unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(plugin.ports.note_sockets().collect::<Vec<_>>(), [(0, 0)]);
+        let second = expose(&mut document, 2);
+        document = Document::decode(&document.encode().unwrap()).unwrap();
+        document
+            .replace_plugin(node, original, layout(&[0, 4, 5, 7]))
+            .unwrap();
+        let NodeKind::Plugin(plugin) = &document.graph().node(node).unwrap().kind else {
+            unreachable!()
+        };
+        let rows = &plugin.ports.note_inputs;
+        assert_eq!(
+            (rows[0].id, rows[0].available, rows[0].bus),
+            (first, true, 3)
+        );
+        assert_eq!((rows[1].id, rows[1].available), (second, false));
     }
 
     /// A saved parameter row stays with its original product across unrelated replacements and reloads.
