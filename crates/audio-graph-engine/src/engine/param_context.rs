@@ -1,5 +1,5 @@
 use super::lines::Latch;
-use super::notes::{NoteBuf, key_bit};
+use super::notes::key_bit;
 use crate::ir::{Operand, ParamBindings};
 
 /// A node's inputs can alias or be scattered, so a borrowed lookup avoids
@@ -22,13 +22,13 @@ impl ParamInputs<'_> {
     }
 }
 
-pub(crate) struct ParamNotes<'a> {
-    buffer: &'a NoteBuf,
+pub(crate) struct ParamNotes {
+    struck: u128,
 }
 
-impl ParamNotes<'_> {
+impl ParamNotes {
     pub(crate) fn struck(&self, key: u8) -> bool {
-        key_bit(i16::from(key)).is_some_and(|bit| self.buffer.struck & bit != 0)
+        key_bit(i16::from(key)).is_some_and(|bit| self.struck & bit != 0)
     }
 }
 
@@ -38,7 +38,7 @@ pub(crate) struct ParamEvalContext<'a> {
     pub inputs: ParamInputs<'a>,
     pub outputs: &'a mut [f64],
     pub latch: Option<&'a mut f64>,
-    pub notes: Option<ParamNotes<'a>>,
+    pub notes: Option<ParamNotes>,
 }
 
 impl<'a> ParamEvalContext<'a> {
@@ -46,7 +46,7 @@ impl<'a> ParamEvalContext<'a> {
         bindings: &'a ParamBindings,
         registers: &'a mut [f64],
         latches: &'a mut [Latch],
-        notes: &'a [NoteBuf],
+        struck: Option<u128>,
     ) -> Self {
         let start = usize::from(bindings.outputs.start);
         let end = usize::from(bindings.outputs.end);
@@ -58,9 +58,7 @@ impl<'a> ParamEvalContext<'a> {
             },
             outputs: &mut outputs[..end - start],
             latch: bindings.latch.map(|i| &mut latches[i as usize].value),
-            notes: bindings.notes.map(|i| ParamNotes {
-                buffer: &notes[i as usize],
-            }),
+            notes: struck.map(|struck| ParamNotes { struck }),
         }
     }
 }

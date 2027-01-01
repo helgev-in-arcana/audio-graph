@@ -5,6 +5,48 @@ use super::tremolo::TremoloLine;
 use super::*;
 use crate::ir::{CustomNote, NoteOwnership};
 
+impl Engine {
+    /// Row zero starts after the previous block's tail. A boundary beyond
+    /// the completed rows denotes the current end of the buffer.
+    pub(super) fn note_boundary(&self, buf: u16, row: usize) -> usize {
+        let len = self.notes.bufs[buf as usize].events.len();
+        if row >= self.note_rows {
+            return len;
+        }
+        self.note_marks
+            .get(row)
+            .map_or(len, |marks| (marks[buf as usize] as usize).min(len))
+    }
+
+    pub(super) fn note_range(&self, buf: u16, first: usize, end: usize) -> std::ops::Range<usize> {
+        let from = self.note_boundary(buf, first);
+        from..self.note_boundary(buf, end).max(from)
+    }
+
+    /// A later stage can visit the same rows again, even when a pass-through
+    /// socket aliases the original buffer. Advance a separate reader so that
+    /// looking back never changes the producer's state for the next block.
+    pub(super) fn keys_at(&mut self, buf: u16, stage: Stage, row: usize) -> &Keys {
+        let index = buf as usize;
+        if stage.note_bufs & (1 << buf) != 0 || row >= self.note_rows {
+            return &self.notes.bufs[index].keys;
+        }
+        if row == 0 {
+            return &self.notes.bufs[index].initial;
+        }
+        if self.notes.bufs[index].reader_row != row {
+            let range = self.note_range(buf, row - 1, row);
+            let source = &mut self.notes.bufs[index];
+            if row == 1 {
+                source.reader = source.initial;
+            }
+            source.reader.advance(&source.events[range]);
+            source.reader_row = row;
+        }
+        &self.notes.bufs[index].reader
+    }
+}
+
 /// Two disjoint `&mut` into one pool, for an op that copies between buffers.
 ///
 /// The compiler never gives a filter the same buffer for both ends — a filter
@@ -69,6 +111,15 @@ pub(super) struct NoteBuf {
     /// parameter half walks the rows, plus the last row of the block
     /// before it. See [`NoteState`] and [`Engine::note_marks`].
     pub(super) events: Vec<Event>,
+    pub(super) row: std::ops::Range<usize>,
+    pub(super) keys: Keys,
+    initial: Keys,
+    reader: Keys,
+    reader_row: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Keys {
     /// Which keys are down, one bit each.
     pub(super) held: u128,
     /// Which keys were struck in the row this buffer last carried, so an
@@ -86,27 +137,75 @@ impl NoteBuf {
     pub(super) fn new() -> NoteBuf {
         NoteBuf {
             events: Vec::with_capacity(NOTE_BUF_CAPACITY),
-            held: 0,
-            struck: 0,
-            count: 0,
-            velocity: 0.0,
-            // The absence of a note is not the bottom of the keyboard, for the
-            // same reason a pan sits in the middle.
-            key: 0.5,
+            row: 0..0,
+            keys: Keys::SILENT,
+            initial: Keys::SILENT,
+            reader: Keys::SILENT,
+            reader_row: 0,
         }
     }
 
-    /// Forget what is being played, without touching what is in the buffer.
+    fn row_events(&self) -> &[Event] {
+        &self.events[self.row.clone()]
+    }
+
+    pub(super) fn begin_block(&mut self) {
+        self.initial = self.keys;
+        self.reader_row = 0;
+    }
+
     pub(super) fn silence(&mut self) {
-        self.held = 0;
-        self.struck = 0;
-        self.count = 0;
-        self.velocity = 0.0;
-        self.key = 0.5;
+        self.keys = Keys::SILENT;
+        self.begin_block();
     }
 }
 
-/// What the note half fills in as it runs.
+impl Keys {
+    const SILENT: Self = Self {
+        held: 0,
+        struck: 0,
+        count: 0,
+        velocity: 0.0,
+        // The absence of a note is the middle of the keyboard.
+        key: 0.5,
+    };
+
+    fn advance(&mut self, events: &[Event]) {
+        self.struck = 0;
+        for event in events {
+            match *event {
+                Event::Note(NoteEvent::NoteOn { key, velocity, .. }) => {
+                    self.velocity = velocity;
+                    self.key = f64::from(key).clamp(0.0, 127.0) / 127.0;
+                    self.count = self.count.saturating_add(1);
+                    if let Some(bit) = key_bit(key) {
+                        self.held |= bit;
+                        self.struck |= bit;
+                    }
+                }
+                // NoteEnd is the plugin saying a voice finished, which is not
+                // the player letting go; only a note-off lifts a key.
+                Event::Note(NoteEvent::NoteOff { key, .. }) => {
+                    self.count = self.count.saturating_sub(1);
+                    if let Some(bit) = key_bit(key) {
+                        self.held &= !bit;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn held(&self, key: u8) -> bool {
+        key_bit(i16::from(key)).is_some_and(|bit| self.held & bit != 0)
+    }
+
+    pub(super) fn struck(&self, key: u8) -> bool {
+        key_bit(i16::from(key)).is_some_and(|bit| self.struck & bit != 0)
+    }
+}
+
+/// What the note half fills/// What the note half fills in as it runs.
 ///
 /// Held apart from the stream it reads ([`Engine::translated`]) rather than
 /// beside it, and that is the whole point of the split: the note pass wants
@@ -114,16 +213,8 @@ impl NoteBuf {
 /// taking `&mut self` on a type that owned both could be given neither without
 /// a dance.
 ///
-/// The note ops run once for a row, appending to what the buffers
-/// already hold, and the two readers differ only in where they look: a
-/// parameter op reads everything the buffer holds, which is the stream up to
-/// the boundary it just crossed — the value in force at that instant, which is
-/// what a parameter signal's resolution means. The audio half reads
-/// the rows of its own chunk, found through [`Engine::note_marks`]. Replaying
-/// them per reader instead, into buffers cleared before each replay, would
-/// copy every event twice per note op, and force the generating ops to keep a
-/// private "did it move" state per replay or the first replay would eat the
-/// edge the second has to send.
+/// Each note op appends one row. Later stages can read those same events
+/// through the row boundaries without running a controller or delay again.
 #[derive(Debug)]
 pub(super) struct NoteState {
     /// One per note buffer, allocated in [`Engine::new`] and only ever cleared
@@ -204,7 +295,7 @@ impl NoteState {
     }
 
     /// One row's worth of the note half, appended to what the buffers
-    /// already hold. `base` is where each of them stood beforehand.
+    /// already hold. Each input range covers just this row, even across stages.
     ///
     /// On [`NoteState`] rather than on the engine, so the stream it reads can
     /// be handed in by shared reference from the same call. An engine method
@@ -219,12 +310,15 @@ impl NoteState {
         start: u32,
         frames: u32,
         lanes: &[f64],
-        base: &[usize; MAX_NOTE_BUFS],
+        marks: &mut [u32; MAX_NOTE_BUFS],
         (sample_rate, tempo_bpm): (f64, f64),
         ledger: &mut NoteLedger,
     ) {
         let row = NoteRow::new(lanes, start, frames, sample_rate, tempo_bpm);
         for op in &program.note_ops[stage.notes.range()] {
+            let output = op.output();
+            let start_at = self.bufs[output as usize].events.len();
+            marks[output as usize] = start_at as u32;
             match *op {
                 NoteOp::Input { out, bus } => {
                     // One note bus so far. A second would be a second DAW note
@@ -245,7 +339,6 @@ impl NoteState {
                             event,
                         );
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Emit {
                     a,
@@ -277,28 +370,17 @@ impl NoteState {
                         // the buffer sorted.
                         sample_offset: start,
                     });
-                    match a {
-                        Some(a) => {
-                            let from = base[a as usize];
-                            let (source, dest) =
-                                index_two(&mut self.bufs, a as usize, out as usize);
-                            let (source, dest) = (&source.events, &mut dest.events);
-                            if moved {
-                                NoteState::push(dest, &mut self.dropped, event);
-                            }
-                            for &passed in &source[from.min(source.len())..] {
-                                NoteState::push(dest, &mut self.dropped, passed);
-                            }
-                        }
-                        None => {
-                            let dropped = &mut self.dropped;
-                            if moved {
-                                NoteState::push(
-                                    &mut self.bufs[out as usize].events,
-                                    dropped,
-                                    event,
-                                );
-                            }
+                    if moved {
+                        NoteState::push(
+                            &mut self.bufs[out as usize].events,
+                            &mut self.dropped,
+                            event,
+                        );
+                    }
+                    if let Some(a) = a {
+                        let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
+                        for &passed in source.row_events() {
+                            NoteState::push(&mut dest.events, &mut self.dropped, passed);
                         }
                     }
                 }
@@ -316,19 +398,16 @@ impl NoteState {
                     // loud one.
                     let shut = gate
                         .is_some_and(|lane| !lanes.get(lane as usize).is_some_and(|&v| v >= 0.5));
-                    let from = base[a as usize];
                     let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
-                    let (source, dest) = (&source.events, &mut dest.events);
-                    for &event in &source[from.min(source.len())..] {
+                    for &event in source.row_events() {
                         if shut && matches!(event, Event::Note(NoteEvent::NoteOn { .. })) {
                             continue;
                         }
                         if !passes(&event, mute, channels, controllers) {
                             continue;
                         }
-                        NoteState::push(dest, &mut self.dropped, event);
+                        NoteState::push(&mut dest.events, &mut self.dropped, event);
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Custom { a, out, index } => {
                     run_custom(
@@ -336,11 +415,9 @@ impl NoteState {
                         &mut self.bufs,
                         &mut self.dropped,
                         (a, out),
-                        base[a as usize],
                         &row,
                         ledger,
                     );
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Tremolo {
                     a,
@@ -352,26 +429,23 @@ impl NoteState {
                     let Some(line) = self.tremolos.get_mut(state as usize) else {
                         continue;
                     };
-                    let from = base[a as usize];
                     let (source, dest) = index_two(&mut self.bufs, a as usize, out as usize);
                     line.run_notes(
                         &spec,
                         mute,
-                        &source.events[from.min(source.events.len())..],
+                        source.row_events(),
                         &mut dest.events,
                         &mut self.dropped,
                         (start, frames),
                         (sample_rate, tempo_bpm),
                         ledger,
                     );
-                    self.follow_notes(out, base[out as usize]);
                 }
                 NoteOp::Merge { inputs, count, out } => {
                     let count = usize::from(count).min(MAX_MERGE_INPUTS);
-                    let start_at = base[out as usize];
-                    let mut next = [0usize; MAX_MERGE_INPUTS];
+                    let mut next = [const { 0..0 }; MAX_MERGE_INPUTS];
                     for (slot, &input) in next.iter_mut().zip(&inputs[..count]) {
-                        *slot = base[input as usize].min(self.bufs[input as usize].events.len());
+                        *slot = self.bufs[input as usize].row.clone();
                     }
                     // Which input each event this row added came from,
                     // so a duplicate is judged against the other inputs only.
@@ -382,7 +456,8 @@ impl NoteState {
                         let mut pick: Option<(usize, u32)> = None;
                         for (index, &input) in inputs[..count].iter().enumerate() {
                             let events = &self.bufs[input as usize].events;
-                            if let Some(event) = events.get(next[index]) {
+                            if !next[index].is_empty() {
+                                let event = &events[next[index].start];
                                 let at = event.sample_offset();
                                 if pick.is_none_or(|(_, best)| at < best) {
                                     pick = Some((index, at));
@@ -392,10 +467,10 @@ impl NoteState {
                         let Some((index, _)) = pick else {
                             break;
                         };
-                        let event = self.bufs[inputs[index] as usize].events[next[index]];
-                        next[index] += 1;
+                        let event = self.bufs[inputs[index] as usize].events[next[index].start];
+                        next[index].start += 1;
                         let dest = &self.bufs[out as usize].events;
-                        let added = &dest[start_at.min(dest.len())..];
+                        let added = &dest[start_at..];
                         let seen = added.iter().zip(origin.iter()).any(|(earlier, &from)| {
                             usize::from(from) != index && *earlier == event
                         });
@@ -411,43 +486,11 @@ impl NoteState {
                             event,
                         );
                     }
-                    self.follow_notes(out, base[out as usize]);
                 }
             }
-        }
-    }
-
-    /// Fold a buffer's notes into the tables the key and follow ops read.
-    ///
-    /// Called once per buffer per row, over the events that row
-    /// appended and no others: the tables are a running total, and folding an
-    /// event into them twice would leave a key held after it was let go.
-    pub(super) fn follow_notes(&mut self, buf: u16, from: usize) {
-        let Some(buf) = self.bufs.get_mut(buf as usize) else {
-            return;
-        };
-        buf.struck = 0;
-        for event in &buf.events[from.min(buf.events.len())..] {
-            match *event {
-                Event::Note(NoteEvent::NoteOn { key, velocity, .. }) => {
-                    buf.velocity = velocity;
-                    buf.key = f64::from(key).clamp(0.0, 127.0) / 127.0;
-                    buf.count = buf.count.saturating_add(1);
-                    if let Some(bit) = key_bit(key) {
-                        buf.held |= bit;
-                        buf.struck |= bit;
-                    }
-                }
-                // NoteEnd is the plugin saying a voice finished, which is not
-                // the player letting go; only a note-off lifts a key.
-                Event::Note(NoteEvent::NoteOff { key, .. }) => {
-                    buf.count = buf.count.saturating_sub(1);
-                    if let Some(bit) = key_bit(key) {
-                        buf.held &= !bit;
-                    }
-                }
-                _ => {}
-            }
+            let buf = &mut self.bufs[output as usize];
+            buf.row = start_at..buf.events.len();
+            buf.keys.advance(&buf.events[start_at..]);
         }
     }
 }
@@ -458,13 +501,12 @@ fn run_custom(
     bufs: &mut [NoteBuf],
     dropped: &mut u64,
     (a, out): (u16, u16),
-    from: usize,
     row: &NoteRow<'_>,
     ledger: &mut NoteLedger,
 ) {
     let (source, dest) = index_two(bufs, a as usize, out as usize);
     entry.processor.eval(&mut NoteEvalContext::new(
-        &source.events[from.min(source.events.len())..],
+        source.row_events(),
         NoteWriter::new(&mut dest.events, dropped),
         NoteOwnership::new(ledger),
         &entry.parameters,

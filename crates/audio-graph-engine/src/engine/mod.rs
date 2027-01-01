@@ -55,7 +55,7 @@ use audio::Window;
 pub(crate) use audio_context::{AudioEvalContext, AudioIo, AudioSamples};
 use lines::{DelayLine, DspState, Latch, Lfo, Peek, Slot, adopt_rings, reorder};
 pub(crate) use note_context::NoteEvalContext;
-use notes::{NoteState, key_bit};
+use notes::NoteState;
 pub(crate) use param_context::ParamEvalContext;
 pub(crate) use tremolo::Clock as TremoloClock;
 
@@ -608,6 +608,7 @@ impl Engine {
                 None => pool.events.len(),
             };
             pool.events.drain(..spent);
+            pool.begin_block();
         }
         self.note_rows = 0;
         self.translated.clear();

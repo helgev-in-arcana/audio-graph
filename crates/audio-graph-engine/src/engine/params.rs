@@ -33,8 +33,8 @@ impl Engine {
     /// One stage's parameter and note ops for one row.
     ///
     /// Called once per row, in order, before that stage's audio ops.
-    /// What a parameter op reads out of a note buffer is everything the buffer
-    /// holds, which is the stream up to the boundary this row starts on.
+    /// Parameter readers see the stream up to the start of this row,
+    /// even if an earlier stage has already produced later rows.
     pub fn run_stage(&mut self, stage: usize, ctx: &BlockContext, slots: &mut [f64]) {
         // Moved out and put back rather than borrowed.
         let Some(program) = self.program.take() else {
@@ -51,44 +51,30 @@ impl Engine {
 
         self.eval_row(&program, stage, ctx, slots);
 
-        // Last, so that a reader in *this* row saw the previous one's
-        // stream. A parameter signal has the resolution of a row, so the value it
-        // wants is the one in effect at the boundary it just crossed, not one
-        // from the middle of the row about to start.
-        //
-        // The buffers are appended to rather than refilled, so where they
-        // stand now is both what this row's ops must skip and where the audio
-        // half will later find this row's events.
+        // A parameter reads the state at the start of its row. Note ops
+        // then append that row, after all the parameters have seen it.
         let row = ctx.row as usize;
-        let mut base = [0usize; MAX_NOTE_BUFS];
-        for (slot, buf) in base.iter_mut().zip(self.notes.bufs.iter()) {
-            *slot = buf.events.len();
-        }
-        // Only for the buffers this stage fills. A later stage passing over
-        // the same rows would otherwise overwrite every mark with the length
-        // the buffer finished at, and the audio half would read the whole
-        // block as one row.
-        if let Some(marks) = self.note_marks.get_mut(row) {
-            for (buf, mark) in marks.iter_mut().enumerate() {
-                if stage.note_bufs & (1 << buf) != 0 {
-                    *mark = base[buf] as u32;
-                }
+        if !stage.notes.is_empty() {
+            // Earlier stages may have filled the entire block. This stage's
+            // own writers publish their ranges as they append each stream.
+            for op in &program.note_ops[..stage.notes.start as usize] {
+                let buf = op.output();
+                self.notes.bufs[buf as usize].row = self.note_range(buf, row, row + 1);
             }
+            self.notes.run_notes_step(
+                &program,
+                stage,
+                &self.translated,
+                ctx.offset,
+                ctx.frames,
+                slots,
+                self.note_marks
+                    .get_mut(row)
+                    .unwrap_or(&mut [0; MAX_NOTE_BUFS]),
+                (ctx.sample_rate, ctx.tempo_bpm),
+                &mut self.ledger,
+            );
         }
-        // Two disjoint fields, which is the whole reason the note half's
-        // state is a type of its own: the pass wants the block's stream by
-        // shared reference and everything it fills by exclusive one.
-        self.notes.run_notes_step(
-            &program,
-            stage,
-            &self.translated,
-            ctx.offset,
-            ctx.frames,
-            slots,
-            &base,
-            (ctx.sample_rate, ctx.tempo_bpm),
-            &mut self.ledger,
-        );
         self.note_rows = self.note_rows.max(row + 1);
 
         self.program = Some(program);
@@ -138,6 +124,7 @@ impl Engine {
             0.0
         };
 
+        let row = ctx.row as usize;
         for op in &program.ops[stage.params.range()] {
             match *op {
                 Op::Custom { index } => {
@@ -151,11 +138,15 @@ impl Engine {
                             .notes
                             .is_none_or(|buf| buf < program.note_bufs)
                     );
+                    let struck = custom
+                        .bindings
+                        .notes
+                        .map(|buf| self.keys_at(buf, stage, row).struck);
                     custom.kernel.eval(&mut ParamEvalContext::new(
                         &custom.bindings,
                         &mut self.registers,
                         &mut self.latches,
-                        &self.notes.bufs,
+                        struck,
                     ));
                 }
                 Op::DelayRead {
@@ -246,7 +237,8 @@ impl Engine {
                     };
                 }
                 Op::KeyHeld { out, buf, key } => {
-                    self.registers[out as usize] = f64::from(self.held(buf, key));
+                    self.registers[out as usize] =
+                        f64::from(self.keys_at(buf, stage, row).held(key));
                 }
                 Op::Follow {
                     out,
@@ -304,24 +296,13 @@ impl Engine {
                     state,
                     what,
                 } => {
-                    let index = buf as usize;
+                    let keys = self.keys_at(buf, stage, row);
                     self.registers[out as usize] = match what {
-                        Follow::Velocity => {
-                            self.notes.bufs.get(index).map_or(0.0, |buf| buf.velocity)
-                        }
-                        Follow::KeyTrack => self.notes.bufs.get(index).map_or(0.5, |buf| buf.key),
-                        Follow::Gate => f64::from(u8::from(
-                            self.notes.bufs.get(index).is_some_and(|buf| buf.count > 0),
-                        )),
-                        // The mask rather than the count next to it: the same
-                        // key on two channels is one key under a hand, and a
-                        // key struck again before it was let go is one key
-                        // too. See [`Follow::HeldKeys`].
-                        Follow::HeldKeys => self
-                            .notes
-                            .bufs
-                            .get(index)
-                            .map_or(0.0, |buf| f64::from(buf.held.count_ones())),
+                        Follow::Velocity => keys.velocity,
+                        Follow::KeyTrack => keys.key,
+                        Follow::Gate => f64::from(keys.count > 0),
+                        // Two channels holding the same key count as one key.
+                        Follow::HeldKeys => f64::from(keys.held.count_ones()),
                     };
                     // The latch is not read back — the tables above already
                     // survive a program swap — but keeping the value in it
@@ -340,7 +321,7 @@ impl Engine {
                     key,
                     count,
                 } => {
-                    if self.struck(buf, key)
+                    if self.keys_at(buf, stage, row).struck(key)
                         && count > 0
                         && let Some(latch) = self
                             .latches
@@ -357,7 +338,7 @@ impl Engine {
                     key,
                     value,
                 } => {
-                    if self.struck(buf, key)
+                    if self.keys_at(buf, stage, row).struck(key)
                         && let Some(latch) = self
                             .latches
                             .get_mut(state as usize)
@@ -391,12 +372,13 @@ impl Engine {
                     // The last matching event wins: within one row a
                     // controller may move several times, and what the boundary
                     // carries is where it ended up.
-                    let latest = self
-                        .notes
-                        .bufs
-                        .get(buf as usize)
-                        .into_iter()
-                        .flat_map(|buf| buf.events.iter())
+                    let end = if stage.note_bufs & (1 << buf) != 0 {
+                        self.notes.bufs[buf as usize].events.len()
+                    } else {
+                        self.note_boundary(buf, row)
+                    };
+                    let latest = self.notes.bufs[buf as usize].events[..end]
+                        .iter()
                         .rev()
                         .find_map(|event| match *event {
                             Event::Note(NoteEvent::Cc {
@@ -505,21 +487,5 @@ impl Engine {
             // pair carrying the same thing twice is not twice as loud.
             Detect::Rms => (sum / (width * win.frames) as f64).sqrt(),
         }
-    }
-
-    /// Whether `key` is down on `buf`. Out of range is never down.
-    fn held(&self, buf: u16, key: u8) -> bool {
-        let table = self.notes.bufs.get(buf as usize).map_or(0, |buf| buf.held);
-        key_bit(i16::from(key)).is_some_and(|bit| table & bit != 0)
-    }
-
-    /// Whether `key` was struck in the row `buf` last carried.
-    fn struck(&self, buf: u16, key: u8) -> bool {
-        let table = self
-            .notes
-            .bufs
-            .get(buf as usize)
-            .map_or(0, |buf| buf.struck);
-        key_bit(i16::from(key)).is_some_and(|bit| table & bit != 0)
     }
 }
