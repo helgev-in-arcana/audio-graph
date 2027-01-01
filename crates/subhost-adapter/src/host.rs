@@ -642,8 +642,10 @@ impl SubHost {
         // to.
         let rows = rows_for(config.max_block_size, self.resolution) + 1;
         let capacity = |targets: usize, ports: usize| {
+            // A rewired input can release a full chord and send one choke
+            // before the new wire delivers a full block in the same call.
             let incoming = ports
-                .checked_mul(InstanceIo::EVENTS_PER_NOTE_INPUT)
+                .checked_mul(2 * InstanceIo::EVENTS_PER_NOTE_INPUT + 1)
                 .ok_or("event capacity overflow")?
                 .max(INCOMING_EVENT_CAPACITY);
             targets
