@@ -44,8 +44,10 @@ pub fn fill_inputs(
                 port,
                 sample_offset,
             }) => {
-                for &id in midi.pedals(*port) {
-                    changes.add_point(id, *sample_offset as i32, 0.0);
+                for (id, down) in midi.pedals(*port) {
+                    if changes.pedal_down(id, down) {
+                        changes.add_point(id, *sample_offset as i32, 0.0);
+                    }
                 }
             }
             ApiEvent::Note(n) => {
@@ -113,7 +115,12 @@ fn fill_controller(
     let Some(id) = midi.param(event.port(), channel, controller) else {
         return;
     };
-    changes.add_point(id, event.sample_offset() as i32, value.clamp(0.0, 1.0));
+    changes.add_input(
+        id,
+        event.sample_offset() as i32,
+        value.clamp(0.0, 1.0),
+        matches!(controller, 64 | 66) && value > 0.0,
+    );
 }
 
 fn fill_param(event: &ParamEvent, map: &ParamMap, changes: &ComWrapper<InputChanges>) {
