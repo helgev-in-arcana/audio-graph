@@ -1360,6 +1360,90 @@ mod cross_stage_notes {
             merge
         });
     }
+
+    /// Key selection and readers of its unmuted stream see the previous row, including the block tail.
+    #[test]
+    fn parameter_readers() {
+        let mut graph = Graph::new();
+        let input = stereo_in(&mut graph);
+        let level = graph.add(
+            NodeKind::EnvelopeFollower(EnvelopeFollower::default()),
+            [0.0; 2],
+        );
+        let notes = graph.add(NodeKind::NoteIn, [0.0; 2]);
+        let select = graph.add(
+            NodeKind::KeyParam(KeyParam::new(
+                KeyParamMode::Select,
+                [(24, 0.0), (25, 1.0)],
+                false,
+            )),
+            [0.0; 2],
+        );
+        let gate = graph.add(
+            NodeKind::NoteFollow(NoteFollow { what: Follow::Gate }),
+            [0.0; 2],
+        );
+        let wheel = graph.add(NodeKind::CcIn(CcIn::default()), [0.0; 2]);
+        graph.connect_at(input, 0, level, 0);
+        graph.connect_at(level, 0, select, 1);
+        graph.connect_at(notes, 0, select, 0);
+        graph.connect_at(select, 1, gate, 0);
+        graph.connect_at(select, 1, wheel, 0);
+        for source in [select, gate, wheel] {
+            let sink = param_sink(&mut graph);
+            graph.connect_at(source, 0, sink, 0);
+        }
+
+        let mut engine = Engine::new();
+        engine.prepare(64, &[2]);
+        load(&mut engine, &graph);
+        let width = SLOTS + crate::ir::MAX_GRAPH_PARAMS + crate::ir::MAX_AUDIO_LANES;
+        let mut schedule = SlotSchedule::new(width, 64, 16).unwrap();
+        let cc = Event::Note(NoteEvent::Cc {
+            port: 0,
+            channel: 0,
+            cc: 1,
+            value: 0.75,
+            sample_offset: 40,
+        });
+        let mut rows = Vec::new();
+        for events in [
+            &[note_on(25, 7), note_off(25, 32), cc, note_on(24, 62)][..],
+            &[note_off(24, 0)],
+        ] {
+            assert!(engine.run_block(
+                &mut schedule,
+                &[],
+                events,
+                63,
+                Granularity {
+                    resolution: 16,
+                    quantum: 32,
+                },
+                RATE,
+                120.0,
+                &[0.0; 128],
+                &mut [0.0; 128],
+                &mut Adders,
+            ));
+            for i in 0..4 {
+                rows.push(schedule.row(i)[SINK..SINK + 3].to_vec());
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.75],
+                [0.0, 1.0, 0.75],
+                [0.0, 0.0, 0.75],
+                [0.0, 0.0, 0.75],
+                [0.0, 0.0, 0.75],
+            ]
+        );
+    }
 }
 
 /// Adding a controller preserves the key state seen by downstream parameter nodes.
@@ -1508,12 +1592,12 @@ fn note_buffer_handoff_preserves_storage_and_the_previous_block_tail() {
     engine.notes.bufs[1]
         .events
         .extend([note_on(70, 1), note_on(71, 2), note_on(72, 50)]);
-    engine.notes.bufs[0].held = 1 << 61;
-    engine.notes.bufs[0].struck = 1 << 61;
-    engine.notes.bufs[0].count = 2;
-    engine.notes.bufs[0].velocity = 0.75;
-    engine.notes.bufs[0].key = 61.0 / 127.0;
-    engine.notes.bufs[1].count = 3;
+    engine.notes.bufs[0].keys.held = 1 << 61;
+    engine.notes.bufs[0].keys.struck = 1 << 61;
+    engine.notes.bufs[0].keys.count = 2;
+    engine.notes.bufs[0].keys.velocity = 0.75;
+    engine.notes.bufs[0].keys.key = 61.0 / 127.0;
+    engine.notes.bufs[1].keys.count = 3;
     engine.note_rows = 2;
     engine.note_marks[1][0] = 1;
     engine.note_marks[1][1] = 2;
@@ -1534,23 +1618,26 @@ fn note_buffer_handoff_preserves_storage_and_the_previous_block_tail() {
     assert_eq!(engine.note_marks[1][..3], [2, 1, 0]);
     let carried = &engine.notes.bufs[1];
     assert_eq!(
-        (carried.held, carried.struck, carried.count),
+        (carried.keys.held, carried.keys.struck, carried.keys.count),
         (1 << 61, 1 << 61, 2)
     );
-    assert_eq!((carried.velocity, carried.key), (0.75, 61.0 / 127.0));
-    assert_eq!(engine.notes.bufs[2].count, 0);
+    assert_eq!(
+        (carried.keys.velocity, carried.keys.key),
+        (0.75, 61.0 / 127.0)
+    );
+    assert_eq!(engine.notes.bufs[2].keys.count, 0);
     assert!(engine.notes.bufs[2].events.is_empty());
     engine.begin_block(&[]);
     assert_eq!(engine.notes.bufs[0].events, [note_on(72, 50)]);
     assert_eq!(engine.notes.bufs[1].events, [note_on(61, 40)]);
-    assert_eq!(engine.notes.bufs[0].count, 3);
+    assert_eq!(engine.notes.bufs[0].keys.count, 3);
     publisher.publish(program(vec![stream(44), stream(11)]), RATE);
     engine.adopt(&publisher);
     assert_eq!(storage(&engine), before);
-    assert_eq!(engine.notes.bufs[0].count, 0);
-    assert_eq!(engine.notes.bufs[0].key, 0.5);
+    assert_eq!(engine.notes.bufs[0].keys.count, 0);
+    assert_eq!(engine.notes.bufs[0].keys.key, 0.5);
     assert!(engine.notes.bufs[0].events.is_empty());
-    assert_eq!(engine.notes.bufs[1].count, 2);
+    assert_eq!(engine.notes.bufs[1].keys.count, 2);
 }
 
 /// A generator follows its parameter at sub-block resolution even when the

@@ -33,8 +33,8 @@ impl Engine {
     /// One stage's parameter and note ops for one row.
     ///
     /// Called once per row, in order, before that stage's audio ops.
-    /// What a parameter op reads out of a note buffer is everything the buffer
-    /// holds, which is the stream up to the boundary this row starts on.
+    /// Parameter readers see the stream up to the start of this row,
+    /// even if an earlier stage has already produced later rows.
     pub fn run_stage(&mut self, stage: usize, ctx: &BlockContext, slots: &mut [f64]) {
         // Moved out and put back rather than borrowed.
         let Some(program) = self.program.take() else {
@@ -129,6 +129,7 @@ impl Engine {
             0.0
         };
 
+        let row = ctx.row as usize;
         for op in &program.ops[stage.params.range()] {
             match *op {
                 Op::Custom { index } => {
@@ -142,11 +143,15 @@ impl Engine {
                             .notes
                             .is_none_or(|buf| buf < program.note_bufs)
                     );
+                    let struck = custom
+                        .bindings
+                        .notes
+                        .map(|buf| self.keys_at(buf, stage, row).struck);
                     custom.kernel.eval(&mut ParamEvalContext::new(
                         &custom.bindings,
                         &mut self.registers,
                         &mut self.latches,
-                        &self.notes.bufs,
+                        struck,
                     ));
                 }
                 Op::DelayRead {
@@ -237,7 +242,8 @@ impl Engine {
                     };
                 }
                 Op::KeyHeld { out, buf, key } => {
-                    self.registers[out as usize] = f64::from(self.held(buf, key));
+                    self.registers[out as usize] =
+                        f64::from(self.keys_at(buf, stage, row).held(key));
                 }
                 Op::Follow {
                     out,
@@ -295,24 +301,13 @@ impl Engine {
                     state,
                     what,
                 } => {
-                    let index = buf as usize;
+                    let keys = self.keys_at(buf, stage, row);
                     self.registers[out as usize] = match what {
-                        Follow::Velocity => {
-                            self.notes.bufs.get(index).map_or(0.0, |buf| buf.velocity)
-                        }
-                        Follow::KeyTrack => self.notes.bufs.get(index).map_or(0.5, |buf| buf.key),
-                        Follow::Gate => f64::from(u8::from(
-                            self.notes.bufs.get(index).is_some_and(|buf| buf.count > 0),
-                        )),
-                        // The mask rather than the count next to it: the same
-                        // key on two channels is one key under a hand, and a
-                        // key struck again before it was let go is one key
-                        // too. See [`Follow::HeldKeys`].
-                        Follow::HeldKeys => self
-                            .notes
-                            .bufs
-                            .get(index)
-                            .map_or(0.0, |buf| f64::from(buf.held.count_ones())),
+                        Follow::Velocity => keys.velocity,
+                        Follow::KeyTrack => keys.key,
+                        Follow::Gate => f64::from(keys.count > 0),
+                        // Two channels holding the same key count as one key.
+                        Follow::HeldKeys => f64::from(keys.held.count_ones()),
                     };
                     // The latch is not read back — the tables above already
                     // survive a program swap — but keeping the value in it
@@ -331,7 +326,7 @@ impl Engine {
                     key,
                     count,
                 } => {
-                    if self.struck(buf, key)
+                    if self.keys_at(buf, stage, row).struck(key)
                         && count > 0
                         && let Some(latch) = self
                             .latches
@@ -348,7 +343,7 @@ impl Engine {
                     key,
                     value,
                 } => {
-                    if self.struck(buf, key)
+                    if self.keys_at(buf, stage, row).struck(key)
                         && let Some(latch) = self
                             .latches
                             .get_mut(state as usize)
@@ -382,12 +377,13 @@ impl Engine {
                     // The last matching event wins: within one row a
                     // controller may move several times, and what the boundary
                     // carries is where it ended up.
-                    let latest = self
-                        .notes
-                        .bufs
-                        .get(buf as usize)
-                        .into_iter()
-                        .flat_map(|buf| buf.events.iter())
+                    let end = if stage.note_bufs & (1 << buf) != 0 {
+                        self.notes.bufs[buf as usize].events.len()
+                    } else {
+                        self.note_boundary(buf, row)
+                    };
+                    let latest = self.notes.bufs[buf as usize].events[..end]
+                        .iter()
                         .rev()
                         .find_map(|event| match *event {
                             Event::Note(NoteEvent::Cc {
@@ -496,21 +492,5 @@ impl Engine {
             // pair carrying the same thing twice is not twice as loud.
             Detect::Rms => (sum / (width * win.frames) as f64).sqrt(),
         }
-    }
-
-    /// Whether `key` is down on `buf`. Out of range is never down.
-    fn held(&self, buf: u16, key: u8) -> bool {
-        let table = self.notes.bufs.get(buf as usize).map_or(0, |buf| buf.held);
-        key_bit(i16::from(key)).is_some_and(|bit| table & bit != 0)
-    }
-
-    /// Whether `key` was struck in the row `buf` last carried.
-    fn struck(&self, buf: u16, key: u8) -> bool {
-        let table = self
-            .notes
-            .bufs
-            .get(buf as usize)
-            .map_or(0, |buf| buf.struck);
-        key_bit(i16::from(key)).is_some_and(|bit| table & bit != 0)
     }
 }

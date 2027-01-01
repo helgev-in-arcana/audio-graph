@@ -6,31 +6,44 @@ use super::*;
 use crate::ir::{CustomNote, NoteOwnership};
 
 impl Engine {
-    /// Row zero starts after the previous block's tail. The end of the
-    /// last completed row is the buffer's current length.
-    pub(super) fn note_range(&self, buf: u16, first: usize, end: usize) -> std::ops::Range<usize> {
-        let len = self
-            .notes
-            .bufs
-            .get(buf as usize)
-            .map_or(0, |buf| buf.events.len());
-        let mark = |row: usize| {
-            self.note_marks
-                .get(row)
-                .and_then(|marks| marks.get(buf as usize))
-                .map_or(len, |&at| (at as usize).min(len))
-        };
-        // Not zero for row 0: what sits before it is the carry-over from the
-        // previous block, which the parameter half reads and the plugins have
-        // already been handed.
-        let from = mark(first);
-        let to = if end >= self.note_rows {
-            len
-        } else {
-            mark(end)
+    /// Row zero starts after the previous block's tail. A boundary beyond
+    /// the completed rows denotes the current end of the buffer.
+    pub(super) fn note_boundary(&self, buf: u16, row: usize) -> usize {
+        let len = self.notes.bufs[buf as usize].events.len();
+        if row >= self.note_rows {
+            return len;
         }
-        .max(from);
-        from..to
+        self.note_marks
+            .get(row)
+            .map_or(len, |marks| (marks[buf as usize] as usize).min(len))
+    }
+
+    pub(super) fn note_range(&self, buf: u16, first: usize, end: usize) -> std::ops::Range<usize> {
+        let from = self.note_boundary(buf, first);
+        from..self.note_boundary(buf, end).max(from)
+    }
+
+    /// A later stage can visit the same rows again, even when a pass-through
+    /// socket aliases the original buffer. Advance a separate reader so that
+    /// looking back never changes the producer's state for the next block.
+    pub(super) fn keys_at(&mut self, buf: u16, stage: Stage, row: usize) -> &Keys {
+        let index = buf as usize;
+        if stage.note_bufs & (1 << buf) != 0 || row >= self.note_rows {
+            return &self.notes.bufs[index].keys;
+        }
+        if row == 0 {
+            return &self.notes.bufs[index].initial;
+        }
+        if self.notes.bufs[index].reader_row != row {
+            let range = self.note_range(buf, row - 1, row);
+            let source = &mut self.notes.bufs[index];
+            if row == 1 {
+                source.reader = source.initial;
+            }
+            source.reader.advance(&source.events[range]);
+            source.reader_row = row;
+        }
+        &self.notes.bufs[index].reader
     }
 }
 
@@ -98,6 +111,14 @@ pub(super) struct NoteBuf {
     /// parameter half walks the rows, plus the last row of the block
     /// before it. See [`NoteState`] and [`Engine::note_marks`].
     pub(super) events: Vec<Event>,
+    pub(super) keys: Keys,
+    initial: Keys,
+    reader: Keys,
+    reader_row: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Keys {
     /// Which keys are down, one bit each.
     pub(super) held: u128,
     /// Which keys were struck in the row this buffer last carried, so an
@@ -115,27 +136,70 @@ impl NoteBuf {
     pub(super) fn new() -> NoteBuf {
         NoteBuf {
             events: Vec::with_capacity(NOTE_BUF_CAPACITY),
-            held: 0,
-            struck: 0,
-            count: 0,
-            velocity: 0.0,
-            // The absence of a note is not the bottom of the keyboard, for the
-            // same reason a pan sits in the middle.
-            key: 0.5,
+            keys: Keys::SILENT,
+            initial: Keys::SILENT,
+            reader: Keys::SILENT,
+            reader_row: 0,
         }
     }
 
-    /// Forget what is being played, without touching what is in the buffer.
+    pub(super) fn begin_block(&mut self) {
+        self.initial = self.keys;
+        self.reader_row = 0;
+    }
+
     pub(super) fn silence(&mut self) {
-        self.held = 0;
-        self.struck = 0;
-        self.count = 0;
-        self.velocity = 0.0;
-        self.key = 0.5;
+        self.keys = Keys::SILENT;
+        self.begin_block();
     }
 }
 
-/// What the note half fills in as it runs.
+impl Keys {
+    const SILENT: Self = Self {
+        held: 0,
+        struck: 0,
+        count: 0,
+        velocity: 0.0,
+        // The absence of a note is the middle of the keyboard.
+        key: 0.5,
+    };
+
+    fn advance(&mut self, events: &[Event]) {
+        self.struck = 0;
+        for event in events {
+            match *event {
+                Event::Note(NoteEvent::NoteOn { key, velocity, .. }) => {
+                    self.velocity = velocity;
+                    self.key = f64::from(key).clamp(0.0, 127.0) / 127.0;
+                    self.count = self.count.saturating_add(1);
+                    if let Some(bit) = key_bit(key) {
+                        self.held |= bit;
+                        self.struck |= bit;
+                    }
+                }
+                // NoteEnd is the plugin saying a voice finished, which is not
+                // the player letting go; only a note-off lifts a key.
+                Event::Note(NoteEvent::NoteOff { key, .. }) => {
+                    self.count = self.count.saturating_sub(1);
+                    if let Some(bit) = key_bit(key) {
+                        self.held &= !bit;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn held(&self, key: u8) -> bool {
+        key_bit(i16::from(key)).is_some_and(|bit| self.held & bit != 0)
+    }
+
+    pub(super) fn struck(&self, key: u8) -> bool {
+        key_bit(i16::from(key)).is_some_and(|bit| self.struck & bit != 0)
+    }
+}
+
+/// What the note half fills/// What the note half fills in as it runs.
 ///
 /// Held apart from the stream it reads ([`Engine::translated`]) rather than
 /// beside it, and that is the whole point of the split: the note pass wants
@@ -143,16 +207,8 @@ impl NoteBuf {
 /// taking `&mut self` on a type that owned both could be given neither without
 /// a dance.
 ///
-/// The note ops run once for a row, appending to what the buffers
-/// already hold, and the two readers differ only in where they look: a
-/// parameter op reads everything the buffer holds, which is the stream up to
-/// the boundary it just crossed — the value in force at that instant, which is
-/// what a parameter signal's resolution means. The audio half reads
-/// the rows of its own chunk, found through [`Engine::note_marks`]. Replaying
-/// them per reader instead, into buffers cleared before each replay, would
-/// copy every event twice per note op, and force the generating ops to keep a
-/// private "did it move" state per replay or the first replay would eat the
-/// edge the second has to send.
+/// Each note op appends one row. Later stages can read those same events
+/// through the row boundaries without running a controller or delay again.
 #[derive(Debug)]
 pub(super) struct NoteState {
     /// One per note buffer, allocated in [`Engine::new`] and only ever cleared
@@ -428,41 +484,8 @@ impl NoteState {
                 }
             }
             ranges[output as usize] = start_at..self.bufs[output as usize].events.len();
-            self.follow_notes(output, start_at);
-        }
-    }
-
-    /// Fold a buffer's notes into the tables the key and follow ops read.
-    ///
-    /// Called once per buffer per row, over the events that row
-    /// appended and no others: the tables are a running total, and folding an
-    /// event into them twice would leave a key held after it was let go.
-    pub(super) fn follow_notes(&mut self, buf: u16, from: usize) {
-        let Some(buf) = self.bufs.get_mut(buf as usize) else {
-            return;
-        };
-        buf.struck = 0;
-        for event in &buf.events[from.min(buf.events.len())..] {
-            match *event {
-                Event::Note(NoteEvent::NoteOn { key, velocity, .. }) => {
-                    buf.velocity = velocity;
-                    buf.key = f64::from(key).clamp(0.0, 127.0) / 127.0;
-                    buf.count = buf.count.saturating_add(1);
-                    if let Some(bit) = key_bit(key) {
-                        buf.held |= bit;
-                        buf.struck |= bit;
-                    }
-                }
-                // NoteEnd is the plugin saying a voice finished, which is not
-                // the player letting go; only a note-off lifts a key.
-                Event::Note(NoteEvent::NoteOff { key, .. }) => {
-                    buf.count = buf.count.saturating_sub(1);
-                    if let Some(bit) = key_bit(key) {
-                        buf.held &= !bit;
-                    }
-                }
-                _ => {}
-            }
+            let buf = &mut self.bufs[output as usize];
+            buf.keys.advance(&buf.events[start_at..]);
         }
     }
 }
