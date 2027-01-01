@@ -2960,7 +2960,9 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cargo_metadata",
  "nice-plug-xtask",
+ "toml",
  "uuid",
 ]
 

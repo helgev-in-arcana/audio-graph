@@ -32,16 +32,26 @@ fn the_facade_loads_a_clap_by_path_alone() {
     let path = fixture_as_clap();
 
     // The extension is the only thing that says which backend answers.
-    let classes = scan_module(&path).expect("scans");
+    let module = plugin_host::Module::open(&path).unwrap();
+    let classes = module.classes();
     assert_eq!(classes.len(), 1);
     let class = classes[0].clone();
-    assert_eq!(class.format, Format::Clap);
-    assert_eq!(class.id, "dev.audio-graph.clap-test-plugin");
+    assert_eq!(class.identity.format, Format::Clap);
+    assert_eq!(class.identity.plugin_id, "dev.audio-graph.clap-test-plugin");
     assert!(!class.is_instrument);
     assert!(class.category.contains("audio-effect"));
 
-    let mut plugin =
-        Plugin::load(&path, Some(&class.id), Arc::new(TestHost)).expect("loads through the facade");
+    assert!(matches!(
+        module.create(Some("missing"), Arc::new(TestHost)),
+        Err(plugin_host::HostError::ClassNotFound(_))
+    ));
+    let mut plugin = module.create(None, Arc::new(TestHost)).unwrap();
+    let second = module
+        .create(Some(&class.identity.plugin_id), Arc::new(TestHost))
+        .unwrap();
+    drop(module);
+    assert_eq!(second.class(), &class);
+    drop(second);
     assert_eq!(plugin.format(), Format::Clap);
     assert_eq!(SubPluginMain::params(&plugin).len(), 8);
     assert_eq!(SubPluginMain::io_layout(&plugin).inputs.len(), 2);
@@ -62,13 +72,27 @@ fn the_facade_loads_a_clap_by_path_alone() {
         assert!(!plugin.editor_is_open());
     }
 
-    // The saved form round-trips back to the same file.
-    let reference = plugin.reference();
-    assert_eq!(reference.format, Format::Clap);
-    assert_eq!(reference.path_hint, path);
+    assert_eq!(plugin.class(), &class);
 
     drop(plugin);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Reusing a factory must not substitute a different path in a saved reference.
+#[test]
+fn a_module_keeps_the_requested_path_spelling() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "alias.clap");
+    let _first = plugin_host::Module::open(&path).unwrap();
+    let alias = path
+        .parent()
+        .unwrap()
+        .join(".")
+        .join(path.file_name().unwrap());
+    let module = plugin_host::Module::open(&alias).unwrap();
+    assert_eq!(module.path().as_os_str(), alias.as_os_str());
+    let plugin = module.create(None, Arc::new(TestHost)).unwrap();
+    assert_eq!(plugin.class().path.as_os_str(), alias.as_os_str());
 }
 
 #[test]
@@ -94,9 +118,13 @@ fn the_facade_loads_a_listed_vst3() {
         return;
     };
 
-    assert_eq!(class.format, Format::Vst3);
-    let plugin = Plugin::load(&class.path, Some(&class.id), Arc::new(TestHost))
-        .expect("loads through the facade");
+    assert_eq!(class.identity.format, Format::Vst3);
+    let plugin = Plugin::load(
+        &class.path,
+        Some(&class.identity.plugin_id),
+        Arc::new(TestHost),
+    )
+    .expect("loads through the facade");
     assert_eq!(plugin.format(), Format::Vst3);
     assert_eq!(plugin.name(), class.name);
     // Both backends answer the same question the same way; that is the

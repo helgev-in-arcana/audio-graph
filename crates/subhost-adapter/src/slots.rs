@@ -5,7 +5,7 @@
 //! to one sub-plugin parameter. That indirection is what lets the sub-plugin be
 //! swapped without destroying the DAW's automation.
 
-use plugin_host::{ParamId, ParamInfo};
+use plugin_host::{ParamId, ParamInfo, PluginIdentity};
 
 /// Arbitration before event deduplication; within the preferred source, the last lane wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub enum TargetPriority {
 
 /// Binding descriptor connecting a parameter slot to a specific sub-plugin parameter.
 ///
-/// Identified by `(instance, plugin_id, param_id)` rather than by index:
+/// Identified by `(instance, identity, param_id)` rather than by index:
 /// parameter *order* is not stable across plugin versions, and a binding that
 /// silently re-points at a different control after an update is worse than one
 /// that fails to resolve.
@@ -28,8 +28,7 @@ pub enum TargetPriority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub instance: u32,
-    /// Sub-plugin identifier string (e.g. VST3 class ID or CLAP plugin ID).
-    pub plugin_id: String,
+    pub identity: PluginIdentity,
     /// Sub-plugin parameter ID.
     pub param_id: u32,
     /// Display name of the parameter at the time of binding. Remembered so an
@@ -49,14 +48,6 @@ pub struct Slot {
 /// Table of published parameter slots and their resolved sub-plugin parameter targets.
 #[derive(Debug, Clone)]
 pub struct SlotTable {
-    /// Number of slots published by the wrapper.
-    ///
-    /// Fixed for a given wrapper because VST3 cannot add parameters at
-    /// runtime, but the number itself is that wrapper's business. Held
-    /// separately from `slots.len()` because
-    /// [`configure`][Self::configure] takes a table of whatever length the
-    /// caller supplied and has to resize it back to this.
-    count: usize,
     slots: Vec<Slot>,
     /// Cached resolved targets for currently loaded sub-plugins, recomputed
     /// whenever a sub-plugin changes.
@@ -79,7 +70,6 @@ pub struct ResolvedTarget {
 impl SlotTable {
     pub fn new(count: usize) -> SlotTable {
         SlotTable {
-            count,
             slots: vec![Slot::default(); count],
             resolved: vec![None; count],
         }
@@ -87,7 +77,7 @@ impl SlotTable {
 
     /// Returns the number of published slots.
     pub fn count(&self) -> usize {
-        self.count
+        self.slots.len()
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -98,14 +88,20 @@ impl SlotTable {
         self.slots.get(index)
     }
 
-    /// Binds a slot to a sub-plugin parameter and resolves its target range.
-    pub fn bind(&mut self, index: usize, instance: u32, plugin_id: &str, param: &ParamInfo) {
+    /// Binds a slot to a sub-plugin parameter and resolves its target.
+    pub fn bind(
+        &mut self,
+        index: usize,
+        instance: u32,
+        identity: &PluginIdentity,
+        param: &ParamInfo,
+    ) {
         let Some(slot) = self.slots.get_mut(index) else {
             return;
         };
         slot.binding = Some(Binding {
             instance,
-            plugin_id: plugin_id.to_string(),
+            identity: identity.clone(),
             param_id: param.id.0,
             param_name: param.name.clone(),
         });
@@ -155,12 +151,17 @@ impl SlotTable {
     /// Bindings that do not match the new plugin ID or parameter list are
     /// *kept* and left unresolved, so reloading the original plugin brings
     /// them back. Deleting them would turn a missing file into lost work.
-    pub fn resolve_against(&mut self, instance: u32, plugin_id: &str, params: &[ParamInfo]) {
+    pub fn resolve_against(
+        &mut self,
+        instance: u32,
+        identity: &PluginIdentity,
+        params: &[ParamInfo],
+    ) {
         for (slot, resolved) in self.slots.iter().zip(self.resolved.iter_mut()) {
             let Some(binding) = slot.binding.as_ref().filter(|b| b.instance == instance) else {
                 continue;
             };
-            *resolved = if binding.plugin_id != plugin_id {
+            *resolved = if &binding.identity != identity {
                 None
             } else {
                 params
@@ -182,7 +183,7 @@ impl SlotTable {
 
     /// Clears all resolved targets while keeping configured bindings.
     pub fn unresolve_all(&mut self) {
-        self.resolved.iter_mut().for_each(|r| *r = None);
+        self.resolved.fill(None);
     }
 
     /// Returns a list of `(slot_index, &Binding)` pairs that are currently unresolved.
@@ -190,16 +191,16 @@ impl SlotTable {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(i, s)| s.binding.is_some() && self.resolved[*i].is_none())
+            .filter(|(i, _)| self.resolved[*i].is_none())
             .filter_map(|(i, s)| s.binding.as_ref().map(|b| (i, b)))
             .collect()
     }
 
     /// Projects supplied slot definitions into the configured runtime lane count.
-    pub fn configure(&mut self, slots: Vec<Slot>) {
+    pub fn configure(&mut self, mut slots: Vec<Slot>) {
+        slots.resize(self.count(), Slot::default());
         self.slots = slots;
-        self.slots.resize(self.count, Slot::default());
-        self.resolved = vec![None; self.count];
+        self.unresolve_all();
     }
 }
 
@@ -210,6 +211,27 @@ mod tests {
 
     /// Test slot count constant.
     const SLOTS: usize = 32;
+
+    fn clap(id: &str) -> PluginIdentity {
+        PluginIdentity {
+            format: plugin_host::Format::Clap,
+            plugin_id: id.into(),
+        }
+    }
+
+    /// An equal class ID in a different format cannot inherit a slot.
+    #[test]
+    fn slot_resolution_checks_the_format() {
+        let mut table = SlotTable::new(1);
+        let params = [param(7, "Drive", 0.0, 1.0)];
+        let mut identity = clap("same");
+        table.bind(0, 0, &identity, &params[0]);
+        identity.format = plugin_host::Format::Vst3;
+        table.resolve_against(0, &identity, &params);
+        assert!(table.resolved(0).is_none());
+        table.resolve_against(0, &clap("same"), &params);
+        assert_eq!(table.resolved(0).unwrap().id, ParamId(7));
+    }
 
     fn param(id: u32, name: &str, min: f64, max: f64) -> ParamInfo {
         ParamInfo {
@@ -228,9 +250,9 @@ mod tests {
         // A missing plugin must not delete the user's work: reloading it has
         // to bring the mapping back.
         let mut table = SlotTable::new(SLOTS);
-        table.bind(3, 0, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(3, 0, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
 
-        table.resolve_against(0, "BBBB", &[]);
+        table.resolve_against(0, &clap("BBBB"), &[]);
         assert!(
             table.resolved(3).is_none(),
             "should not resolve against another plugin"
@@ -241,7 +263,7 @@ mod tests {
         );
         assert_eq!(table.unresolved().len(), 1);
 
-        table.resolve_against(0, "AAAA", &[param(7, "Cutoff", 0.0, 1.0)]);
+        table.resolve_against(0, &clap("AAAA"), &[param(7, "Cutoff", 0.0, 1.0)]);
         assert!(table.resolved(3).is_some(), "binding should come back");
         assert!(table.unresolved().is_empty());
     }
@@ -249,12 +271,12 @@ mod tests {
     #[test]
     fn bindings_follow_the_parameter_id_not_its_position() {
         let mut table = SlotTable::new(SLOTS);
-        table.bind(0, 0, "AAAA", &param(42, "Drive", 0.0, 10.0));
+        table.bind(0, 0, &clap("AAAA"), &param(42, "Drive", 0.0, 10.0));
 
         // A plugin update reorders its parameter list. Resolving by index
         // would silently re-point the slot at whatever now sits there.
         let reordered = [param(1, "Mix", 0.0, 1.0), param(42, "Drive", 0.0, 10.0)];
-        table.resolve_against(0, "AAAA", &reordered);
+        table.resolve_against(0, &clap("AAAA"), &reordered);
 
         let target = table.resolved(0).expect("resolved");
         assert_eq!(target.id, ParamId(42));
@@ -266,12 +288,12 @@ mod tests {
         // indistinguishable: a slot bound to the second one also resolved
         // against the first, so both moved together.
         let mut table = SlotTable::new(SLOTS);
-        table.bind(0, 0, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
-        table.bind(1, 1, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(0, 0, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(1, 1, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
 
         let params = [param(7, "Cutoff", 0.0, 1.0)];
-        table.resolve_against(0, "AAAA", &params);
-        table.resolve_against(1, "AAAA", &params);
+        table.resolve_against(0, &clap("AAAA"), &params);
+        table.resolve_against(1, &clap("AAAA"), &params);
 
         assert_eq!(
             table.active_targets(0).len(),
@@ -288,10 +310,10 @@ mod tests {
         // it rewrote the whole table, the other nodes' parameters would stop
         // being driven the moment anything else was loaded.
         let mut table = SlotTable::new(SLOTS);
-        table.bind(0, 0, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
-        table.bind(1, 1, "BBBB", &param(9, "Drive", 0.0, 1.0));
+        table.bind(0, 0, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(1, 1, &clap("BBBB"), &param(9, "Drive", 0.0, 1.0));
 
-        table.resolve_against(1, "BBBB", &[param(9, "Drive", 0.0, 1.0)]);
+        table.resolve_against(1, &clap("BBBB"), &[param(9, "Drive", 0.0, 1.0)]);
 
         assert!(table.resolved(0).is_some(), "instance 0 must be untouched");
         assert!(table.resolved(1).is_some());
@@ -300,8 +322,8 @@ mod tests {
     #[test]
     fn unloading_one_instance_leaves_the_others_alone() {
         let mut table = SlotTable::new(SLOTS);
-        table.bind(0, 0, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
-        table.bind(1, 1, "BBBB", &param(9, "Drive", 0.0, 1.0));
+        table.bind(0, 0, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(1, 1, &clap("BBBB"), &param(9, "Drive", 0.0, 1.0));
 
         table.unresolve(1);
 
@@ -316,7 +338,7 @@ mod tests {
     #[test]
     fn unloading_keeps_bindings_but_drops_resolutions() {
         let mut table = SlotTable::new(SLOTS);
-        table.bind(1, 0, "AAAA", &param(7, "Cutoff", 0.0, 1.0));
+        table.bind(1, 0, &clap("AAAA"), &param(7, "Cutoff", 0.0, 1.0));
         table.unresolve_all();
         assert!(table.resolved(1).is_none());
         assert!(table.slot(1).unwrap().binding.is_some());

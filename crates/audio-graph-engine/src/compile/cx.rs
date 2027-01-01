@@ -17,7 +17,8 @@
 //! each node.
 
 use super::audio::Audio;
-use super::resolve::ResolvedGraph as Graph;
+use super::notes::Notes;
+use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
 use super::{CompileError, Line};
 use crate::ir::{
     AudioKernel, AudioOp, Buf, CustomAudio, CustomParam, MAX_AUDIO_DELAY_LINES, MAX_AUDIO_LANES,
@@ -25,24 +26,8 @@ use crate::ir::{
     MAX_DELAY_SECONDS, MAX_DSP_STATES, MAX_GRAPH_PARAMS, MAX_LATCHES, MAX_LFOS, MAX_REGISTERS,
     NoteBuf, Op, Operand, ParamBindings, ParamKernel, Reg, Span,
 };
-use crate::{DelayLineId, NodeId};
-
-/// Offset added to an output socket index when filing a note gate's lane, so it
-/// cannot collide with the lane of an input socket of the same number.
-///
-/// A lane is keyed by `(node, socket)` and every other user of one means an
-/// *input* socket by it. A gate belongs to an output, and a node has both.
-/// Adding this rather than widening the key keeps every existing lookup as it
-/// was.
-const OUTPUT_SOCKET: u8 = (crate::port::MAX_PORTS_PER_DIRECTION / 2) as u8;
-
-/// Gated outputs occupy the upper half of the node's byte-sized lane key space.
-pub(crate) const MAX_GATED_OUTPUTS: usize =
-    crate::port::MAX_PORTS_PER_DIRECTION - OUTPUT_SOCKET as usize;
-
-use crate::compile::notes::Notes;
-use crate::nodes::NodeKind;
 use crate::port::PortType;
+use crate::{DelayLineId, NodeId};
 use subhost_adapter::{InstanceIo, ParamTarget};
 
 /// What a node is handed while the parameter half is being compiled.
@@ -77,10 +62,6 @@ pub(crate) struct ParamCx<'a> {
     latch_nodes: Vec<NodeId>,
     param_targets: Vec<ParamTarget>,
     audio_lanes: Vec<((NodeId, u8), u16)>,
-    /// Output socket → the register saying whether notes leaving it pass.
-    /// Read by the gate downstream of it, never by the audio half, which reads
-    /// the lane instead.
-    note_gates: Vec<((NodeId, u8), Reg)>,
     notes: &'a Notes,
 }
 
@@ -139,7 +120,6 @@ impl<'a> ParamCx<'a> {
             latch_nodes: Vec::new(),
             param_targets: Vec::new(),
             audio_lanes: Vec::new(),
-            note_gates: Vec::new(),
             notes,
         }
     }
@@ -235,9 +215,18 @@ impl<'a> ParamCx<'a> {
         {
             return Ok(out);
         }
-        let out = self.alloc()?;
-        self.emit(Op::Const { out, value: 0.0 });
-        Ok(out)
+        self.materialize(Operand::Value(0.0))
+    }
+
+    pub fn materialize(&mut self, operand: Operand) -> Result<Reg, CompileError> {
+        match operand {
+            Operand::Reg(reg) => Ok(reg),
+            Operand::Value(value) => {
+                let out = self.alloc()?;
+                self.emit(Op::Const { out, value });
+                Ok(out)
+            }
+        }
     }
 
     // --- emitting ---------------------------------------------------------
@@ -289,7 +278,7 @@ impl<'a> ParamCx<'a> {
             assert_eq!(self.latch_nodes[latch as usize], self.id);
         }
         if let Some(buf) = bindings.notes {
-            assert!(buf < self.notes.bufs);
+            assert!(usize::from(buf) < self.notes.streams.len());
         }
         let index = self.custom_params.len();
         self.custom_params.push(CustomParam {
@@ -424,16 +413,7 @@ impl<'a> ParamCx<'a> {
     /// Booked as an audio lane, because the audio half is where the decision is
     /// applied and the two halves run at different rates.
     pub fn bind_note_gate(&mut self, port: u8, reg: Reg) -> Result<(), CompileError> {
-        self.note_gates.push(((self.id, port), reg));
-        self.drive_audio(
-            OUTPUT_SOCKET
-                .checked_add(port)
-                .ok_or(CompileError::TooLarge {
-                    what: "gated output ports",
-                    limit: MAX_GATED_OUTPUTS,
-                })?,
-            reg,
-        )
+        self.drive_audio(gate_socket(port)?, reg)
     }
 
     /// Carries the value in `reg` across to the audio half, as this node's
@@ -464,6 +444,18 @@ impl<'a> ParamCx<'a> {
     }
 }
 
+/// Gate lanes occupy the upper half of the byte-sized socket index so a
+/// node's input and gated output can share a port number.
+pub(super) fn gate_socket(port: u8) -> Result<u8, CompileError> {
+    const OFFSET: usize = crate::port::MAX_PORTS_PER_DIRECTION / 2;
+    (OFFSET as u8)
+        .checked_add(port)
+        .ok_or(CompileError::TooLarge {
+            what: "gated output ports",
+            limit: crate::port::MAX_PORTS_PER_DIRECTION - OFFSET,
+        })
+}
+
 /// One node's audio output, once it has been emitted.
 struct Produced {
     node: NodeId,
@@ -482,6 +474,7 @@ struct Produced {
 /// A linear-scan register allocator, with the one wrinkle that buffers have a
 /// width: a stereo buffer cannot stand in for a mono one, so the free list is
 /// searched by width rather than popped.
+#[derive(Default)]
 struct Pool {
     widths: Vec<u16>,
     /// How many reads of each buffer are still to come. Zero means free.
@@ -489,14 +482,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn new() -> Pool {
-        Pool {
-            widths: Vec::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
+    fn alloc(&mut self, channels: u16, readers: usize, avoid: &[Buf]) -> Result<Buf, CompileError> {
         // Buffers are strided by MAX_BUFFER_CHANNELS — a plugin's whole input
         // region, and the widest legitimate one. A wider buffer writes over the
         // buffers after it rather than failing, and socket widths arrive from
@@ -507,9 +493,11 @@ impl Pool {
                 limit: MAX_BUFFER_CHANNELS,
             });
         }
-        if let Some(i) =
-            (0..self.widths.len()).find(|&i| self.pending[i] == 0 && self.widths[i] == channels)
-        {
+        // A consumed input may still have to stay distinct from this
+        // operation's output. Several sockets can name that same input.
+        if let Some(i) = (0..self.widths.len()).find(|&i| {
+            self.pending[i] == 0 && self.widths[i] == channels && !avoid.contains(&(i as Buf))
+        }) {
             self.pending[i] = readers;
             return Ok(i as Buf);
         }
@@ -522,34 +510,6 @@ impl Pool {
         self.widths.push(channels);
         self.pending.push(readers);
         Ok((self.widths.len() - 1) as Buf)
-    }
-
-    /// Like `alloc`, but never returns one of `avoid`.
-    ///
-    /// Two callers need this, for different reasons. A plugin reads its input
-    /// and writes its output, and whether those may be the same memory is a
-    /// question about the plugin's internals that a host has no way to ask, so
-    /// it is never asked. A `Mix` may accumulate into its first input, but the
-    /// moment it does, that buffer stops holding what the *other* inputs expect
-    /// to be summed with — so all but the first are off limits.
-    ///
-    /// Implemented by parking the buffers rather than by filtering, so there is
-    /// exactly one place that knows how a free buffer is chosen.
-    fn alloc_avoiding(
-        &mut self,
-        channels: u16,
-        readers: usize,
-        avoid: &[Buf],
-    ) -> Result<Buf, CompileError> {
-        let saved: Vec<usize> = avoid
-            .iter()
-            .map(|&b| std::mem::replace(&mut self.pending[b as usize], usize::MAX))
-            .collect();
-        let got = self.alloc(channels, readers);
-        for (&b, was) in avoid.iter().zip(saved) {
-            self.pending[b as usize] = was;
-        }
-        got
     }
 
     fn width_of(&self, buf: Buf) -> u16 {
@@ -574,9 +534,6 @@ impl Pool {
 pub(crate) struct AudioCx<'a> {
     graph: &'a Graph<'a>,
     lines: &'a [Line],
-    /// The nodes the program runs, in order. A link is a read only when the
-    /// node at its far end is one of these.
-    order: &'a [NodeId],
     lanes: &'a [((NodeId, u8), u16)],
     /// Latch index → the node that took it out, as the param pass left it.
     latches: &'a [NodeId],
@@ -622,7 +579,6 @@ impl<'a> AudioCx<'a> {
     pub(super) fn new(
         graph: &'a Graph<'a>,
         lines: &'a [Line],
-        order: &'a [NodeId],
         lanes: &'a [((NodeId, u8), u16)],
         latches: &'a [NodeId],
         notes: &'a Notes,
@@ -630,7 +586,6 @@ impl<'a> AudioCx<'a> {
         AudioCx {
             graph,
             lines,
-            order,
             lanes,
             latches,
             id: NodeId::MAX,
@@ -638,7 +593,7 @@ impl<'a> AudioCx<'a> {
             source_widths: Vec::new(),
             readers: 0,
             out_width: 0,
-            pool: Pool::new(),
+            pool: Pool::default(),
             produced: Vec::new(),
             ops: Vec::new(),
             deferred: Vec::new(),
@@ -662,40 +617,29 @@ impl<'a> AudioCx<'a> {
     /// Audio lines are numbered among themselves: their rings are a scarcer
     /// resource than a param line's, so they get their own ceiling and their
     /// own index space.
-    pub(super) fn begin(&mut self, id: NodeId, kind: &NodeKind) {
+    pub(super) fn begin(&mut self, node: &ResolvedNode<'_>) {
+        let id = node.id;
         self.id = id;
-        let ports = kind.input_ports();
-        let audio = || {
-            ports
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| matches!(p.ty, PortType::Audio { .. }))
-        };
-        self.source_widths = audio()
-            .map(|(_, p)| match p.ty {
-                PortType::Audio { channels } => channels,
-                _ => 0,
-            })
-            .collect();
-        self.sources = audio()
-            .map(|(port, _)| {
-                self.graph
-                    .source_of(id, port as u8)
-                    .and_then(|(from, from_port)| {
-                        self.produced
-                            .iter()
-                            .find(|p| p.node == from && p.port == from_port)
-                    })
-                    .map(|p| (p.buf, p.latency))
-            })
-            .collect();
-        self.readers = self
-            .graph
-            .links
-            .iter()
-            .filter(|l| l.from == id && self.runs(l.to))
-            .count();
-        self.out_width = match kind.output_ports().first().map(|p| p.ty) {
+        self.source_widths.clear();
+        self.sources.clear();
+        for (port, input) in node.inputs.iter().enumerate() {
+            let PortType::Audio { channels } = input.ty else {
+                continue;
+            };
+            let source = self
+                .graph
+                .source_of(id, port as u8)
+                .and_then(|(from, from_port)| {
+                    self.produced
+                        .iter()
+                        .find(|p| p.node == from && p.port == from_port)
+                })
+                .map(|p| (p.buf, p.latency));
+            self.source_widths.push(channels);
+            self.sources.push(source);
+        }
+        self.readers = self.graph.links.iter().filter(|l| l.from == id).count();
+        self.out_width = match node.outputs.first().map(|p| p.ty) {
             Some(PortType::Audio { channels }) => channels,
             _ => 0,
         };
@@ -732,7 +676,7 @@ impl<'a> AudioCx<'a> {
     pub fn emit_custom(&mut self, index: usize, a: Buf, out: Buf, notes: Option<NoteBuf>) {
         assert_eq!(self.custom_audio[index].node, self.id);
         assert_eq!(self.pool.widths[a as usize], self.pool.widths[out as usize]);
-        assert!(notes.is_none_or(|buf| buf < self.notes.bufs));
+        assert!(notes.is_none_or(|buf| usize::from(buf) < self.notes.streams.len()));
         self.emit(AudioOp::Custom {
             out,
             a,
@@ -797,16 +741,6 @@ impl<'a> AudioCx<'a> {
         Ok(Some((out, late)))
     }
 
-    /// Whether `node` is one of the nodes this program runs.
-    ///
-    /// Every question of the form "does anything read this?" goes through
-    /// here. A node that reaches no output is not compiled and so never reads
-    /// what is wired to it: its buffer would be held for a read that never
-    /// comes, and its bus handed over for nobody to collect.
-    fn runs(&self, node: NodeId) -> bool {
-        self.order.contains(&node)
-    }
-
     /// How many of the links leaving this node are read by a node that runs.
     pub fn readers(&self) -> usize {
         self.readers
@@ -814,11 +748,7 @@ impl<'a> AudioCx<'a> {
 
     /// The same count for one particular output socket.
     pub fn readers_of(&self, port: u8) -> usize {
-        self.graph
-            .links
-            .iter()
-            .filter(|l| l.from == self.id && l.from_port == port && self.runs(l.to))
-            .count()
+        self.graph.readers_of(self.id, port)
     }
 
     /// One past the highest output socket anything reads, or 0 if nothing does.
@@ -826,7 +756,7 @@ impl<'a> AudioCx<'a> {
         self.graph
             .links
             .iter()
-            .filter(|l| l.from == self.id && self.runs(l.to))
+            .filter(|l| l.from == self.id)
             .map(|l| l.from_port as usize + 1)
             .max()
             .unwrap_or(0)
@@ -873,7 +803,7 @@ impl<'a> AudioCx<'a> {
     // --- buffers ----------------------------------------------------------
 
     pub fn alloc(&mut self, channels: u16, readers: usize) -> Result<Buf, CompileError> {
-        self.pool.alloc(channels, readers)
+        self.pool.alloc(channels, readers, &[])
     }
 
     /// Allocates an audio buffer, avoiding any buffer in `avoid`.
@@ -883,7 +813,7 @@ impl<'a> AudioCx<'a> {
         readers: usize,
         avoid: &[Buf],
     ) -> Result<Buf, CompileError> {
-        self.pool.alloc_avoiding(channels, readers, avoid)
+        self.pool.alloc(channels, readers, avoid)
     }
 
     pub fn width_of(&self, buf: Buf) -> u16 {
@@ -932,8 +862,7 @@ impl<'a> AudioCx<'a> {
     /// Ends the run of ops that share a granularity, and any writes it held
     /// back. See [`Stage`].
     ///
-    /// The compiler walks the order once per stage rather than emitting
-    /// everything and sorting afterwards, because the buffer pool hands a
+    /// The compiler emits operations in stage order because the pool hands a
     /// buffer out again the moment its last reader has been *compiled*.
     /// Emitting in an order the audio thread will not follow lets a buffer be
     /// reused while something still to run is holding it, which reads as a

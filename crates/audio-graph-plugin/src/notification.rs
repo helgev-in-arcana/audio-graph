@@ -7,7 +7,7 @@ pub enum ErrorSource {
     State,
     Graph,
     Processing,
-    /// Notes the engine lost to its fixed limits. See [`note_loss_message`].
+    /// Notes dropped or stolen when the engine reaches its fixed limits.
     Notes,
     /// A document written by a newer release, or holding nodes this one could
     /// not read.

@@ -1,32 +1,12 @@
-//! The snapshot the editor draws from.
-//!
-//! Everything the editor shows about a sub-plugin comes from the sub-plugin
-//! host, which only the main thread may touch — and the editor is not always on
-//! it: baseview gives it a thread of its own on X11. So the main thread builds
-//! this and the editor copies out of it.
-//!
-//! Its own module so that neither of the two sides has to depend on the other:
-//! `shared` publishes it and `editor` reads it, and this file knows about
-//! neither.
+//! The main thread combines saved labels and live child metadata for the
+//! editor, which can run on a separate thread on X11.
 
 use audio_graph_engine::InstanceView;
-use plugin_host::ParamInfo;
 use subhost_adapter::SubHost;
 
-/// What the editor draws, as the main thread last saw it.
-///
-/// Everything here comes from the sub-plugin host, which only the main thread
-/// may touch — and the editor is not always on it: baseview gives it a thread
-/// of its own on X11. So the main thread rebuilds this on its tick and the
-/// editor copies out of it, which also keeps large parameter lists from being
-/// rebuilt sixty times a second when nothing has changed.
 #[derive(Default, Clone)]
 pub(crate) struct View {
-    /// The [`Shared::generation`] the vectors below were built from.
     pub generation: u64,
-    pub class: Option<(String, String)>,
-    pub loaded: bool,
-    pub params: Vec<ParamInfo>,
     /// `(index, parameter name, currently resolved)`.
     pub slots: Vec<(usize, String, bool)>,
     /// One entry per instance slot, used by plugin nodes for rendering.
@@ -37,14 +17,19 @@ pub(crate) struct View {
     /// Whether the sub-plugin supports per-voice modulation.
     pub poly_modulation: bool,
 }
+
 impl View {
+    // Generation zero is valid. A published snapshot always has a slot for
+    // every instance, even when no child exposes any parameters.
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation && !self.instances.is_empty()
+    }
+
     pub fn refresh_from(&mut self, published: &Self) {
-        if published.generation != self.generation || self.params.is_empty() {
+        if !self.is_current(published.generation) {
             self.clone_from(published);
             return;
         }
-        self.class.clone_from(&published.class);
-        self.loaded = published.loaded;
         self.poly_modulation = published.poly_modulation;
         self.free_instance = published.free_instance;
         // Native windows may close without changing the published generation.
@@ -53,37 +38,21 @@ impl View {
         }
     }
 
-    /// Read the sub-plugin host into a snapshot. Main thread only.
-    ///
-    /// Cheap fields every time; the vectors only when `generation` says
-    /// something changed shape.
-    ///
-    /// Takes the host and nothing else, which is what keeps this module below
-    /// both the state and the editor rather than between them.
-    pub fn rebuild(&mut self, host: &SubHost, generation: u64) {
-        self.class = host.class(0).map(|c| (c.name.clone(), c.vendor.clone()));
-        self.loaded = host.is_loaded(0);
+    pub fn refresh_host(&mut self, host: &SubHost, generation: u64) {
+        self.free_instance = host.free_instance();
         self.poly_modulation = host.capabilities(0).poly_modulation;
 
-        // Whether a sub-plugin's window is open changes with nobody asking:
-        // the user can close it from its own title bar, and the only thing that
-        // notices is the tick. It cannot sit behind `generation`, which only
-        // moves when a command runs.
-        for (instance, view) in self.instances.iter_mut().enumerate() {
-            view.editor_open = host.editor_is_open(instance);
-        }
-
-        if generation == self.generation && !self.params.is_empty() {
+        if self.is_current(generation) {
+            for (instance, view) in self.instances.iter_mut().enumerate() {
+                view.editor_open = host.editor_is_open(instance);
+            }
             return;
         }
         self.generation = generation;
-        self.params = host.params(0).to_vec();
         self.instances = (0..crate::config::MAX_INSTANCES)
             .map(|i| InstanceView {
                 loaded: host.is_loaded(i),
-                name: host
-                    .reference(i)
-                    .map_or_else(String::new, |r| r.display_name.clone()),
+                name: host.class(i).map_or_else(String::new, |r| r.name.clone()),
                 editor_open: host.editor_is_open(i),
                 params: host
                     .params(i)
@@ -92,16 +61,25 @@ impl View {
                     .collect(),
             })
             .collect();
+    }
+}
 
-        let table = host.slots();
-        self.slots = table
-            .slots()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let binding = slot.binding.as_ref()?;
-                Some((i, binding.param_name.clone(), table.resolved(i).is_some()))
-            })
-            .collect();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty first slot must not invalidate other children's parameter lists on every frame.
+    #[test]
+    fn generation_zero_caches_parameters_but_not_window_state() {
+        let mut published = View::default();
+        published.instances.resize_with(2, InstanceView::default);
+        published.instances[1].params.push((3, "Gain".into()));
+        let mut editor = View::default();
+        editor.refresh_from(&published);
+        let params = editor.instances[1].params.as_ptr();
+        published.instances[1].editor_open = true;
+        editor.refresh_from(&published);
+        assert!(editor.instances[1].editor_open);
+        assert_eq!(editor.instances[1].params.as_ptr(), params);
     }
 }

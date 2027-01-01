@@ -31,6 +31,7 @@
 //! platform rather than one path per platform.
 
 mod files;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -165,26 +166,29 @@ impl WrapperEditor {
     /// Rebuild the menu's entries from the modules on disk and what `known`
     /// says about them.
     fn fill_entries(&mut self, known: &[plugin_scan::catalogue::Module]) {
-        let pinned = audio_graph_settings::pinned();
+        let config = audio_graph_settings::load();
+        let pinned: HashSet<_> = config.pinned.into_iter().collect();
+        let mut by_path = HashMap::with_capacity(known.len());
+        for module in known {
+            by_path.entry(&module.path).or_insert(module);
+        }
         self.entries.clear();
-        for (format, path) in plugin_scan::installed_modules(&audio_graph_settings::directories()) {
+        for (format, path) in plugin_scan::installed_modules(&config.directories) {
             let name = path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let kind = known
-                .iter()
-                .find(|m| m.path == path)
-                .map_or(PluginKind::Unknown, |m| {
-                    if m.error.is_some() || m.classes.is_empty() {
-                        PluginKind::Unknown
-                    } else if m.classes.iter().any(|class| class.is_instrument) {
-                        PluginKind::Instrument
-                    } else {
-                        PluginKind::Effect
-                    }
-                });
+            let kind = by_path.get(&path).map_or(PluginKind::Unknown, |m| {
+                if m.error.is_some() || m.classes.is_empty() {
+                    PluginKind::Unknown
+                } else if m.classes.iter().any(|class| class.is_instrument) {
+                    PluginKind::Instrument
+                } else {
+                    PluginKind::Effect
+                }
+            });
             let pinned = pinned.contains(&path);
             self.entries.push(crate::graph_ui::PluginEntry {
+                search_name: name.to_lowercase(),
                 name,
                 format,
                 path,
@@ -204,7 +208,7 @@ impl WrapperEditor {
     /// order they happened to be pinned.
     fn sort_entries(&mut self) {
         self.entries
-            .sort_by_key(|e| (!e.pinned, e.name.to_lowercase()));
+            .sort_by(|a, b| (!a.pinned, &a.search_name).cmp(&(!b.pinned, &b.search_name)));
     }
 
     /// Start bringing the scan cache up to date, on a thread of its own.

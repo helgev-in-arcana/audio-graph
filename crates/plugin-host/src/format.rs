@@ -56,6 +56,15 @@ impl Format {
         FORMATS.into_iter().find(|f| f.tag() == tag)
     }
 
+    pub(super) fn require_from_path(path: &Path) -> plugin_host_api::Result<Format> {
+        Self::from_path(path).ok_or_else(|| {
+            plugin_host_api::HostError::ModuleLoad(format!(
+                "{} is not a plugin module",
+                path.display()
+            ))
+        })
+    }
+
     /// Infer the format from a module path's file extension.
     ///
     /// The extension *is* the format for both: a `.vst3` and a `.clap` are

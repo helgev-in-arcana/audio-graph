@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use plugin_host_api::HostError;
 
-static CLAIMED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static CLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
 /// The key a module's binary is known by: its canonical path, so two spellings
 /// of one file are one module.
@@ -26,10 +26,7 @@ pub struct ModuleLease(PathBuf);
 impl ModuleLease {
     /// Claim `key` — an [`identity`] — or say who has it.
     pub fn acquire(key: PathBuf) -> Result<ModuleLease, HostError> {
-        let mut claimed = CLAIMED
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
         if !claimed.insert(key.clone()) {
             return Err(HostError::ModuleBusy(key.display().to_string()));
         }
@@ -39,11 +36,9 @@ impl ModuleLease {
 
 impl Drop for ModuleLease {
     fn drop(&mut self) {
-        if let Some(claimed) = CLAIMED.get() {
-            claimed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.0);
-        }
+        CLAIMED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }

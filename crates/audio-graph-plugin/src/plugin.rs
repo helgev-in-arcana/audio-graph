@@ -7,10 +7,7 @@ use crate::config::{LANES, SLOT_COUNT, SUB_HOST};
 use audio_graph_engine::{Ended, Engine, MAX_LIVE_NOTES};
 use nice_plug::midi::{Channel, Key, VoiceID};
 use nice_plug::prelude::*;
-use plugin_host::{
-    AudioConfig, Event, NoteEvent as ApiNote, ParamEvent, ProcessStatus as ApiStatus, Target,
-    TimeContext,
-};
+use plugin_host::{AudioConfig, Event, NoteEvent as ApiNote, ParamEvent, Target, TimeContext};
 use subhost_adapter::{InstanceEventSink, SlotSchedule, SubHost};
 
 use crate::host_context::WrapperHostContext;
@@ -64,7 +61,6 @@ pub struct Wrapper {
     daw_inputs: Vec<u16>,
     output_scratch: Vec<f32>,
 
-    kind: WrapperKind,
     channels: u32,
 
     /// The latency last reported to the DAW, so a block that has nothing new
@@ -99,7 +95,7 @@ impl Default for Wrapper {
             shared,
             engine: Engine::new(),
             schedule: SlotSchedule::new(LANES, 0, subhost_adapter::DEFAULT_RESOLUTION).unwrap(),
-            daw_slots: vec![0.0; SLOT_COUNT],
+            daw_slots: Vec::with_capacity(SLOT_COUNT),
             events: Vec::new(),
             events_dropped: 0,
             out_events: InstanceEventSink::new(),
@@ -107,7 +103,6 @@ impl Default for Wrapper {
             input_scratch: Vec::new(),
             daw_inputs: Vec::new(),
             output_scratch: Vec::new(),
-            kind: WrapperKind::Effect,
             channels: 2,
             reported_latency: 0,
             reset_processors: false,
@@ -138,7 +133,7 @@ impl Wrapper {
         &self.shared
     }
 
-    /// What runs a [`Task`] once it has reached the main thread.
+    /// Runs the wrapper's periodic work on the host's main thread.
     ///
     /// Queried once, at instance creation, before [`Wrapper::start_ticking`].
     pub fn task_executor(&mut self) -> impl Fn(Task) + Send + 'static {
@@ -176,7 +171,7 @@ impl Wrapper {
     /// Called at activate rather than eagerly, because nice-plug restores
     /// persisted fields before activate and the sub-plugin has to be loaded
     /// with the sample rate the DAW is about to give us.
-    fn restore_state(&mut self) -> bool {
+    fn restore_state(&self) {
         let received = self.params.state.received();
         let fresh = received.json.is_empty();
         let document = if fresh {
@@ -190,7 +185,7 @@ impl Wrapper {
                 self.shared
                     .retain_state(&received.json, error, received.generation);
                 self.params.state.acknowledge(received.generation);
-                return false;
+                return;
             }
         };
         self.shared.restore_document(document);
@@ -207,7 +202,9 @@ impl Wrapper {
         if self.params.state.acknowledge(received.generation) {
             self.shared.store_state();
         }
-        fresh
+        if fresh {
+            self.load_development_override();
+        }
     }
 
     /// Load a sub-plugin specified via environment variables, used for headless development and testing.
@@ -217,7 +214,7 @@ impl Wrapper {
     ///
     /// Only consulted when nothing was restored from state, so it can never
     /// override a real project.
-    fn load_development_override(&mut self) {
+    fn load_development_override(&self) {
         let Ok(path) = std::env::var("AUDIO_GRAPH_SUB") else {
             return;
         };
@@ -257,7 +254,6 @@ impl Wrapper {
         layout: &AudioIOLayout,
         config: &BufferConfig,
     ) -> Option<u32> {
-        self.kind = kind;
         self.channels = layout.main_output_channels.map_or(2, |c| c.get());
 
         // A processor built for an earlier configuration must not be reused,
@@ -272,14 +268,9 @@ impl Wrapper {
         // on every activation, and a preset dropped on a patch that does have
         // one would never be read at all.
         if self.shared.state_is_unseen() {
-            // Nothing to start the blob's sub-plugins against yet: the
-            // configuration this activation carries is settled further down,
-            // and starting them here as well would leave a processor that
-            // never gets handed back.
-            self.shared.main().config = None;
-            if self.restore_state() {
-                self.load_development_override();
-            }
+            self.restore_state();
+        } else if self.shared.is_initial_document() {
+            self.load_development_override();
         }
 
         let max_block = config.max_buffer_size;
@@ -295,9 +286,8 @@ impl Wrapper {
             .collect();
         let total_in: u32 = self.daw_inputs.iter().map(|&c| u32::from(c)).sum();
 
-        self.input_scratch = vec![0.0; (total_in.max(1) * max_block) as usize];
+        self.input_scratch = vec![0.0; (total_in * max_block) as usize];
         self.output_scratch = vec![0.0; (self.channels * max_block) as usize];
-        self.daw_slots = vec![0.0; SLOT_COUNT];
         self.events = Vec::with_capacity(1024);
         self.events_dropped = 0;
         self.out_events = InstanceEventSink::with_capacity(256);
@@ -308,7 +298,7 @@ impl Wrapper {
         self.schedule = SlotSchedule::new(LANES, max_block, self.shared.resolution()).ok()?;
         // The graph's audio buffers, sized for the ceilings rather than for the
         // current patch, so a recompile never asks for memory.
-        self.engine.prepare(max_block, &self.daw_inputs.clone());
+        self.engine.prepare(max_block, &self.daw_inputs);
         // The editor needs it to show a delay's floor in seconds. It never
         // reaches the audio path this way — that gets the rate from the
         // transport, block by block.
@@ -444,35 +434,21 @@ impl Wrapper {
         // planar block, so the copy is the price of a boundary that could later
         // become shared memory.
         let frame_len = frames as usize;
-        let input_channels = match self.kind {
-            WrapperKind::Effect => channels.min(2),
-            WrapperKind::Instrument => 0,
-        };
-        // The main bus first, then each aux bus, packed — the same layout a
-        // plugin's input region uses.
-        let mut at = 0usize;
-        {
-            let slices = buffer.as_slice_immutable();
-            for src in slices.iter().take(input_channels as usize) {
-                let dst = &mut self.input_scratch[at..at + frame_len];
-                dst.copy_from_slice(&src[..frame_len]);
-                at += frame_len;
-            }
-        }
-        for (bus, &width) in aux.inputs.iter().zip(self.daw_inputs.iter().skip(1)) {
+        // Only the negotiated widths define the packed bus offsets. The
+        // in-place main buffer can contain output channels with no input.
+        let buses = std::iter::once(&*buffer).chain(aux.inputs.iter());
+        let mut at = 0;
+        for (bus, &width) in buses.zip(&self.daw_inputs) {
             let slices = bus.as_slice_immutable();
             for ch in 0..usize::from(width) {
                 let dst = &mut self.input_scratch[at..at + frame_len];
-                match slices.get(ch) {
-                    Some(src) => dst.copy_from_slice(&src[..frame_len]),
-                    // A DAW is allowed to hand us fewer channels than it
-                    // promised on a bus nobody connected.
+                match slices.get(ch).and_then(|src| src.get(..frame_len)) {
+                    Some(src) => dst.copy_from_slice(src),
                     None => dst.fill(0.0),
                 }
                 at += frame_len;
             }
         }
-        let total_in = at / frame_len.max(1);
 
         let out_channels = self.channels.min(channels);
         let transport = context.transport();
@@ -510,7 +486,7 @@ impl Wrapper {
             granularity,
             transport.sample_rate as f64,
             transport.tempo.unwrap_or(120.0),
-            &self.input_scratch[..(total_in as u32 * frames).max(1) as usize],
+            &self.input_scratch[..at],
             &mut self.output_scratch[..(out_channels * frames) as usize],
             nodes,
         );
@@ -556,26 +532,13 @@ impl Wrapper {
         self.shared
             .report_sockets(self.engine.publication(), self.engine.registers());
 
-        let status = if self.engine.has_audio() {
-            ApiStatus::Continue
-        } else {
-            // Nothing is drawn between the input and the output, so nothing
-            // comes out. The wrapper used to pass audio through here — and to
-            // run a lone sub-plugin straight through — but an audible route the
-            // canvas does not show is a route the user cannot edit, so the only
-            // routing left is the one in the graph. `Graph::default_patch`
-            // draws the through-connection a new instance starts with.
-            for ch in 0..channels as usize {
-                buffer.as_slice()[ch][..frame_len].fill(0.0);
+        let has_audio = self.engine.has_audio();
+        if !has_audio {
+            // A disconnected graph must not expose the DAW's in-place input.
+            for channel in buffer.as_slice() {
+                channel[..frame_len].fill(0.0);
             }
-            settle_notes(
-                &mut self.engine,
-                &self.out_events,
-                &mut self.ended_notes,
-                context,
-            );
-            return ProcessStatus::Normal;
-        };
+        }
 
         // After the audio half, because that is where a note is handed to a
         // sub-plugin and where the sub-plugin's answer comes back.
@@ -586,12 +549,7 @@ impl Wrapper {
             context,
         );
 
-        if status == ApiStatus::Error {
-            // Silence rather than noise, and rather than a bypass nothing on
-            // the canvas asked for.
-            for ch in 0..channels as usize {
-                buffer.as_slice()[ch][..frame_len].fill(0.0);
-            }
+        if !has_audio {
             return ProcessStatus::Normal;
         }
 
@@ -605,12 +563,8 @@ impl Wrapper {
             out[..frame_len].fill(0.0);
         }
 
-        match status {
-            // The sub-plugin may have a tail we cannot measure, and an
-            // instrument keeps sounding after its input stops.
-            ApiStatus::Silent => ProcessStatus::Normal,
-            _ => ProcessStatus::KeepAlive,
-        }
+        // A child can have an unknown tail or a voice sustained past note-off.
+        ProcessStatus::KeepAlive
     }
 }
 
@@ -867,7 +821,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use subhost_adapter::{InstanceId, SubHostContext};
 
-        let mut wrapper = Wrapper::default();
+        let wrapper = Wrapper::default();
         let state = &wrapper.params.state;
         let pending = state.state_change_flag();
         let take = || pending.swap(false, Ordering::AcqRel);

@@ -12,6 +12,9 @@ its parameters", "open its editor" and never learns which format answered.
 
 - **Anything whose answer differs by format, for one module.** What classes it
   exports (`scan_module`), how an instance is created, how an editor is attached.
+- **`Module`** opens a native factory on its owning thread. Use
+  `module.classes()` and `module.create(id, context)` to select from a single
+  snapshot. The returned instance retains the library after the handle drops.
 - **`Plugin`** — one loaded sub-plugin, whichever format it came in, including
   module lifetime and the order things must be torn down in.
 - **`Format`** — the closed set of formats, and the stable tags a saved project
@@ -60,8 +63,8 @@ The main loop services three separate responsibilities:
 - `poll()` advances this library's window events inside a DAW. Standalone hosts
   can use `pump_events()` to dispatch their own message queue. A plugin must not
   call `pump_events()` on behalf of its DAW.
-- Call each `Plugin::tick()` even without an open editor, to deliver main-thread
-  callbacks and service plugin timers and editor changes.
+- Call `tick_and_refresh()` even without an editor to service callbacks and
+  timers, then handle any descriptor changes before the next activation.
 - Call `reclaim_main_thread()` to destroy resources returned from other threads,
   including during shutdown before releasing the thread guard.
 
@@ -79,7 +82,7 @@ Processing, metadata refresh, and processor return follow the
 4. Import `SubPluginProcessor` to call `process`. Clear the output sink at the
    start of its collection interval, inspect the returned `ProcessStatus`, and
    check `overflowed()` before treating the output event stream as complete.
-5. Service `tick()` and metadata requests on the owner thread. Stop and return
+5. Use `tick_and_refresh()` on the owner thread. Stop and return
    the processor before applying a change that needs deactivation, then rebuild
    buffers and activate with the new descriptors.
 6. Call `processor.deactivate()` or drop it. Return resources from the audio

@@ -1,18 +1,5 @@
-//! Loaded plugin instance abstraction over format-specific backends.
-//!
-//! [`Plugin`] implements [`SubPluginMain`] by delegating calls to the underlying
-//! VST3 or CLAP instance while managing lifecycle and format details:
-//!
-//! - **Module lifetime:** a VST3 instance's vtables point into the module's
-//!   code, so the module has to outlive it. That used to be a rule the caller
-//!   had to know; here the module is a private field and the rule is the
-//!   struct's field order.
-//! - **Editor management:** VST3 hands out an `IPlugView` the host attaches to
-//!   a window; CLAP has the editor as an extension on the instance itself.
-//!   Both are hidden behind `open_editor`, `close_editor`, and `tick`.
-//! - **Teardown sequence:** getting the destruction order wrong is a crash
-//!   source, so it is written here once per backend rather than at every call
-//!   site.
+//! The native instance retains the library, including while its audio half
+//! outlives this handle. An attached VST3 editor must go before its controller.
 
 use std::sync::Arc;
 
@@ -22,7 +9,7 @@ use plugin_host_api::{
 };
 
 use crate::format::Format;
-use crate::scan::{ClassInfo, PluginRef, scan_module_as};
+use crate::scan::{ClassInfo, Factory, Module};
 
 /// A loaded sub-plugin. Main thread only, like both backends underneath it.
 pub struct Plugin {
@@ -37,29 +24,50 @@ pub struct Plugin {
 // per plugin node, none of them on a hot path.
 #[allow(clippy::large_enum_variant)]
 enum Backend {
-    /// VST3 backend instance.
-    ///
-    /// Field order **is** the teardown order: the editor holds an `IPlugView`
-    /// created by the controller, which must be removed and released before
-    /// the controller terminates; and the instance's vtables live in the
-    /// module, which must not be unloaded first.
     Vst3 {
         editor: Option<vst3_host_view::EditorWindow>,
         plugin: vst3_host::Vst3Plugin,
-        /// Held to keep the shared library loaded for the lifetime of the instance.
-        #[allow(dead_code)]
-        module: vst3_host::Module,
     },
-    /// CLAP backend instance.
-    ///
-    /// CLAP needs no such care here: the instance owns its own editor, so that
-    /// order is guaranteed by `ClapPlugin::drop` rather than by this
-    /// declaration. The module still has to outlive the instance.
     Clap {
         plugin: clap_host::ClapPlugin,
-        #[allow(dead_code)]
-        module: clap_host::Module,
     },
+}
+
+impl Module {
+    /// Select from this factory's snapshot without reopening the binary.
+    pub fn create(&self, class_id: Option<&str>, context: Arc<dyn HostContext>) -> Result<Plugin> {
+        let index = match class_id {
+            Some(id) => self
+                .classes()
+                .iter()
+                .position(|c| c.identity.plugin_id == id)
+                .ok_or_else(|| {
+                    HostError::ClassNotFound(format!("{} has no {id}", self.path().display()))
+                })?,
+            None => 0,
+        };
+        let class = self.classes().get(index).ok_or_else(|| {
+            HostError::ClassNotFound(format!("{} exports no plugin", self.path().display()))
+        })?;
+        let id = &class.identity.plugin_id;
+        let inner = match &self.factory {
+            Factory::Vst3(module) => {
+                let cid = vst3_host::Cid::from_hex(id)
+                    .ok_or_else(|| HostError::ClassNotFound(format!("{id} is not a class id")))?;
+                Backend::Vst3 {
+                    editor: None,
+                    plugin: vst3_host::Vst3Plugin::create(module, cid, context)?,
+                }
+            }
+            Factory::Clap(module) => Backend::Clap {
+                plugin: clap_host::ClapPlugin::create_at(module, index, context)?,
+            },
+        };
+        Ok(Plugin {
+            inner,
+            class: class.clone(),
+        })
+    }
 }
 
 impl Plugin {
@@ -74,10 +82,7 @@ impl Plugin {
         class_id: Option<&str>,
         context: Arc<dyn HostContext>,
     ) -> Result<Plugin> {
-        let format = Format::from_path(path).ok_or_else(|| {
-            HostError::ModuleLoad(format!("{} is not a plugin module", path.display()))
-        })?;
-        Plugin::load_as(format, path, class_id, context)
+        Module::open(path)?.create(class_id, context)
     }
 
     /// As [`Plugin::load`], for a caller that already knows the format.
@@ -87,50 +92,16 @@ impl Plugin {
         class_id: Option<&str>,
         context: Arc<dyn HostContext>,
     ) -> Result<Plugin> {
-        let classes = scan_module_as(format, path)?;
-        let class = match class_id {
-            Some(id) => classes.into_iter().find(|c| c.id == id).ok_or_else(|| {
-                HostError::ClassNotFound(format!("{} has no {id}", path.display()))
-            })?,
-            None => classes.into_iter().next().ok_or_else(|| {
-                HostError::ClassNotFound(format!("{} exports no plugin", path.display()))
-            })?,
-        };
-
-        let inner = match format {
-            Format::Vst3 => {
-                let module = vst3_host::Module::open(path)?;
-                let cid = vst3_host::Cid::from_hex(&class.id).ok_or_else(|| {
-                    HostError::ClassNotFound(format!("{} is not a class id", class.id))
-                })?;
-                let plugin = vst3_host::Vst3Plugin::create(&module, cid, context)?;
-                Backend::Vst3 {
-                    editor: None,
-                    plugin,
-                    module,
-                }
-            }
-            Format::Clap => {
-                let module = clap_host::Module::open(path)?;
-                let plugin = clap_host::ClapPlugin::create(&module, &class.id, context)?;
-                Backend::Clap { plugin, module }
-            }
-        };
-
-        Ok(Plugin { inner, class })
+        Module::open_as(format, path)?.create(class_id, context)
     }
 
     pub fn format(&self) -> Format {
-        self.class.format
+        self.class.identity.format
     }
 
     /// What was loaded, for display and for saving.
     pub fn class(&self) -> &ClassInfo {
         &self.class
-    }
-
-    pub fn reference(&self) -> PluginRef {
-        self.class.reference()
     }
 
     pub fn name(&self) -> &str {
@@ -147,7 +118,7 @@ impl Plugin {
     pub fn format_interfaces(&self) -> Vec<&'static str> {
         match &self.inner {
             Backend::Vst3 { plugin, .. } => plugin.interfaces(),
-            Backend::Clap { plugin, .. } => plugin.extensions(),
+            Backend::Clap { plugin } => plugin.extensions(),
         }
     }
 
@@ -156,8 +127,8 @@ impl Plugin {
     pub fn has_editor(&self) -> bool {
         match &self.inner {
             // An open editor answers without probing for a second view.
-            Backend::Vst3 { plugin, editor, .. } => editor.is_some() || plugin.has_editor(),
-            Backend::Clap { plugin, .. } => plugin.has_editor(),
+            Backend::Vst3 { plugin, editor } => editor.is_some() || plugin.has_editor(),
+            Backend::Clap { plugin } => plugin.has_editor(),
         }
     }
 
@@ -168,11 +139,7 @@ impl Plugin {
     /// a peer of the DAW's, so clicking in the DAW would bury it.
     pub fn open_editor(&mut self, owner: *mut std::ffi::c_void) -> std::result::Result<(), String> {
         match &mut self.inner {
-            Backend::Vst3 {
-                editor,
-                plugin,
-                module: _,
-            } => {
+            Backend::Vst3 { editor, plugin } => {
                 if editor.is_some() {
                     return Ok(());
                 }
@@ -184,7 +151,7 @@ impl Plugin {
                 )?);
                 Ok(())
             }
-            Backend::Clap { plugin, .. } => plugin.open_editor(owner),
+            Backend::Clap { plugin } => plugin.open_editor(owner),
         }
     }
 
@@ -194,14 +161,14 @@ impl Plugin {
             // Dropping the window runs the teardown sequence; there is no way
             // to close one without it.
             Backend::Vst3 { editor, .. } => *editor = None,
-            Backend::Clap { plugin, .. } => plugin.close_editor(),
+            Backend::Clap { plugin } => plugin.close_editor(),
         }
     }
 
     pub fn editor_is_open(&self) -> bool {
         match &self.inner {
             Backend::Vst3 { editor, .. } => editor.is_some(),
-            Backend::Clap { plugin, .. } => plugin.editor_is_open(),
+            Backend::Clap { plugin } => plugin.editor_is_open(),
         }
     }
 
@@ -211,7 +178,7 @@ impl Plugin {
             Backend::Vst3 { editor, .. } => {
                 editor.as_ref().map(vst3_host_view::EditorWindow::window)
             }
-            Backend::Clap { plugin, .. } => plugin.editor_window(),
+            Backend::Clap { plugin } => plugin.editor_window(),
         }
     }
 
@@ -224,7 +191,7 @@ impl Plugin {
     /// running the main-thread callbacks and timers a plugin repaints from.
     pub fn tick(&mut self) {
         match &mut self.inner {
-            Backend::Vst3 { plugin, editor, .. } => {
+            Backend::Vst3 { plugin, editor } => {
                 plugin.tick();
                 let Some(window) = editor.as_mut() else {
                     return;
@@ -238,30 +205,16 @@ impl Plugin {
             // `on_main_thread` and its timers exist whether or not the plugin
             // is showing anything, and a plugin starved of them stalls its own
             // worker.
-            Backend::Clap { plugin, .. } => plugin.tick(),
+            Backend::Clap { plugin } => plugin.tick(),
         }
     }
 }
 
 macro_rules! delegate {
-    ($self:ident, $plugin:ident => $body:expr) => {
-        match &$self.inner {
-            Backend::Vst3 {
-                plugin: $plugin, ..
-            } => $body,
-            Backend::Clap {
-                plugin: $plugin, ..
-            } => $body,
-        }
-    };
-    (mut $self:ident, $plugin:ident => $body:expr) => {
-        match &mut $self.inner {
-            Backend::Vst3 {
-                plugin: $plugin, ..
-            } => $body,
-            Backend::Clap {
-                plugin: $plugin, ..
-            } => $body,
+    ($backend:expr, $method:ident($($arg:expr),*)) => {
+        match $backend {
+            Backend::Vst3 { plugin, .. } => SubPluginMain::$method(plugin $(, $arg)*),
+            Backend::Clap { plugin } => SubPluginMain::$method(plugin $(, $arg)*),
         }
     };
 }
@@ -272,74 +225,70 @@ impl SubPluginMain for Plugin {
     }
 
     fn refresh_metadata(&mut self) -> Result<plugin_host_api::MetadataUpdate> {
-        delegate!(mut self, p => SubPluginMain::refresh_metadata(p))
+        delegate!(&mut self.inner, refresh_metadata())
     }
 
     fn request_main_bus_channels(&mut self, input: u16, output: u16) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::request_main_bus_channels(p, input, output))
+        delegate!(&mut self.inner, request_main_bus_channels(input, output))
     }
 
     fn params(&self) -> &[ParamInfo] {
-        delegate!(self, p => SubPluginMain::params(p))
+        delegate!(&self.inner, params())
     }
 
     fn capabilities(&self) -> Capabilities {
-        delegate!(self, p => SubPluginMain::capabilities(p))
+        delegate!(&self.inner, capabilities())
     }
 
     fn voice_info(&self) -> Option<plugin_host_api::VoiceInfo> {
-        delegate!(self, p => SubPluginMain::voice_info(p))
+        delegate!(&self.inner, voice_info())
     }
 
-    fn note_dialects(&self) -> plugin_host_api::NoteDialects {
-        delegate!(self, p => SubPluginMain::note_dialects(p))
-    }
-
-    fn note_end_ports(&self) -> Vec<i16> {
-        delegate!(self, p => SubPluginMain::note_end_ports(p))
-    }
-
-    fn io_layout(&self) -> IoLayout {
-        delegate!(self, p => SubPluginMain::io_layout(p))
+    fn io_layout(&self) -> &IoLayout {
+        delegate!(&self.inner, io_layout())
     }
 
     fn snapshot(&self) -> ParamSnapshot {
-        delegate!(self, p => SubPluginMain::snapshot(p))
+        delegate!(&self.inner, snapshot())
     }
 
     fn param_to_text(&self, id: ParamId, plain: f64) -> Option<String> {
-        delegate!(self, p => SubPluginMain::param_to_text(p, id, plain))
+        delegate!(&self.inner, param_to_text(id, plain))
     }
 
     fn param_from_text(&self, id: ParamId, text: &str) -> Option<f64> {
-        delegate!(self, p => SubPluginMain::param_from_text(p, id, text))
+        delegate!(&self.inner, param_from_text(id, text))
     }
 
     fn set_param(&mut self, id: ParamId, plain: f64) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::set_param(p, id, plain))
+        delegate!(&mut self.inner, set_param(id, plain))
     }
 
     fn save_state(&self) -> Result<Vec<u8>> {
-        delegate!(self, p => SubPluginMain::save_state(p))
+        delegate!(&self.inner, save_state())
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<()> {
-        delegate!(mut self, p => SubPluginMain::load_state(p, data))
+        delegate!(&mut self.inner, load_state(data))
     }
 
     fn latency_samples(&self) -> u32 {
-        delegate!(self, p => SubPluginMain::latency_samples(p))
+        delegate!(&self.inner, latency_samples())
     }
 
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
-        delegate!(mut self, p => SubPluginMain::activate(p, config))
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor> {
+        delegate!(&mut self.inner, activate_with_note_inputs(config, ports))
     }
 }
 
 impl std::fmt::Debug for Plugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Plugin")
-            .field("format", &self.class.format)
+            .field("format", &self.class.identity.format)
             .field("name", &self.class.name)
             .finish_non_exhaustive()
     }

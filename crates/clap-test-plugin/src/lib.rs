@@ -74,10 +74,8 @@ pub const PARAM_LATENCY: clap_id = 3;
 pub const PARAM_ACTIVE_PORTS: clap_id = 4;
 /// Write-only, and the only way a test can make the plugin call the host.
 ///
-/// Setting it from the main thread while the plugin is inactive — the one
-/// moment all three of these are legal — makes the fixture ask the host for
-/// the thing named by [`Ask`]. Nothing else in the fixture ever calls back, so
-/// a host that drops one of these has nowhere to hide.
+/// Tests use the values in [`ask`] to trigger host requests through the
+/// same parameter path as a plugin edit.
 pub const PARAM_ASK: clap_id = 5;
 /// Read-only, and the only way a test can see which render mode the host
 /// asked for.
@@ -295,6 +293,7 @@ pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
 
 /// Counts `init`/`deinit` invocations to verify balanced lifecycle initialization.
 static ENTRY_DEPTH: AtomicU32 = AtomicU32::new(0);
+static MIDI_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 static OVERSIZED_AT_LOAD: AtomicBool = AtomicBool::new(false);
 static OVERSIZED_ON_RESCAN: AtomicBool = AtomicBool::new(false);
 static SINGLE_INPUT_UNTIL_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -313,6 +312,14 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
     } else {
         unsafe { CStr::from_ptr(path) }.to_bytes()
     };
+    let midi_port = if name.ends_with(b".midi-only.clap") {
+        0
+    } else if name.ends_with(b".midi-input.clap") {
+        1
+    } else {
+        u32::MAX
+    };
+    MIDI_PORT.store(midi_port, Ordering::Release);
     OVERSIZED_AT_LOAD.store(name.ends_with(b".oversized-layout.clap"), Ordering::Release);
     OVERSIZED_ON_RESCAN.store(name.ends_with(b".oversized-rescan.clap"), Ordering::Release);
     SINGLE_INPUT_UNTIL_RESCAN.store(name.ends_with(b".one-input.clap"), Ordering::Release);
@@ -462,6 +469,9 @@ unsafe extern "C" fn plugin_activate(
     }
     instance.active = true;
     instance.steady_floor = 0;
+    if instance.params.latency != 0.0 {
+        unsafe { instance.notify_latency() };
+    }
     true
 }
 
@@ -548,7 +558,7 @@ unsafe extern "C" fn plugin_process(
         if let Some(request) = unsafe { (*instance.host).request_restart } {
             unsafe { request(instance.host) };
         }
-    } else if instance.params.ask >= ask::RENAME
+    } else if (instance.params.ask == ask::LATENCY_CHANGED || instance.params.ask >= ask::RENAME)
         && let Some(request) = unsafe { (*instance.host).request_callback }
     {
         unsafe { request(instance.host) };
@@ -685,8 +695,24 @@ unsafe fn apply_events(
                 let e = unsafe { *header.cast::<clap_event_param_value>() };
                 instance.params.set(e.param_id, e.value);
             }
+            clap_sys::events::CLAP_EVENT_MIDI => {
+                let e = unsafe { *header.cast::<clap_sys::events::clap_event_midi>() };
+                let [status, key, velocity] = e.data;
+                if u32::from(e.port_index) == MIDI_PORT.load(Ordering::Acquire)
+                    && let Some(held) = instance.held.get_mut(usize::from(key))
+                {
+                    match status & 0xf0 {
+                        0x90 => *held = velocity != 0,
+                        0x80 => *held = false,
+                        _ => {}
+                    }
+                }
+            }
             CLAP_EVENT_NOTE_ON => {
                 let e = unsafe { *header.cast::<clap_event_note>() };
+                if e.port_index != 0 || MIDI_PORT.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
                 if let Some(slot) = usize::try_from(e.key)
                     .ok()
                     .and_then(|k| instance.held.get_mut(k))
@@ -1097,8 +1123,7 @@ unsafe extern "C" fn params_flush(
     if let Some(instance) = unsafe { Instance::from_host(plugin) } {
         unsafe { instance.emit_gui(_out) };
         unsafe { apply_events(instance, in_, std::ptr::null()) };
-        // Main thread, and — when this is the inactive flush — a moment when
-        // every one of these calls is legal.
+        // Tests can also simulate a plugin that signals latency outside activation.
         unsafe { instance.answer_ask() };
     }
 }
@@ -1140,19 +1165,17 @@ impl Instance {
             };
             unsafe { rescan(self.host, flags) };
         }
-        if structural {
-            let ports = unsafe { get(self.host, CLAP_EXT_AUDIO_PORTS.as_ptr()) }
-                .cast::<clap_host_audio_ports>();
-            if !ports.is_null()
-                && let Some(rescan) = unsafe { (*ports).rescan }
-            {
-                unsafe {
-                    rescan(
-                        self.host,
-                        clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT,
-                    )
-                };
-            }
+        let ports = unsafe { get(self.host, CLAP_EXT_AUDIO_PORTS.as_ptr()) }
+            .cast::<clap_host_audio_ports>();
+        if !ports.is_null()
+            && let Some(rescan) = unsafe { (*ports).rescan }
+        {
+            let flags = if structural {
+                clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT
+            } else {
+                clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
+            };
+            unsafe { rescan(self.host, flags) };
         }
     }
 
@@ -1243,16 +1266,18 @@ impl Instance {
                     };
                 }
             }
-            ask::LATENCY_CHANGED => {
-                let ext = unsafe { get(self.host, CLAP_EXT_LATENCY.as_ptr()) }
-                    .cast::<clap_host_latency>();
-                if !ext.is_null()
-                    && let Some(changed) = unsafe { (*ext).changed }
-                {
-                    unsafe { changed(self.host) };
-                }
-            }
+            ask::LATENCY_CHANGED => unsafe { self.notify_latency() },
             _ => {}
+        }
+    }
+
+    unsafe fn notify_latency(&self) {
+        if let Some(get) = unsafe { self.host.as_ref() }.and_then(|host| host.get_extension) {
+            let ext =
+                unsafe { get(self.host, CLAP_EXT_LATENCY.as_ptr()) }.cast::<clap_host_latency>();
+            if let Some(changed) = unsafe { ext.as_ref() }.and_then(|ext| ext.changed) {
+                unsafe { changed(self.host) };
+            }
         }
     }
 }
@@ -1265,18 +1290,22 @@ static EXT_AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports {
 };
 
 unsafe extern "C" fn audio_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+    let Some(instance) = (unsafe { Instance::from_host(plugin) }) else {
+        return 0;
+    };
+    // While active, only the names of already known ports can be queried.
+    if instance.active {
+        return 0;
+    }
     if is_input
-        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| {
-            !i.active
-                && (i.params.mode == OVERSIZED_MODE
-                    || (i.wide_metadata && OVERSIZED_ON_RESCAN.load(Ordering::Acquire)))
-        })
+        && (instance.params.mode == OVERSIZED_MODE
+            || (instance.wide_metadata && OVERSIZED_ON_RESCAN.load(Ordering::Acquire)))
     {
         // The final ordinal is one greater than a stored u16 bus identifier can represent.
         u32::from(u16::MAX) + 2
     } else if is_input
         && SINGLE_INPUT_UNTIL_RESCAN.load(Ordering::Acquire)
-        && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.wide_metadata)
+        && !instance.wide_metadata
     {
         1
     } else {
@@ -1294,6 +1323,7 @@ unsafe extern "C" fn audio_ports_get(
         return false;
     }
     let name = match (is_input, index) {
+        (true, 0) if unsafe { Instance::from_host(plugin) }.is_some_and(|i| i.renamed) => "Signal",
         (true, 0) | (false, 0) => "Main",
         (true, 1) => "Sidechain",
         (false, 1) => "Aux Out",
@@ -1330,8 +1360,12 @@ static EXT_NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
     get: Some(note_ports_get),
 };
 
-unsafe extern "C" fn note_ports_count(_plugin: *const clap_plugin, is_input: bool) -> u32 {
-    u32::from(is_input)
+unsafe extern "C" fn note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+    if is_input && unsafe { Instance::from_host(plugin) }.is_some_and(|i| !i.active) {
+        1 + u32::from(MIDI_PORT.load(Ordering::Acquire) == 1)
+    } else {
+        0
+    }
 }
 
 unsafe extern "C" fn note_ports_get(
@@ -1340,10 +1374,23 @@ unsafe extern "C" fn note_ports_get(
     is_input: bool,
     info: *mut clap_note_port_info,
 ) -> bool {
-    if info.is_null() || !is_input || index != 0 {
+    if info.is_null() || !is_input {
         return false;
     }
     let out = unsafe { &mut *info };
+    if index == MIDI_PORT.load(Ordering::Acquire) {
+        *out = clap_note_port_info {
+            id: 27,
+            supported_dialects: CLAP_NOTE_DIALECT_MIDI,
+            preferred_dialect: CLAP_NOTE_DIALECT_MIDI,
+            name: [0; CLAP_NAME_SIZE],
+        };
+        write_chars(&mut out.name, "MIDI");
+        return true;
+    }
+    if index != 0 {
+        return false;
+    }
     *out = clap_note_port_info {
         id: 0,
         supported_dialects: CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI,

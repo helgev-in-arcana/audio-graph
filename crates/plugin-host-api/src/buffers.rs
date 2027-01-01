@@ -16,7 +16,7 @@ pub enum BufferLayout {
 
 /// Maximum number of auxiliary buses a plugin may be configured with in one direction.
 ///
-/// Aux means everything after the main bus: on the way in a sidechain, a
+/// This stores buses after index zero: on the way in a sidechain, a
 /// second sidechain, a key input; on the way out a second stereo pair, a
 /// per-scene output. Fixed-size so [`AudioConfig`] stays `Copy` and carries no
 /// pointer, which is what lets it cross a process boundary unchanged.
@@ -80,22 +80,12 @@ pub struct AudioConfig {
     pub sample_rate: f64,
     /// Largest block `process` will ever be called with.
     pub max_block_size: u32,
-    /// Channels on the *main* input bus. Zero for an instrument.
+    /// Widths at native bus index zero. These slots stay positional even
+    /// when the plugin declares only auxiliary buses.
     pub input_channels: u32,
     pub output_channels: u32,
-    /// Extra input buses beyond the main one (e.g., sidechain inputs).
-    ///
-    /// Separate from `input_channels` rather than folded into a list of buses
-    /// because bus 0 is not like the others: it is the one a plugin processes,
-    /// and the rest are things it looks at.
+    /// Subsequent native buses, in order, including additional VST3 main buses.
     pub aux_inputs: AuxBuses,
-    /// Extra output buses beyond the main one (e.g., auxiliary or multi-out pairs).
-    ///
-    /// The same asymmetry as the inputs, read the other way: bus 0 is the
-    /// plugin's output, and the rest are things it also produces — a
-    /// per-scene pair, a drum machine's individual outs. Only the buses the
-    /// graph actually reads are asked for; the plugin's own extras beyond them
-    /// are left inactive so it need not compute them.
     pub aux_outputs: AuxBuses,
     /// True when the host is rendering faster than real time.
     pub offline: bool,
@@ -309,6 +299,25 @@ impl<'a> AudioBuffers<'a> {
             && self.aux_outputs == config.aux_outputs
     }
 
+    /// Return the status to report immediately when no native call should be made.
+    /// Check capacity even on empty blocks, but leave pending edits for the next real block.
+    pub fn prepare_input<'e>(
+        &mut self,
+        config: &AudioConfig,
+        events: &'e [crate::Event],
+    ) -> std::ops::ControlFlow<crate::ProcessStatus, crate::BlockEvents<'e>> {
+        if self.matches_config(config) && events.len() <= config.max_input_events as usize {
+            if self.frame_count == 0 {
+                return std::ops::ControlFlow::Break(crate::ProcessStatus::Continue);
+            }
+            if let Some(batch) = crate::BlockEvents::new(events, self.frame_count) {
+                return std::ops::ControlFlow::Continue(batch);
+            }
+        }
+        self.clear_output();
+        std::ops::ControlFlow::Break(crate::ProcessStatus::Error)
+    }
+
     /// Contiguous input channel, only available in planar layout.
     pub fn input_channel(&self, channel: u32) -> Option<&[f32]> {
         if self.layout != BufferLayout::Planar || channel >= self.input_channels {
@@ -427,6 +436,29 @@ mod tests {
             u32::MAX,
             BufferLayout::Planar,
         );
+    }
+
+    /// A zero-length call never enters DSP, and bad offsets silence the whole block.
+    #[test]
+    fn validation_finishes_before_native_delivery() {
+        use crate::{Event, ParamEvent, ParamId, ProcessStatus};
+        let config = AudioConfig::default();
+        let late = Event::Param(ParamEvent::GestureEnd {
+            id: ParamId(1),
+            sample_offset: 4,
+        });
+        let mut empty = AudioBuffers::new(&[], &mut [], 2, 2, 0, BufferLayout::Planar);
+        assert_eq!(
+            empty.prepare_input(&config, &[late]).break_value(),
+            Some(ProcessStatus::Continue)
+        );
+        let mut output = [1.; 8];
+        let mut buffers = AudioBuffers::new(&[0.; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+        assert_eq!(
+            buffers.prepare_input(&config, &[late]).break_value(),
+            Some(ProcessStatus::Error)
+        );
+        assert_eq!(output, [0.; 8]);
     }
 
     #[test]

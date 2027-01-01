@@ -8,7 +8,7 @@
 //! runs.
 
 use super::resolve::ResolvedGraph as Graph;
-use crate::compile::stages::Plan;
+use crate::compile::stages::PlannedStage;
 use crate::graph::NodeId;
 use crate::ir::{AudioOp, CustomAudio, RingOwner, Span};
 use subhost_adapter::InstanceIo;
@@ -44,8 +44,7 @@ pub(super) struct Audio {
 /// audio line numbering.
 pub(super) fn compile_audio(
     graph: &Graph,
-    order: &[NodeId],
-    plan: &Plan,
+    plan: &[PlannedStage],
     lines: &[Line],
     audio_lanes: &[((NodeId, u8), u16)],
     latches: &[NodeId],
@@ -55,14 +54,10 @@ pub(super) fn compile_audio(
     // frees a buffer as soon as its last reader is compiled, so the order ops
     // are emitted in has to be the order they will run in. See
     // [`AudioCx::close_stage`].
-    let mut cx = AudioCx::new(graph, lines, order, audio_lanes, latches, notes);
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
-            cx.begin(id, &node.kind);
+    let mut cx = AudioCx::new(graph, lines, audio_lanes, latches, notes);
+    for stage in plan {
+        for node in &stage.nodes {
+            cx.begin(node);
             node.kind.compile_audio(&mut cx)?;
         }
         cx.close_stage();
@@ -94,7 +89,7 @@ mod tests {
     use crate::ir::{AudioOp, NoteOp};
     use crate::nodes::{
         AudioIn, AudioOut, DelayRead, DelayWrite, KeyParam, KeyParamMode, KeySwitch, KeySwitchMode,
-        Mix, NodeKind, NoteGate, NoteMute, Plugin, SlotIn,
+        Mix, NodeKind, NoteGate, NoteMute, ParamToCc, Plugin, SlotIn,
     };
     use crate::port::PortType;
     use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
@@ -394,6 +389,29 @@ mod tests {
         let program = compile(&graph, SLOTS).unwrap();
         assert_eq!(program.unresolved_links().len(), 1);
         assert_eq!(graph.links.len(), 2);
+    }
+
+    /// Reading one buffer on several mix rows excludes it only for that mix.
+    #[test]
+    fn repeated_mix_sources_do_not_strand_free_buffers() {
+        let mut graph = Graph::new();
+        let mut source = stereo_in(&mut graph);
+        for _ in 0..4 {
+            let mix = graph.add(NodeKind::Mix(Mix::new(2, [0.0; 3])), [0.0; 2]);
+            for port in [0, 2, 4] {
+                assert!(graph.connect_at(source, 0, mix, port));
+            }
+            source = mix;
+        }
+        let output = stereo_out(&mut graph);
+        assert!(graph.connect_at(source, 0, output, 0));
+        let program = compile(&graph, SLOTS).unwrap();
+        assert_eq!(program.buffers.len(), 2);
+        for op in &program.audio_ops {
+            if let AudioOp::Mix { out, inputs } = op {
+                assert!(inputs.iter().all(|input| input.buf != *out));
+            }
+        }
     }
 
     /// One branch goes through a plugin with latency, the other does not; the
@@ -704,14 +722,7 @@ mod tests {
             let op = program
                 .note_ops
                 .iter()
-                .find(|op| match op {
-                    NoteOp::Input { out, .. }
-                    | NoteOp::Filter { out, .. }
-                    | NoteOp::Emit { out, .. }
-                    | NoteOp::Merge { out, .. }
-                    | NoteOp::Custom { out, .. }
-                    | NoteOp::Tremolo { out, .. } => *out == want,
-                })
+                .find(|op| op.output() == want)
                 .copied()
                 .expect("every note buffer a program names is written by an op");
             chain.push(op);
@@ -819,6 +830,41 @@ mod tests {
         bufs.sort_by_key(|&(i, _)| i);
         assert!(bufs[0].1.is_some(), "the wired synth gets a buffer");
         assert_eq!(bufs[1].1, None, "the unwired one gets nothing at all");
+    }
+
+    /// Generators and gates drive distinct lanes even with both controls unwired.
+    #[test]
+    fn an_unwired_generator_and_gate_both_have_lanes() {
+        let mut graph = Graph::new();
+        let cc = graph.add(NodeKind::ParamToCc(ParamToCc::default()), [0.0, 0.0]);
+        let gate = graph.add(
+            NodeKind::NoteGate(NoteGate {
+                threshold: 0.5,
+                invert: false,
+            }),
+            [0.0, 0.0],
+        );
+        let instrument = synth(&mut graph);
+        let output = stereo_out(&mut graph);
+        graph.connect_at(cc, 0, gate, 0);
+        graph.connect_at(gate, 0, instrument, 0);
+        graph.connect_at(instrument, 0, output, 0);
+
+        let program = compile(&graph, SLOTS).unwrap();
+        let [
+            NoteOp::Emit { lane, .. },
+            NoteOp::Filter {
+                gate: Some(control),
+                ..
+            },
+        ] = program.note_ops[..]
+        else {
+            panic!("the generator and the gate both run");
+        };
+        assert_ne!(lane, control);
+        for required in [lane, control] {
+            assert!(program.outputs.iter().any(|&(bound, _)| bound == required));
+        }
     }
 
     /// A gate becomes a filter with a lane the audio half reads each chunk to

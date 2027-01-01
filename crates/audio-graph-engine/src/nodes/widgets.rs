@@ -164,6 +164,48 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
     }
 }
 
+/// Five milliseconds soften abrupt gain changes while using only 4% of a
+/// sixteenth note at 120 bpm.
+pub(super) const DEFAULT_FADE_MS: f64 = 5.0;
+
+pub(super) fn fade_controls(
+    ui: &mut egui::Ui,
+    fade_in_ms: &mut f64,
+    fade_out_ms: &mut f64,
+    hint: &str,
+) -> bool {
+    let mut changed = false;
+    for (label, value) in [("fade in (ms)", fade_in_ms), ("fade out (ms)", fade_out_ms)] {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            changed |= ui
+                .add(bounded_drag(value, super::persistence::FADE_MS).speed(0.1))
+                .on_hover_text(hint)
+                .changed();
+        });
+    }
+    changed
+}
+
+pub(super) fn gate_controls(ui: &mut egui::Ui, threshold: &mut f64, invert: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(if *invert { "shut at" } else { "open at" });
+        changed = ui
+            .add(egui::DragValue::new(threshold).speed(0.01))
+            .changed();
+        if ui
+            .selectable_label(*invert, "invert")
+            .on_hover_text("pass while the control is below the threshold")
+            .clicked()
+        {
+            *invert = !*invert;
+            changed = true;
+        }
+    });
+    changed
+}
+
 /// A control that is only in effect while its socket is empty.
 ///
 /// The rule could be a line of prose under the node — "b is used only while its

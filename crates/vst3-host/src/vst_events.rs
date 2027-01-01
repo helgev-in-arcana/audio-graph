@@ -28,28 +28,59 @@ use crate::process_io::{EventList, InputChanges};
 /// `midi` says which parameter each MIDI controller stands for, which in VST3
 /// is the only route a controller has (see [`crate::midi_map`]).
 ///
-/// Finishes `changes`: whatever was added before this call goes in with the
-/// stream, and nothing can be added after it.
+/// Returns false if a release cannot be represented or the batch would overflow.
+/// The caller must then discard the whole block without consuming queued edits.
 pub fn fill_inputs(
     events: &[ApiEvent],
     map: &ParamMap,
     midi: &MidiMap,
     changes: &ComWrapper<InputChanges>,
     list: &ComWrapper<EventList>,
-) {
+) -> bool {
     for event in events {
         match event {
             ApiEvent::Param(p) => fill_param(p, map, changes),
             ApiEvent::Note(n) => {
                 if let Some((controller, channel, value)) = as_controller(n) {
                     fill_controller(n, midi, controller, channel, value, changes);
-                } else if let Some(vst) = to_vst_event(n) {
-                    list.push(vst);
+                    continue;
+                }
+                let Some(mut vst) = to_vst_event(n) else {
+                    continue;
+                };
+                let Some(channel) = n.channel() else { continue };
+                // Only note expression uses the note ID alone. A VST3 note-off
+                // still needs a concrete channel and pitch even with a valid ID.
+                let valid = match n {
+                    NoteEvent::Expression { .. } => channel >= -1,
+                    _ => channel >= 0 && n.key().is_some_and(|key| (0..128).contains(&key)),
+                };
+                let mut send = |port| {
+                    if !midi.matches_input(port, channel) {
+                        return true;
+                    }
+                    if !valid {
+                        return !matches!(n, NoteEvent::NoteOff { .. });
+                    }
+                    vst.busIndex = i32::from(port);
+                    list.push(vst)
+                };
+                let complete = if matches!(
+                    n,
+                    NoteEvent::NoteOff { port: -1, .. } | NoteEvent::Expression { port: -1, .. }
+                ) {
+                    midi.active_ports().all(send)
+                } else {
+                    send(n.port())
+                };
+                if !complete {
+                    return false;
                 }
             }
         }
     }
     changes.finish();
+    !changes.overflowed()
 }
 
 /// The controller number, channel and normalised value of a MIDI controller
@@ -86,7 +117,7 @@ fn fill_controller(
 ) {
     // No mapping means the plugin does not answer to this controller. Nothing
     // to approximate: there is no other door.
-    let Some(id) = midi.param(channel, controller) else {
+    let Some(id) = midi.param(event.port(), channel, controller) else {
         return;
     };
     changes.add_point(id, event.sample_offset() as i32, value.clamp(0.0, 1.0));
@@ -127,7 +158,6 @@ fn fill_param(event: &ParamEvent, map: &ParamMap, changes: &ComWrapper<InputChan
 
 fn to_vst_event(event: &NoteEvent) -> Option<VstEvent> {
     let mut vst: VstEvent = unsafe { std::mem::zeroed() };
-    vst.busIndex = 0;
     vst.sampleOffset = event.sample_offset() as i32;
 
     match *event {
@@ -425,6 +455,127 @@ mod tests {
         );
         assert_eq!(changes.points(), vec![(900, 8, 1.0), (901, 9, 0.5)]);
         assert_eq!(list.len(), 0, "controllers are not VST3 events");
+    }
+
+    /// An inactive port cannot trigger either notes or mapped CCs on the first bus.
+    #[test]
+    fn an_inactive_port_is_not_an_alias_for_bus_zero() {
+        let changes = InputChanges::new(4, 4);
+        let list = EventList::new(4);
+        let midi = MidiMap::from_assignments(&[(0, 64, 900)]);
+        let note = |port| {
+            ApiEvent::Note(NoteEvent::NoteOn {
+                note_id: Some(2),
+                port,
+                channel: 0,
+                key: 48,
+                velocity: 1.0,
+                sample_offset: 0,
+            })
+        };
+        let cc = |port| {
+            ApiEvent::Note(NoteEvent::Cc {
+                port,
+                channel: 0,
+                cc: 64,
+                value: 1.0,
+                sample_offset: 0,
+            })
+        };
+        fill_inputs(
+            &[note(1), cc(1), note(-1), cc(-1), note(0)],
+            &unit_map(3),
+            &midi,
+            &changes,
+            &list,
+        );
+        assert_eq!(list.len(), 1);
+        assert!(changes.points().is_empty());
+    }
+
+    /// A note-on needs a concrete channel and pitch, but an expression can use the ID alone.
+    #[test]
+    fn invalid_note_addresses_are_skipped() {
+        let list = EventList::new(4);
+        let note = |channel, key| {
+            ApiEvent::Note(NoteEvent::NoteOn {
+                note_id: None,
+                port: 0,
+                channel,
+                key,
+                velocity: 1.,
+                sample_offset: 0,
+            })
+        };
+        let expression = ApiEvent::Note(NoteEvent::Expression {
+            note_id: Some(2),
+            port: -1,
+            channel: -1,
+            key: -1,
+            expression: NoteExpression::Volume,
+            value: 0.5,
+            sample_offset: 0,
+        });
+        assert!(fill_inputs(
+            &[
+                note(-1, 60),
+                note(16, 60),
+                note(0, -1),
+                note(0, 128),
+                expression
+            ],
+            &unit_map(1),
+            &MidiMap::empty(),
+            &InputChanges::new(1, 1),
+            &list,
+        ));
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list.get(0).unwrap().r#type,
+            EventTypes_::kNoteExpressionValueEvent as u16
+        );
+    }
+
+    /// A release across sparse inputs keeps the native indices and respects channel counts.
+    #[test]
+    fn all_port_releases_expand_only_to_matching_buses() {
+        let changes = InputChanges::new(1, 1);
+        let list = EventList::new(3);
+        let midi = MidiMap::build(None, &[0, 16, 0, 4]);
+        let off = |port, channel| {
+            ApiEvent::Note(NoteEvent::NoteOff {
+                note_id: Some(9),
+                port,
+                channel,
+                key: 60,
+                velocity: 0.5,
+                sample_offset: 7,
+            })
+        };
+        assert!(fill_inputs(
+            &[off(3, 4), off(-1, 4), off(-1, 3)],
+            &unit_map(1),
+            &midi,
+            &changes,
+            &list,
+        ));
+        let addresses: Vec<_> = (0..list.len())
+            .map(|i| {
+                let event = list.get(i).unwrap();
+                let off = unsafe { event.__field0.noteOff };
+                (event.busIndex, off.channel, off.pitch)
+            })
+            .collect();
+        assert_eq!(addresses, [(1, 4, 60), (1, 3, 60), (3, 3, 60)]);
+        let short = EventList::new(1);
+        assert!(!fill_inputs(
+            &[off(-1, 3)],
+            &unit_map(1),
+            &midi,
+            &changes,
+            &short
+        ));
+        assert!(short.overflowed());
     }
 
     /// An unmapped controller has nowhere else to go, and inventing a

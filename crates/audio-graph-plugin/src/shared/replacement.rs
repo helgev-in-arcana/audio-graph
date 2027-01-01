@@ -67,7 +67,11 @@ impl Shared {
                 self.report_error(epoch, ErrorSource::Graph, &problem);
                 format!("{error}; restoring the previous processors failed: {problem}")
             })?;
-            self.main().rebind_required = rebind_required;
+            {
+                let mut state = self.main();
+                state.rebind_required = rebind_required;
+                state.bound_slots = state.slot_targets();
+            }
             let mut audio = self.audio();
             audio.processor = processor;
             audio.reset_notes = true;

@@ -120,7 +120,9 @@ blocks return `Error` with cleared audio; zero-frame blocks do not call native D
 `AudioConfig::max_input_events` is the caller's bound on the events one
 `process` call is handed. Backends reserve their input buffers for it at
 activation and reject a longer batch whole, before any of it reaches the plugin.
-Input events must be ordered by their sample offsets and fall inside the block.
+A borrowed `BlockEvents` checks order and offsets once for each input slice.
+`AudioBuffers::prepare_input` also checks activation bounds before either
+backend can convert events or consume pending edits.
 After `ProcessStatus::Error`, reset held-note state before resuming processing.
 
 Prepare `EventSink::with_capacity` off the audio thread. `push` never grows it;
@@ -128,19 +130,33 @@ failure is sticky in `overflowed()` until the caller clears the collection inter
 Backends append call-relative events and propagate native output capacity loss.
 The caller owns timestamp rebasing and recovery from incomplete output.
 
-Call `SubPluginMain::tick` on main even without an editor. Native restart requests
-are recorded and delivered there; callbacks schedule work instead of reentering
-the plugin. `refresh_metadata` reports `Unchanged`, `Refreshed`, or
+Call `SubPluginMain::tick_and_refresh` on main even without an editor. It runs
+one callback turn (`tick`) and applies pending descriptors (`refresh_metadata`).
+A descriptor retry alone leaves new callbacks for the next turn.
+The result is `Unchanged`, `Refreshed`, or
 `NeedsDeactivation`. Return the processor and retry when required, then rebuild
 from the updated descriptors before activating. Failed updates remain pending.
 `io_layout` only reads; request desired main widths explicitly with
 `request_main_bus_channels` while inactive.
 
-`NoteEnd` represents native voice completion. `note_end_ports` identifies input
-ports that supply it. A caller's note-off reclamation policy for other ports must
+`NoteEnd` represents native voice completion. `io_layout().note_inputs` lists native ports in order,
+including unrouted buses. Each input exposes its supported and preferred
+dialects, routing availability, and `reports_note_end()`. A caller's note-off reclamation policy for other ports must
 track actual deliveries; it must not fabricate native completion events.
+
+`activate(config)` selects the first VST3 event input if available and all
+routable CLAP inputs. Use `activate_with_note_inputs(config, Some(&[1, 3]))`
+to select native inputs 1 and 3, or an empty slice for none. `routable`
+describes which inputs can be selected. Events keep their native port numbers.
+An all-port release may expand to several events, so reserve enough input
+capacity for the expanded batch. Overflow fails the block before processing.
+VST3 note-offs require a concrete channel and key. A release targeting
+an enabled bus without that address fails the block and requires a reset.
 
 Note identities remain optional. A missing `note_id` is not replaced by a key
 number, and negative port, channel, or key selectors retain their wildcard
 meaning where the event supports it. MIDI 1 encoding is a separate conversion;
 it cannot represent all native note identities and expression targets.
+A release with a wildcard channel or key on a MIDI-only input (or a wildcard
+port including one) fails the block. Reset the processor and note tracking
+on `ProcessStatus::Error` to prevent stuck notes.

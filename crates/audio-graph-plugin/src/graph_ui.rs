@@ -57,6 +57,8 @@ pub struct PluginEntry {
     /// The file name, extension and all — which is also how the user recognises
     /// it, since a module's own name is only knowable by loading it.
     pub name: String,
+    /// A cached lowercase key avoids converting every file name on every frame of a search.
+    pub search_name: String,
     pub format: plugin_host::Format,
     pub path: PathBuf,
     /// Whether the user pinned it to the top of the list. Carried on the entry
@@ -1104,7 +1106,7 @@ impl GraphEditor {
                                                 // one format without a separate
                                                 // control.
                                                 if !needle.is_empty()
-                                                    && !entry.name.to_lowercase().contains(&needle)
+                                                    && !entry.search_name.contains(&needle)
                                                     && !entry.format.tag().contains(needle.as_str())
                                                 {
                                                     continue;

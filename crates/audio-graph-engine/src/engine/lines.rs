@@ -17,7 +17,7 @@ use crate::ir::RingOwner;
 ///
 /// `head` comes in pointing into the old ring and goes out pointing into the
 /// new one.
-pub(super) fn copy_ring<T: Copy>(
+fn copy_ring<T: Copy>(
     from: &[T],
     from_len: usize,
     to: &mut [T],
@@ -54,140 +54,60 @@ pub(super) trait Slot {
     fn clear(&mut self);
 }
 
-/// A line whose ring the main thread sizes and the program carries in. See
-/// [`Rings`].
-pub(super) trait Ring: Slot {
-    type Sample: Copy + Default;
-    /// Samples the ring holds per sample of delay.
-    const CHANNELS: usize;
-    /// The ring, how many samples per channel it holds, and where the next
-    /// write goes.
-    fn parts(&mut self) -> (&mut Vec<Self::Sample>, &mut usize, &mut usize);
-
-    /// A transport reset keeps the active ring. A new owner receives a
-    /// zeroed ring from the publisher, so clearing the retired one would
-    /// only copy zeros over zeros on the audio thread.
-    fn silence(&mut self) {
-        let (ring, len, head) = self.parts();
-        if *len > 0 {
-            ring.fill(Self::Sample::default());
-        }
-        *head = 0;
-    }
-}
-
-/// Swaps in the rings a new program carries for its lines, keeping what still
-/// fits of each line's history, and retires the lines past its count.
-///
-/// A line whose program brings no ring keeps its own, unless its length no
-/// longer matches: then it has none until one arrives, which is silence
-/// rather than a read past the end.
-pub(super) fn adopt_rings<L: Ring>(held: &mut [L], next: &mut Rings<L::Sample>) {
-    let count = next.nodes.len().min(held.len());
-    for (line, held) in held.iter_mut().enumerate() {
-        let (ring, len, head) = held.parts();
-        if line >= count {
-            *len = 0;
-            continue;
-        }
-        let want = next.len.get(line).copied().unwrap_or(0);
-        if *len == want {
-            continue;
-        }
-        match next.rings.get_mut(line) {
-            Some(fresh) if !fresh.is_empty() => {
-                std::mem::swap(ring, fresh);
-                // Carry over what will still fit, most recent samples last.
-                copy_ring(fresh, *len, ring, want, head, L::CHANNELS);
-                *len = want;
-            }
-            _ => *len = 0,
-        }
-    }
-}
-
-/// One parameter delay line: a value per sample of delay, as far back as its
-/// reads asked to reach.
-///
-/// Per sample rather than per row, so how far back it reaches is the node's
-/// `max_time` whatever the resolution, and so a delay of one resolution means
-/// the same time at another.
-pub(super) struct ParamLine {
-    pub(super) ring: Vec<f64>,
-    /// Samples in `ring`, or zero while the line has none.
+#[derive(Default)]
+pub(super) struct DelayLine<T> {
+    pub(super) ring: Vec<T>,
+    /// Active samples per channel. A retired allocation can still be present
+    /// when this is zero, pending its return to the publisher.
     pub(super) len: usize,
     pub(super) head: usize,
     owner: Option<RingOwner>,
 }
 
-impl ParamLine {
-    pub(super) fn new() -> ParamLine {
-        ParamLine {
-            ring: Vec::new(),
-            len: 0,
-            head: 0,
-            owner: None,
+impl<T: Copy + Default> DelayLine<T> {
+    pub(super) fn silence(&mut self) {
+        if self.len > 0 {
+            self.ring.fill(T::default());
         }
-    }
-}
-
-impl Ring for ParamLine {
-    type Sample = f64;
-    const CHANNELS: usize = 1;
-    fn parts(&mut self) -> (&mut Vec<f64>, &mut usize, &mut usize) {
-        (&mut self.ring, &mut self.len, &mut self.head)
-    }
-}
-
-impl Ring for AudioLine {
-    type Sample = f32;
-    const CHANNELS: usize = MAX_CHANNELS;
-    fn parts(&mut self) -> (&mut Vec<f32>, &mut usize, &mut usize) {
-        (&mut self.ring, &mut self.len, &mut self.head)
-    }
-}
-
-impl Slot for ParamLine {
-    type Key = Option<RingOwner>;
-    const EMPTY: Self::Key = None;
-    fn node(&self) -> Self::Key {
-        self.owner
-    }
-    fn set_node(&mut self, owner: Self::Key) {
-        self.owner = owner;
-    }
-    fn clear(&mut self) {
-        self.len = 0;
         self.head = 0;
     }
 }
 
-/// One audio delay line.
-///
-/// The ring is allocated on the main thread and carried in on the program,
-/// because this thread may not allocate and only that side knows both the
-/// graph's `max_time` and the sample rate.
-pub(super) struct AudioLine {
-    pub(super) ring: Vec<f32>,
-    /// Samples per channel in `ring`, or zero while the line has none. It
-    /// decides whether a ring handed over with the program replaces this one.
-    pub(super) len: usize,
-    pub(super) head: usize,
-    owner: Option<RingOwner>,
-}
-
-impl AudioLine {
-    pub(super) fn new() -> AudioLine {
-        AudioLine {
-            ring: Vec::new(),
-            len: 0,
-            head: 0,
-            owner: None,
+/// History belongs to the writer, so match owners before checking lengths.
+/// The same channel count sizes the publisher's storage and the history copy.
+pub(super) fn adopt_rings<T: Copy, const CHANNELS: usize>(
+    held: &mut [DelayLine<T>],
+    order: &mut [usize],
+    next: &mut Rings<T, CHANNELS>,
+) {
+    reorder(held, order, &next.nodes);
+    for (index, line) in held.iter_mut().enumerate() {
+        if index >= next.nodes.len() {
+            line.len = 0;
+            continue;
         }
+        let want = next.len.get(index).copied().unwrap_or(0);
+        if line.len == want {
+            continue;
+        }
+        let Some(fresh) = next.rings.get_mut(index).filter(|ring| !ring.is_empty()) else {
+            line.len = 0;
+            continue;
+        };
+        std::mem::swap(&mut line.ring, fresh);
+        copy_ring(
+            fresh,
+            line.len,
+            &mut line.ring,
+            want,
+            &mut line.head,
+            CHANNELS,
+        );
+        line.len = want;
     }
 }
 
-impl Slot for AudioLine {
+impl<T> Slot for DelayLine<T> {
     type Key = Option<RingOwner>;
     const EMPTY: Self::Key = None;
     fn node(&self) -> Self::Key {
@@ -379,7 +299,7 @@ impl Peek {
         &mut self,
         lfos: &[Lfo],
         latches: &[Latch],
-        lines: &[ParamLine],
+        lines: &[DelayLine<f64>],
         registers: &[f64],
         rng: u32,
     ) {
@@ -401,7 +321,7 @@ impl Peek {
         &self,
         lfos: &mut [Lfo],
         latches: &mut [Latch],
-        lines: &mut [ParamLine],
+        lines: &mut [DelayLine<f64>],
         registers: &mut [f64],
         rng: &mut u32,
     ) {

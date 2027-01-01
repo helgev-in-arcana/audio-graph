@@ -392,20 +392,16 @@ impl InputChanges {
         let mut store = self.store.borrow_mut();
         store.sort_unstable_by_key(|point| (point.id, point.seq));
         let mut used = 0;
-        let mut at = 0;
-        while at < store.len() {
-            let id = store[at].id;
-            let start = at;
-            while at < store.len() && store[at].id == id {
-                at += 1;
-            }
+        let mut start = 0;
+        for points in store.chunk_by(|left, right| left.id == right.id) {
             let Some(queue) = self.queues.get(used) else {
                 self.overflowed.set(true);
                 break;
             };
-            queue.id.set(id);
+            queue.id.set(points[0].id);
             queue.start.set(start);
-            queue.len.set(at - start);
+            queue.len.set(points.len());
+            start += points.len();
             used += 1;
         }
         self.used.set(used);
@@ -590,6 +586,7 @@ mod tests {
         assert!(changes.add_point(7, 0, 0.2));
         assert!(changes.add_point(9, 16, 0.3));
         assert!(changes.add_point(7, 16, 0.4));
+        assert!(changes.add_point(9, 16, 0.2));
         assert!(changes.add_point(9, 32, 0.5));
         changes.finish();
         unsafe { assert_eq!(changes.getParameterCount(), 2) };
@@ -600,6 +597,7 @@ mod tests {
                 (7, 16, 0.4),
                 (9, 0, 0.1),
                 (9, 16, 0.3),
+                (9, 16, 0.2),
                 (9, 32, 0.5)
             ]
         );

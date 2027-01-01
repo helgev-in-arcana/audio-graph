@@ -78,20 +78,12 @@ impl PluginReference {
             plugin_id: self.plugin_id.clone(),
         }
     }
-    pub fn native(&self) -> plugin_host::PluginRef {
-        plugin_host::PluginRef {
-            format: self.format,
-            id: self.plugin_id.clone(),
-            path_hint: self.path_hint.clone().into(),
-            display_name: self.display_name.clone(),
-        }
-    }
-    pub fn from_native(reference: &plugin_host::PluginRef) -> Self {
+    pub fn from_native(class: &plugin_host::ClassInfo) -> Self {
         Self {
-            format: reference.format,
-            plugin_id: reference.id.clone(),
-            path_hint: reference.path_hint.to_string_lossy().into_owned(),
-            display_name: reference.display_name.clone(),
+            format: class.identity.format,
+            plugin_id: class.identity.plugin_id.clone(),
+            path_hint: class.path.to_string_lossy().into_owned(),
+            display_name: class.name.clone(),
         }
     }
 }

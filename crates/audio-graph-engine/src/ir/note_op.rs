@@ -73,7 +73,6 @@ pub(crate) struct NoteStream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteStreamKind {
-    Empty,
     Input(u16),
     Filter {
         gated: bool,
@@ -185,8 +184,7 @@ pub enum NoteOp {
     ///
     /// The keys in `spec` steer rather than sound, and with `mute` they are
     /// taken out of the stream. `state` indexes what the node keeps — the
-    /// clock and the notes it is cutting — which survives a program swap; see
-    /// [`TremoloSpec`] for why the audio half runs the same clock.
+    /// clock and the notes it is cutting — which survives a program swap.
     Tremolo {
         a: NoteBuf,
         out: NoteBuf,
@@ -194,4 +192,17 @@ pub enum NoteOp {
         spec: TremoloSpec,
         mute: bool,
     },
+}
+
+impl NoteOp {
+    pub(crate) fn output(&self) -> NoteBuf {
+        match *self {
+            Self::Input { out, .. }
+            | Self::Filter { out, .. }
+            | Self::Emit { out, .. }
+            | Self::Merge { out, .. }
+            | Self::Custom { out, .. }
+            | Self::Tremolo { out, .. } => out,
+        }
+    }
 }

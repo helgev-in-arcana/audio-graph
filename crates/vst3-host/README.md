@@ -57,6 +57,12 @@ stepped parameters. `SetNormalized` already carries the value the VST3 processor
 expects. Parameter mappings are prepared outside processing and searched by ID
 without asking the controller again for every audio block.
 
+Selected event buses share one event list. Each event retains its native bus
+index. MIDI controller assignments are queried only for selected buses and
+their supported MIDI channels. On `kMidiCCAssignmentChanged` the main thread
+builds a replacement table. The processor swaps it in at a block boundary
+and leaves the retired table for the main thread to reclaim.
+
 VST3 silence flags describe the current block, not whether a plugin will remain
 silent. They do not cause the host to return `ProcessStatus::Silent`. Latency
 change requests are propagated only when the reported latency actually changes.

@@ -556,10 +556,10 @@ impl Engine {
                 }
                 AudioOp::DelayWrite { line, a } => {
                     let width = program.buffers[*a as usize] as usize;
-                    self.delay_write(*line as usize, *a, width, win);
+                    self.delay_write(*line as usize, Some((*a, width)), win);
                 }
                 AudioOp::DelaySilence { line } => {
-                    self.delay_silence(*line as usize, frames);
+                    self.delay_write(*line as usize, None, win);
                 }
                 AudioOp::Custom {
                     out,
@@ -745,13 +745,13 @@ impl Engine {
         }
     }
 
-    /// Append this chunk of `buf` to `line`.
+    /// An unwired writer advances the same head with silence, draining its history.
     ///
     /// Every read in the chunk has already run — the compiler holds the writes
     /// back for exactly that reason — so the head this advances is the one the
     /// reads saw, and a delay of one chunk reads the chunk before it rather
     /// than itself.
-    fn delay_write(&mut self, line: usize, buf: Buf, width: usize, win: Window) {
+    fn delay_write(&mut self, line: usize, source: Option<(Buf, usize)>, win: Window) {
         let frames = win.frames;
         let ring_len = self.audio_lines.get(line).map_or(0, |held| held.len);
         if ring_len == 0 || self.audio_lines[line].ring.len() < MAX_CHANNELS * ring_len {
@@ -760,35 +760,14 @@ impl Engine {
         let head = self.audio_lines[line].head;
         for ch in 0..MAX_CHANNELS {
             let ring = ch * ring_len;
-            // A channel the source does not have still has to be written, or
-            // the line would keep replaying whatever a wider patch left there.
-            let from = self.at(buf, ch, win);
+            // Missing channels must overwrite any samples left by a wider patch.
+            let from = source
+                .filter(|&(_, width)| ch < width)
+                .map(|(buf, _)| self.at(buf, ch, win));
             for i in 0..frames {
                 let at = (head + i) % ring_len;
-                self.audio_lines[line].ring[ring + at] = if ch < width.min(MAX_CHANNELS) {
-                    self.pool[from + i]
-                } else {
-                    0.0
-                };
-            }
-        }
-        self.audio_lines[line].head = (head + frames) % ring_len;
-    }
-
-    /// Advance `line`'s write head over this chunk without a source.
-    ///
-    /// The head moves at the rate a connected write would move it, so the line
-    /// drains over its delay time rather than holding still.
-    fn delay_silence(&mut self, line: usize, frames: usize) {
-        let ring_len = self.audio_lines.get(line).map_or(0, |held| held.len);
-        if ring_len == 0 || self.audio_lines[line].ring.len() < MAX_CHANNELS * ring_len {
-            return;
-        }
-        let head = self.audio_lines[line].head;
-        for ch in 0..MAX_CHANNELS {
-            let ring = ch * ring_len;
-            for i in 0..frames {
-                self.audio_lines[line].ring[ring + (head + i) % ring_len] = 0.0;
+                self.audio_lines[line].ring[ring + at] =
+                    from.map_or(0.0, |start| self.pool[start + i]);
             }
         }
         self.audio_lines[line].head = (head + frames) % ring_len;

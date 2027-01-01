@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::compile::{CompileError, ParamCx};
-use crate::ir::Op;
+use crate::ir::Operand;
 use crate::nodes::Node;
 #[cfg(feature = "ui")]
 use crate::nodes::widgets::NodeUi;
@@ -44,11 +44,7 @@ impl Node for Constant {
     }
 
     fn compile(&self, cx: &mut ParamCx) -> Result<(), CompileError> {
-        let out = cx.alloc()?;
-        cx.emit(Op::Const {
-            out,
-            value: self.value,
-        });
+        let out = cx.materialize(Operand::Value(self.value))?;
         cx.bind_output(0, out);
         Ok(())
     }

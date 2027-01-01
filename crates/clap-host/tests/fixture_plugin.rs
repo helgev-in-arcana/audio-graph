@@ -47,6 +47,8 @@ fn plugin_flush_requests_deliver_values_while_inactive_and_active() {
         ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", context.clone()).unwrap();
     plugin.set_param(PARAM_GAIN, 1.5).unwrap();
     plugin.set_param(PARAM_ASK, 12.0).unwrap();
+    plugin.refresh_metadata().unwrap();
+    assert!(context.0.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*context.0.lock().unwrap(), [0.375]);
     plugin.tick();
@@ -219,6 +221,7 @@ const ASK_RESTART: f64 = 1.0;
 const ASK_AUDIO_PORTS_RESCAN: f64 = 2.0;
 const ASK_NOTE_PORTS_RESCAN: f64 = 3.0;
 const ASK_LATENCY_CHANGED: f64 = 4.0;
+const ASK_RESTART_ON_CALLBACK: f64 = 6.0;
 /// What the fixture is told to claim before it says its latency moved.
 const NEW_LATENCY: u32 = 128;
 
@@ -377,6 +380,176 @@ fn output_overflow_is_propagated_and_not_cleared_by_processing() {
     }
 }
 
+/// A MIDI-only input receives one MIDI key pair, while the native input keeps its note IDs.
+#[test]
+fn note_delivery_follows_each_ports_dialects() {
+    use plugin_host_api::NoteDialects;
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "second.midi-input.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let [native, midi] = plugin.io_layout().note_inputs.as_slice() else {
+        panic!("two note inputs")
+    };
+    assert!(native.reports_note_end());
+    assert_eq!(midi.id, Some(27));
+    assert_eq!(midi.supported, NoteDialects::MIDI);
+    assert_eq!(midi.preferred, NoteDialects::MIDI);
+    assert!(midi.routable && !midi.reports_note_end());
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut sink = EventSink::with_capacity(2);
+    let mut run = |note| {
+        let mut out = [0.0; 8];
+        let mut buffers = AudioBuffers::new(&[0.0; 8], &mut out, 2, 2, 4, BufferLayout::Planar);
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &[Event::Note(note)],
+                &TimeContext::default(),
+                &mut sink
+            ),
+            ProcessStatus::Continue
+        );
+        out[0]
+    };
+    assert_eq!(
+        run(NoteEvent::NoteOn {
+            note_id: Some(13),
+            port: 1,
+            channel: 4,
+            key: 61,
+            velocity: 1.0,
+            sample_offset: 0
+        }),
+        NOTE_LEVEL
+    );
+    assert_eq!(
+        run(NoteEvent::NoteOff {
+            note_id: Some(13),
+            port: 1,
+            channel: 4,
+            key: 61,
+            velocity: 0.0,
+            sample_offset: 0
+        }),
+        0.0
+    );
+    assert!(sink.is_empty());
+}
+
+/// A wildcard release reaches the selected native port without touching an unselected MIDI port.
+#[test]
+fn explicit_note_inputs_limit_wildcard_delivery() {
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "selection.midi-input.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let config = lifecycle_config();
+    assert!(
+        plugin
+            .activate_with_note_inputs(config, Some(&[2]))
+            .is_err()
+    );
+    let native_off = NoteEvent::NoteOff {
+        note_id: Some(9),
+        port: -1,
+        channel: 0,
+        key: 61,
+        velocity: 0.,
+        sample_offset: 1,
+    };
+    let unselected = NoteEvent::NoteOn {
+        note_id: None,
+        port: 1,
+        channel: 0,
+        key: 62,
+        velocity: 1.,
+        sample_offset: 0,
+    };
+    for ports in [&[0u16][..], &[]] {
+        let mut processor = plugin
+            .activate_with_note_inputs(config, Some(ports))
+            .unwrap();
+        let mut output = [0.; 8];
+        let mut buffers = AudioBuffers::new(&[0.; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+        let mut sink = EventSink::with_capacity(2);
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &[Event::Note(unselected), Event::Note(native_off)],
+                &TimeContext::default(),
+                &mut sink
+            ),
+            ProcessStatus::Continue
+        );
+        assert_eq!(output, [0.; 8]);
+        if ports.is_empty() {
+            assert!(sink.is_empty());
+        } else {
+            assert!(matches!(
+                sink.events(),
+                [Event::Note(NoteEvent::NoteEnd {
+                    port: 0,
+                    note_id: Some(9),
+                    sample_offset: 1,
+                    ..
+                })]
+            ));
+        }
+        processor.deactivate();
+    }
+}
+
+/// An unrepresentable release rejects the whole batch before any edit reaches a MIDI-only child.
+#[test]
+fn a_wildcard_midi_release_cannot_silently_leave_a_note_playing() {
+    let path = plugin_test_support::copy_as(plugin_test_support::CLAP, "wildcard.midi-only.clap");
+    let module = Module::open(path).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut sink = EventSink::with_capacity(2);
+    let mut out = [1.0; 8];
+    let mut buffers = AudioBuffers::new(&[0.; 8], &mut out, 2, 2, 4, BufferLayout::Planar);
+    let edit = Event::Param(ParamEvent::SetValue {
+        id: PARAM_GAIN,
+        target: Target::Global,
+        value: 0.5,
+        sample_offset: 0,
+    });
+    let release = Event::Note(NoteEvent::NoteOff {
+        note_id: Some(42),
+        port: 0,
+        channel: -1,
+        key: -1,
+        velocity: 0.0,
+        sample_offset: 1,
+    });
+    assert_eq!(
+        processor.process(
+            &mut buffers,
+            &[edit, release],
+            &TimeContext::default(),
+            &mut sink
+        ),
+        ProcessStatus::Error
+    );
+    assert_eq!(out, [0.; 8]);
+    assert_eq!(plugin.snapshot().get(PARAM_GAIN), Some(1.0));
+}
+
 /// Native completion identifies the input note, independently of output note ports.
 #[test]
 fn clap_note_ports_report_native_completion() {
@@ -388,7 +561,15 @@ fn clap_note_ports_report_native_completion() {
         Arc::new(TestHost),
     )
     .unwrap();
-    assert_eq!(plugin.note_end_ports(), [0]);
+    let input = plugin.io_layout().note_inputs[0];
+    assert_eq!(input.id, Some(0));
+    assert_eq!(input.preferred, plugin_host_api::NoteDialects::CLAP);
+    assert!(
+        input
+            .supported
+            .contains(plugin_host_api::NoteDialects::MIDI)
+    );
+    assert!(input.reports_note_end());
     let mut processor = plugin.activate(lifecycle_config()).unwrap();
     let mut output = [0.0; 8];
     let mut buffers = AudioBuffers::new(&[0.0; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
@@ -574,6 +755,63 @@ fn audio_requests_are_delivered_only_by_the_main_thread() {
     assert_eq!(host.reasons.lock().unwrap().len(), 1);
 }
 
+/// A pending GUI flush belongs to the owner once the audio thread has returned its processor.
+#[test]
+fn a_returned_processor_does_not_swallow_a_gui_flush() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    let mut output = [0.0; 8];
+    let mut buffers = AudioBuffers::new(&[0.0; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+    let request = Event::Param(ParamEvent::SetValue {
+        id: PARAM_ASK,
+        target: Target::Global,
+        value: 12.0,
+        sample_offset: 0,
+    });
+    processor.process(
+        &mut buffers,
+        &[request],
+        &TimeContext::default(),
+        &mut EventSink::with_capacity(4),
+    );
+    plugin.tick();
+    std::thread::spawn(move || drop(processor)).join().unwrap();
+    plugin.tick_and_refresh().unwrap();
+    assert_eq!(plugin.snapshot().get(PARAM_GAIN), Some(0.375));
+}
+
+/// A metadata refresh must leave the native callback for the next main-thread tick.
+#[test]
+fn refreshing_descriptors_does_not_pump_callbacks() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    plugin.set_param(PARAM_ASK, 8.0).unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        plugin_host_api::MetadataUpdate::Refreshed
+    );
+    assert_eq!(plugin.params()[0].name, "Level");
+    assert_eq!(plugin.snapshot().get(PARAM_ASK), Some(ASK_RESTART));
+    plugin.tick();
+    assert_eq!(plugin.snapshot().get(PARAM_ASK), Some(0.0));
+}
+
 /// A request raised during a native main callback remains pending for the next tick.
 #[test]
 fn callback_requests_are_not_lost_while_servicing() {
@@ -582,13 +820,37 @@ fn callback_requests_are_not_lost_while_servicing() {
     let host = Arc::new(RecordingHost::default());
     let mut plugin =
         ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", host.clone()).unwrap();
-    plugin.set_param(PARAM_ASK, 6.0).unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
     plugin.tick();
     assert!(host.reasons.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*host.reasons.lock().unwrap(), [RestartReason::IoConfig]);
     plugin.tick();
     assert_eq!(host.reasons.lock().unwrap().len(), 1);
+}
+
+/// An activation cannot proceed with a layout invalidated by its own main-thread callback.
+#[test]
+fn activation_observes_a_restart_from_the_callback() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let mut plugin = ClapPlugin::create(
+        &module,
+        "dev.audio-graph.clap-test-plugin",
+        Arc::new(TestHost),
+    )
+    .unwrap();
+    plugin
+        .set_param(PARAM_ASK, ASK_RESTART_ON_CALLBACK)
+        .unwrap();
+    assert!(plugin.activate(lifecycle_config()).is_err());
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        plugin_host_api::MetadataUpdate::Refreshed
+    );
+    plugin.activate(lifecycle_config()).unwrap().deactivate();
 }
 
 /// Descriptors change atomically, and only structural changes require giving back the processor.
@@ -631,6 +893,8 @@ fn metadata_refresh_obeys_activation_and_preserves_failed_requests() {
         MetadataUpdate::Refreshed
     );
     assert_eq!(plugin.params()[0].name, "Level");
+    assert_eq!(plugin.io_layout().inputs[0].name, "Signal");
+    assert!(plugin.io_layout().accepts_notes());
     send(7.0);
     assert_eq!(
         plugin.refresh_metadata().unwrap(),
@@ -699,7 +963,6 @@ fn the_host_forwards_what_the_plugin_asks_for() {
         (ASK_RESTART, RestartReason::IoConfig),
         (ASK_AUDIO_PORTS_RESCAN, RestartReason::IoConfig),
         (ASK_NOTE_PORTS_RESCAN, RestartReason::IoConfig),
-        (ASK_LATENCY_CHANGED, RestartReason::Latency),
     ] {
         let host = Arc::new(RecordingHost::default());
         let mut plugin = ClapPlugin::create(
@@ -720,24 +983,17 @@ fn the_host_forwards_what_the_plugin_asks_for() {
         assert!(host.reasons.lock().unwrap().is_empty());
         plugin.tick();
 
-        let seen = host.reasons.lock().unwrap().clone();
-        if expected == RestartReason::Latency {
-            assert_eq!(*host.latencies.lock().unwrap(), [0]);
-        } else {
-            assert_eq!(seen, vec![expected], "ask {ask} was not forwarded");
-        }
+        assert_eq!(
+            *host.reasons.lock().unwrap(),
+            [expected],
+            "ask {ask} was not forwarded"
+        );
     }
 }
 
-/// A plugin that changes its latency mid-session is asked again, and the new
-/// number reaches the host.
-///
-/// Saying "it moved" is only half of it: the number itself is read back on the
-/// main-thread tick, and a host that records the request without ever
-/// re-reading leaves whatever it learned at activate in place — which is
-/// exactly the stale figure the plugin was trying to correct.
+/// An inactive notification cannot trigger a read and an activation reports exactly once.
 #[test]
-fn a_latency_that_moves_is_read_back() {
+fn latency_waits_for_activation() {
     let _fixture = fixture();
     let module = Module::open(fixture_path()).expect("the fixture opens");
     let host = Arc::new(RecordingHost::default());
@@ -748,33 +1004,44 @@ fn a_latency_that_moves_is_read_back() {
     )
     .expect("instantiates");
 
-    assert_eq!(SubPluginMain::latency_samples(&plugin), 0);
-
-    // The plugin decides it needs lookahead, and says so.
-    SubPluginMain::set_param(&mut plugin, PARAM_LATENCY, f64::from(NEW_LATENCY))
-        .expect("the latency lands");
-    SubPluginMain::set_param(&mut plugin, PARAM_ASK, ASK_LATENCY_CHANGED).expect("the ask lands");
-    assert!(
-        host.latencies.lock().unwrap().is_empty(),
-        "the number is read on the tick, not from inside the plugin's own call"
-    );
-
+    plugin.set_param(PARAM_LATENCY, NEW_LATENCY.into()).unwrap();
+    plugin.set_param(PARAM_ASK, ASK_LATENCY_CHANGED).unwrap();
     plugin.tick();
-    assert_eq!(
-        SubPluginMain::latency_samples(&plugin),
-        NEW_LATENCY,
-        "the host went on answering for a latency the plugin no longer has"
-    );
-    assert_eq!(
-        *host.latencies.lock().unwrap(),
-        vec![NEW_LATENCY],
-        "whoever is hosting this host has to be told once, and once only"
-    );
+    assert!(host.latencies.lock().unwrap().is_empty());
+    assert_eq!(plugin.latency_samples(), 0);
 
-    // Nothing new to say on the next turn: a number that has not moved must not
-    // be announced again, or every tick restarts the DAW's processing.
+    let processor = plugin.activate(lifecycle_config()).unwrap();
+    assert_eq!(plugin.latency_samples(), NEW_LATENCY);
+    assert_eq!(*host.latencies.lock().unwrap(), [NEW_LATENCY]);
     plugin.tick();
-    assert_eq!(*host.latencies.lock().unwrap(), vec![NEW_LATENCY]);
+    assert_eq!(*host.latencies.lock().unwrap(), [NEW_LATENCY]);
+    processor.deactivate();
+}
+
+/// A plugin signalling a change mid-run still updates the parent while it is active.
+#[test]
+fn a_latency_that_moves_is_read_back() {
+    let _fixture = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let host = Arc::new(RecordingHost::default());
+    let mut plugin =
+        ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", host.clone()).unwrap();
+    let mut processor = plugin.activate(lifecycle_config()).unwrap();
+    plugin.set_param(PARAM_LATENCY, NEW_LATENCY.into()).unwrap();
+    plugin.set_param(PARAM_ASK, ASK_LATENCY_CHANGED).unwrap();
+    let mut output = [0.0; 8];
+    let mut buffers = AudioBuffers::new(&[0.0; 8], &mut output, 2, 2, 4, BufferLayout::Planar);
+    processor.process(
+        &mut buffers,
+        &[],
+        &TimeContext::default(),
+        &mut EventSink::new(),
+    );
+    plugin.tick();
+    plugin.tick();
+    assert_eq!(plugin.latency_samples(), NEW_LATENCY);
+    assert_eq!(*host.latencies.lock().unwrap(), [0, NEW_LATENCY]);
+    processor.deactivate();
 }
 
 /// The host has to actually poll the descriptor a plugin registers.
@@ -908,7 +1175,7 @@ fn the_backend_drives_a_real_clap_module() {
     assert_eq!(io.outputs[1].name, "Aux Out");
     assert!(io.outputs[1].is_aux);
     assert_eq!(io.main_input_channels(), 2);
-    assert!(io.accepts_notes);
+    assert!(io.accepts_notes());
     assert!(!io.emits_notes);
 
     // --- a main-thread edit reaches the plugin while inactive ---------------
@@ -1169,6 +1436,7 @@ fn the_backend_drives_a_real_clap_module() {
     // --- the editor --------------------------------------------------------
 
     assert!(plugin.has_editor());
+    assert!(!plugin.editor_can_resize());
     #[cfg(windows)]
     {
         plugin.open_editor(std::ptr::null_mut()).expect("opens");
@@ -1193,6 +1461,7 @@ fn the_backend_drives_a_real_clap_module() {
 
         plugin.close_editor();
         assert!(!plugin.editor_is_open());
+        assert!(!plugin.editor_can_resize());
 
         // And again, to prove `gui.destroy` really released everything: a
         // plugin that had not would refuse the second `create`.

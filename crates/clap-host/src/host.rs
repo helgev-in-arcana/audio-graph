@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -80,27 +80,26 @@ fn on_audio_thread() -> bool {
 /// this at a point of its own choosing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingRequests {
-    /// The plugin wants deactivate/activate.
-    pub restart: bool,
+    pub metadata: MetadataRequests,
     /// The plugin wants `on_main_thread` called.
     pub callback: bool,
     pub flush: bool,
     pub dirty: bool,
     /// The plugin wants processing started again after a `Sleep`.
     pub process: bool,
-    /// Its parameter list or values changed; the raw CLAP rescan flags.
-    pub param_rescan: u32,
     /// Its reported latency changed.
     pub latency: bool,
-    /// Its bus layout changed.
-    pub audio_ports: u32,
-    pub note_ports: u32,
     /// Its voice count or capacity changed.
     pub voice_info: bool,
-    /// Its editor asked to be resized, in logical pixels.
-    pub gui_resize: Option<(u32, u32)>,
-    /// Its editor closed itself.
-    pub gui_closed: bool,
+}
+
+/// Refreshing descriptors must not run a second round of callbacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MetadataRequests {
+    pub restart: bool,
+    pub param_rescan: u32,
+    pub audio_ports: u32,
+    pub note_ports: u32,
 }
 
 /// The host object one plugin instance is given.
@@ -136,7 +135,7 @@ pub(crate) struct HostShim {
     voice_info: AtomicBool,
     /// Packed `(width << 32) | height`, or `NO_RESIZE` for "nothing pending".
     gui_resize: AtomicU64,
-    gui_closed: AtomicBool,
+    gui_closed: AtomicU8,
 
     /// Timers the plugin asked the host to run.
     ///
@@ -162,6 +161,11 @@ pub(crate) struct HostShim {
 /// `u64::MAX` cannot collide with a real request: it would mean a window
 /// 4294967295 pixels wide.
 const NO_RESIZE: u64 = u64::MAX;
+
+// A stronger close notification must win even if another thread reports
+// an ordinary close later. Zero is reserved for an editor with no request.
+const GUI_CLOSED: u8 = 1;
+const GUI_DESTROYED: u8 = 2;
 
 /// The host's own identity strings, owned so `raw` can borrow them.
 struct HostStrings {
@@ -214,7 +218,7 @@ impl HostShim {
             note_ports: AtomicU32::new(0),
             voice_info: AtomicBool::new(false),
             gui_resize: AtomicU64::new(NO_RESIZE),
-            gui_closed: AtomicBool::new(false),
+            gui_closed: AtomicU8::new(0),
             timers: TimerWheel::default(),
             next_timer: AtomicU32::new(0),
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -236,26 +240,44 @@ impl HostShim {
         self.plugin.store(plugin.cast_mut(), Ordering::Release);
     }
 
-    /// Take everything the plugin has asked for since the last call.
-    ///
-    /// Draining rather than peeking: a request acted on twice is a restart the
-    /// user did not ask for, or a resize that fights the one they are making.
-    pub(crate) fn take_requests(&self) -> PendingRequests {
+    /// GUI requests live only between one create and destroy pair. In
+    /// particular, destroy can itself call closed before the next tick.
+    pub(crate) fn begin_gui(&self) {
+        self.gui_resize.store(NO_RESIZE, Ordering::Release);
+        self.gui_closed.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn gui_closed(&self) -> bool {
+        self.gui_closed.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn gui_destroyed(&self) -> bool {
+        self.gui_closed.load(Ordering::Acquire) == GUI_DESTROYED
+    }
+
+    pub(crate) fn take_gui_resize(&self) -> Option<(u32, u32)> {
         let packed = self.gui_resize.swap(NO_RESIZE, Ordering::AcqRel);
+        (packed != NO_RESIZE).then_some(((packed >> 32) as u32, packed as u32))
+    }
+
+    pub(crate) fn take_requests(&self) -> PendingRequests {
         PendingRequests {
-            restart: self.restart.swap(false, Ordering::AcqRel),
+            metadata: self.take_metadata_requests(),
             callback: self.callback.swap(false, Ordering::AcqRel),
             flush: self.flush.swap(false, Ordering::AcqRel),
             dirty: self.dirty.swap(false, Ordering::AcqRel),
             process: self.process.swap(false, Ordering::AcqRel),
-            param_rescan: self.param_rescan.swap(0, Ordering::AcqRel),
             latency: self.latency.swap(false, Ordering::AcqRel),
+            voice_info: self.voice_info.swap(false, Ordering::AcqRel),
+        }
+    }
+
+    pub(crate) fn take_metadata_requests(&self) -> MetadataRequests {
+        MetadataRequests {
+            restart: self.restart.swap(false, Ordering::AcqRel),
+            param_rescan: self.param_rescan.swap(0, Ordering::AcqRel),
             audio_ports: self.audio_ports.swap(0, Ordering::AcqRel),
             note_ports: self.note_ports.swap(0, Ordering::AcqRel),
-            voice_info: self.voice_info.swap(false, Ordering::AcqRel),
-            gui_resize: (packed != NO_RESIZE)
-                .then_some(((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)),
-            gui_closed: self.gui_closed.swap(false, Ordering::AcqRel),
         }
     }
 
@@ -552,9 +574,14 @@ unsafe extern "C" fn gui_request_hide(_host: *const clap_host) -> bool {
     false
 }
 
-unsafe extern "C" fn gui_closed(host: *const clap_host, _was_destroyed: bool) {
+unsafe extern "C" fn gui_closed(host: *const clap_host, was_destroyed: bool) {
     if let Some(shim) = unsafe { shim(host) } {
-        shim.gui_closed.store(true, Ordering::Release);
+        let reason = if was_destroyed {
+            GUI_DESTROYED
+        } else {
+            GUI_CLOSED
+        };
+        shim.gui_closed.fetch_max(reason, Ordering::Release);
     }
 }
 
@@ -667,8 +694,7 @@ static HOST_AUDIO_PORTS: clap_host_audio_ports = clap_host_audio_ports {
 };
 
 unsafe extern "C" fn audio_ports_flag_supported(_host: *const clap_host, _flag: u32) -> bool {
-    // Everything a rescan can change is re-read wholesale at the next
-    // deactivate/activate, so there is no flag this host cannot handle.
+    // Names can be refreshed in place. A layout change waits for deactivation.
     true
 }
 

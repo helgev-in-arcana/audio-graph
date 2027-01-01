@@ -1,19 +1,7 @@
 //! Container and lifecycle management for CLAP plugin GUI editors.
 //!
-//! Handles creating, attaching, resizing, and cleanly destroying embedded plugin
-//! editor views within a top-level container window. Enforces the strict
-//! lifecycle order required by CLAP:
-//!
-//! 1. `gui.create(api, floating = false)`
-//! 2. `gui.set_scale`
-//! 3. `gui.set_parent(window)`
-//! 4. `gui.set_size` / `gui.get_size`
-//! 5. `gui.show`
-//!
-//! Teardown order:
-//! 1. `gui.hide`
-//! 2. `gui.destroy`
-//! 3. Destroy container window
+//! The container must outlive the embedded GUI, including a final destroy
+//! call acknowledging a plugin that has already destroyed its own window.
 
 use clap_sys::ext::gui::{clap_plugin_gui, clap_window, clap_window_handle};
 use clap_sys::plugin::clap_plugin;
@@ -50,9 +38,6 @@ pub(crate) struct ClapEditor {
     /// Last size the plugin was told about, so a user-driven resize is only
     /// forwarded when it is genuinely new.
     last_reported: Size,
-    /// Guards against running the teardown twice, since `close` is called both
-    /// explicitly and from `Drop`.
-    closed: bool,
 }
 
 impl ClapEditor {
@@ -98,7 +83,6 @@ impl ClapEditor {
                 gui,
                 window,
                 last_reported: size,
-                closed: false,
             }),
             Err(e) => {
                 if let Some(destroy) = ext.destroy {
@@ -172,6 +156,16 @@ impl ClapEditor {
         self.window.close_requested()
     }
 
+    pub(crate) fn can_resize(&self) -> bool {
+        unsafe { (*self.gui).can_resize }.is_some_and(|f| unsafe { f(self.plugin) })
+    }
+
+    pub(crate) fn hide(&self) {
+        if let Some(hide) = unsafe { (*self.gui).hide } {
+            unsafe { hide(self.plugin) };
+        }
+    }
+
     /// Resize the window because the plugin asked, and tell it what it got.
     pub(crate) fn apply_requested_resize(&mut self, width: u32, height: u32) {
         let size = Size::new(width as i32, height as i32);
@@ -196,7 +190,7 @@ impl ClapEditor {
             return;
         }
         let ext = unsafe { &*self.gui };
-        if !ext.can_resize.is_some_and(|f| unsafe { f(self.plugin) }) {
+        if !self.can_resize() {
             // A fixed-size editor is told nothing; the window frame is the
             // user's to waste space in.
             self.last_reported = current;
@@ -218,34 +212,13 @@ impl ClapEditor {
         }
         self.last_reported = adjusted;
     }
-
-    /// Tear the editor down in the order the format requires.
-    ///
-    /// Safe to call more than once.
-    pub(crate) fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        let ext = unsafe { &*self.gui };
-        unsafe {
-            // 1. Stop it drawing while its parent is still alive.
-            if let Some(hide) = ext.hide {
-                hide(self.plugin);
-            }
-            // 2. Let it release everything it made inside our window.
-            if let Some(destroy) = ext.destroy {
-                destroy(self.plugin);
-            }
-        }
-        // 3. The window drops last, with the field.
-    }
 }
 
 impl Drop for ClapEditor {
     fn drop(&mut self) {
-        // Ensure proper teardown sequence is always executed on drop.
-        self.close();
+        if let Some(destroy) = unsafe { (*self.gui).destroy } {
+            unsafe { destroy(self.plugin) };
+        }
     }
 }
 
@@ -260,12 +233,4 @@ unsafe fn plugin_size(plugin: *const clap_plugin, ext: &clap_plugin_gui) -> Opti
         return None;
     }
     (width > 0 && height > 0).then(|| Size::new(width as i32, height as i32))
-}
-
-/// Whether a plugin's editor can be resized by the user.
-///
-/// # Safety
-/// `plugin` and `gui` must belong to one live instance.
-pub(crate) unsafe fn can_resize(plugin: *const clap_plugin, gui: *const clap_plugin_gui) -> bool {
-    unsafe { (*gui).can_resize }.is_some_and(|f| unsafe { f(plugin) })
 }

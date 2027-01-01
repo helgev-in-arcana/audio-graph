@@ -15,40 +15,22 @@
 //! parameter pass needs buffers — down to one deferred field rather than a
 //! second traversal.
 
-use super::resolve::ResolvedGraph as Graph;
-use crate::compile::stages::Plan;
+use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
+use crate::compile::stages::PlannedStage;
 use crate::graph::NodeId;
 use crate::ir::{
     ALL_CHANNELS, ALL_CONTROLLERS, CustomNote, KernelKind, MAX_MERGE_INPUTS, MAX_NOTE_BUFS,
     MAX_NOTE_EMITS, MAX_TREMOLOS, NoteBuf, NoteKernel, NoteOp, NoteParamBinding, NoteStream,
     NoteStreamKind, Span,
 };
-use crate::nodes::NodeKind;
 
 use super::CompileError;
-
-/// Offset added to an output socket index when looking up a lane the parameter
-/// half filed against an *output* rather than an input.
-///
-/// Mirrors the constant in `cx`, and for the same reason: a lane is keyed by
-/// `(node, socket)` and every other user of one means an input socket by it.
-const OUTPUT_SOCKET: u8 = 128;
-
-/// Which lane an op is still waiting for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wants {
-    /// A gate's open/shut condition, filed against the node's output socket.
-    Gate,
-    /// A generator's value, filed against the node's input socket 0.
-    Value,
-}
 
 /// An op whose lane number the parameter half has yet to book.
 struct Pending {
     op: usize,
     node: NodeId,
     port: u8,
-    wants: Wants,
 }
 
 struct PendingCustom {
@@ -62,11 +44,7 @@ struct PendingCustom {
 pub(super) struct Notes {
     pub ops: Vec<NoteOp>,
     pub custom_notes: Vec<CustomNote>,
-    pub bufs: u16,
     pub streams: Vec<NoteStream>,
-    /// Which stage each op belongs to, and the spans that fall out of it once
-    /// `resolve_lanes` has dropped the ops whose lane never materialised.
-    stages: Vec<usize>,
     pub spans: Vec<Span>,
     /// Output socket → the note buffer leaving it.
     ///
@@ -163,18 +141,12 @@ impl Notes {
 }
 
 /// Walk the order and lay out the note half.
-pub(super) fn compile_notes(
-    graph: &Graph,
-    order: &[NodeId],
-    plan: &Plan,
-) -> Result<Notes, CompileError> {
+pub(super) fn compile_notes(graph: &Graph, plan: &[PlannedStage]) -> Result<Notes, CompileError> {
     let mut notes = Notes {
         ops: Vec::new(),
         custom_notes: Vec::new(),
-        bufs: 0,
         streams: Vec::new(),
-        stages: Vec::new(),
-        spans: Vec::new(),
+        spans: Vec::with_capacity(plan.len()),
         outputs: Vec::new(),
         pending: Vec::new(),
         pending_custom: Vec::new(),
@@ -182,89 +154,52 @@ pub(super) fn compile_notes(
         tremolo_nodes: Vec::new(),
     };
 
-    // Once per stage rather than once through: a stage's ops have to be
-    // contiguous for the engine to slice rather than filter, and walking the
-    // order this way gets that without a sort. It stays a topological order
-    // because no edge points from a later stage to an earlier one.
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
-            route(graph, order, &mut notes, id, &node.kind)?;
-            notes.stages.resize(notes.ops.len(), stage);
+    for stage in plan {
+        let start = notes.ops.len() as u32;
+        for node in &stage.nodes {
+            route(graph, &mut notes, node)?;
         }
+        notes.spans.push(Span {
+            start,
+            end: notes.ops.len() as u32,
+        });
     }
     Ok(notes)
 }
 
-/// Fill in the lanes the parameter half booked, now that it has run.
-///
-/// An op whose lane never materialised is dropped rather than left with a
-/// hole: for a generator that means the node had no value wired and there is
-/// nothing to send, and for a gate it would mean a program the engine should
-/// not have been handed.
-pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId, u8), u16)]) {
+pub(super) fn resolve_lanes(
+    notes: &mut Notes,
+    lanes: &[((NodeId, u8), u16)],
+) -> Result<(), CompileError> {
+    let lane_for = |node, port| {
+        lanes
+            .iter()
+            .find(|&&(socket, _)| socket == (node, port))
+            .map(|&(_, lane)| lane)
+    };
     for pending in &notes.pending_custom {
-        notes.custom_notes[pending.custom].parameters[pending.input].lane = lanes
-            .iter()
-            .find(|&&(socket, _)| socket == (pending.node, pending.port))
-            .map(|&(_, lane)| lane);
-    }
-    let mut drop = Vec::new();
-    for pending in &notes.pending {
-        let socket = match pending.wants {
-            Wants::Gate => (pending.node, OUTPUT_SOCKET + pending.port),
-            Wants::Value => (pending.node, 0),
-        };
-        let found = lanes
-            .iter()
-            .find(|&&(key, _)| key == socket)
-            .map(|&(_, lane)| lane);
-        match (found, &mut notes.ops[pending.op]) {
-            (Some(lane), NoteOp::Filter { gate, .. }) => *gate = Some(lane),
-            (Some(lane), NoteOp::Emit { lane: slot, .. }) => *slot = lane,
-            (None, _) => drop.push(pending.op),
-            _ => {}
-        }
-    }
-    // Removed back to front so the earlier indices stay valid. A dropped op's
-    // buffer stays allocated and simply never gets written, which reads as an
-    // empty stream — the same thing an unwired socket produces.
-    drop.sort_unstable();
-    drop.dedup();
-    for op in drop.into_iter().rev() {
-        let out = match notes.ops.remove(op) {
-            NoteOp::Input { out, .. }
-            | NoteOp::Filter { out, .. }
-            | NoteOp::Emit { out, .. }
-            | NoteOp::Merge { out, .. }
-            | NoteOp::Custom { out, .. }
-            | NoteOp::Tremolo { out, .. } => out,
-        };
-        notes.streams[usize::from(out)].kind = NoteStreamKind::Empty;
-        notes.stages.remove(op);
+        notes.custom_notes[pending.custom].parameters[pending.input].lane =
+            lane_for(pending.node, pending.port);
     }
 
-    // The spans are worked out here rather than while emitting, because the
-    // removal above moves everything after a dropped op. A stage nothing
-    // landed in gets an empty span where it would have started, so the spans
-    // stay one per stage however many of those there are.
-    let mut spans = Vec::with_capacity(stages);
-    let mut at = 0usize;
-    for stage in 0..stages {
-        let len = notes.stages[at..]
-            .iter()
-            .take_while(|&&which| which == stage)
-            .count();
-        spans.push(Span {
-            start: at as u32,
-            end: (at + len) as u32,
-        });
-        at += len;
+    // A generator drives a lane even with no value wired. Only custom inputs
+    // can fall back to a literal when the parameter pass books no lane.
+    for pending in &notes.pending {
+        let required = |port| {
+            lane_for(pending.node, port).ok_or_else(|| CompileError::InvalidGraph {
+                reason: format!("node {} has no lane for note socket {port}", pending.node),
+            })
+        };
+        match &mut notes.ops[pending.op] {
+            NoteOp::Filter { gate, .. } => {
+                let socket = super::cx::gate_socket(pending.port)?;
+                *gate = Some(required(socket)?);
+            }
+            NoteOp::Emit { lane, .. } => *lane = required(0)?,
+            _ => unreachable!("only gates and generators book a required lane"),
+        }
     }
-    notes.spans = spans;
+    Ok(())
 }
 
 /// One node's share of the note half.
@@ -272,13 +207,9 @@ pub(super) fn resolve_lanes(notes: &mut Notes, stages: usize, lanes: &[((NodeId,
 /// Core routing shares filters, merges and generators; custom processors bind
 /// their own output through `NoteCx`. Topological order guarantees the buffer
 /// feeding a socket is bound before anything reads it.
-fn route(
-    graph: &Graph,
-    order: &[NodeId],
-    notes: &mut Notes,
-    id: NodeId,
-    kind: &NodeKind,
-) -> Result<(), CompileError> {
+fn route(graph: &Graph, notes: &mut Notes, node: &ResolvedNode<'_>) -> Result<(), CompileError> {
+    let id = node.id;
+    let kind = node.kind;
     if let Some(bus) = kind.note_source() {
         let out = alloc_buf(
             notes,
@@ -294,13 +225,13 @@ fn route(
         return Ok(());
     }
 
-    for port in 0..kind.output_ports().len() {
+    for port in 0..node.outputs.len() {
         let port = u8::try_from(port).expect("resolved port count");
         // A socket nobody reads gets no buffer. A key switch offers one output
         // per destination and a patch usually leaves some of them empty;
         // filling those would spend the pool on streams no plugin will ever be
         // handed.
-        if readers_of(graph, order, id, port) == 0 {
+        if graph.readers_of(id, port) == 0 {
             continue;
         }
 
@@ -410,7 +341,6 @@ fn route(
                 op: notes.ops.len() - 1,
                 node: id,
                 port,
-                wants: Wants::Value,
             });
             notes.outputs.push(((id, port), out));
             continue;
@@ -459,7 +389,6 @@ fn route(
                     op: notes.ops.len() - 1,
                     node: id,
                     port,
-                    wants: Wants::Gate,
                 });
             }
             out
@@ -469,24 +398,14 @@ fn route(
     Ok(())
 }
 
-/// How many links leave `(node, port)` for a node the program actually runs.
-fn readers_of(graph: &Graph, order: &[NodeId], node: NodeId, port: u8) -> usize {
-    graph
-        .links
-        .iter()
-        .filter(|l| l.from == node && l.from_port == port && order.contains(&l.to))
-        .count()
-}
-
 fn alloc_buf(notes: &mut Notes, stream: NoteStream) -> Result<NoteBuf, CompileError> {
-    if usize::from(notes.bufs) >= MAX_NOTE_BUFS {
+    if notes.streams.len() >= MAX_NOTE_BUFS {
         return Err(CompileError::TooLarge {
             what: "note buffers",
             limit: MAX_NOTE_BUFS,
         });
     }
-    let buf = notes.bufs;
-    notes.bufs += 1;
+    let buf = notes.streams.len() as NoteBuf;
     notes.streams.push(stream);
     Ok(buf)
 }
@@ -508,7 +427,7 @@ mod tests {
     use super::*;
     use crate::Graph;
     use crate::ir::{Chunking, Stateful};
-    use crate::nodes::{Beats, Constant, MidiDelay, Plugin};
+    use crate::nodes::{Beats, Constant, MidiDelay, NodeKind, Plugin};
     use crate::test_support::{ConnectByIndex, compile, ports as support_ports};
 
     fn delay_graph(wired: bool, read: bool) -> (Graph, NodeId, NodeId) {
@@ -593,10 +512,6 @@ mod tests {
         }
 
         let (graph, source, node) = delay_graph(true, true);
-        let plan = Plan {
-            stages: vec![Chunking::WholeBlock],
-            of: vec![0],
-        };
         let resolved = super::super::resolve::ResolvedGraph::new(
             &graph,
             crate::CompileEnv {
@@ -605,7 +520,11 @@ mod tests {
             },
         )
         .unwrap();
-        let mut notes = compile_notes(&resolved, &[source], &plan).unwrap();
+        let plan = [PlannedStage {
+            chunking: Chunking::WholeBlock,
+            nodes: vec![resolved.node(source).unwrap()],
+        }];
+        let mut notes = compile_notes(&resolved, &plan).unwrap();
         let mut cx = NoteCx {
             graph: &resolved,
             notes: &mut notes,

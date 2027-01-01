@@ -426,41 +426,29 @@ impl NoteState {
         let Some(buf) = self.bufs.get_mut(buf as usize) else {
             return;
         };
-        let events = &buf.events[from.min(buf.events.len())..];
-        let mut struck = 0u128;
-        let mut held = buf.held;
-        let mut count = buf.count;
-        let mut velocity = buf.velocity;
-        let mut key_track = buf.key;
-        for event in events {
+        buf.struck = 0;
+        for event in &buf.events[from.min(buf.events.len())..] {
             match *event {
-                Event::Note(NoteEvent::NoteOn {
-                    key, velocity: v, ..
-                }) => {
-                    velocity = v;
-                    key_track = f64::from(key).clamp(0.0, 127.0) / 127.0;
-                    count = count.saturating_add(1);
+                Event::Note(NoteEvent::NoteOn { key, velocity, .. }) => {
+                    buf.velocity = velocity;
+                    buf.key = f64::from(key).clamp(0.0, 127.0) / 127.0;
+                    buf.count = buf.count.saturating_add(1);
                     if let Some(bit) = key_bit(key) {
-                        held |= bit;
-                        struck |= bit;
+                        buf.held |= bit;
+                        buf.struck |= bit;
                     }
                 }
                 // NoteEnd is the plugin saying a voice finished, which is not
                 // the player letting go; only a note-off lifts a key.
                 Event::Note(NoteEvent::NoteOff { key, .. }) => {
-                    count = count.saturating_sub(1);
+                    buf.count = buf.count.saturating_sub(1);
                     if let Some(bit) = key_bit(key) {
-                        held &= !bit;
+                        buf.held &= !bit;
                     }
                 }
                 _ => {}
             }
         }
-        buf.struck = struck;
-        buf.held = held;
-        buf.count = count;
-        buf.velocity = velocity;
-        buf.key = key_track;
     }
 }
 

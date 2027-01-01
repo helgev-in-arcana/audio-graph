@@ -15,7 +15,6 @@
 //! hence resolving it from `CARGO_MANIFEST_DIR` rather than by walking up.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, anyhow, bail};
 
@@ -70,36 +69,12 @@ fn workspace_root() -> PathBuf {
 /// Asking cargo rather than assuming `target/`, so `CARGO_TARGET_DIR` and
 /// `build.target-dir` keep working.
 fn target_dir(root: &Path) -> nice_plug_xtask::Result<PathBuf> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+    let metadata = cargo_metadata::MetadataCommand::new()
         .current_dir(root)
-        .output()
+        .no_deps()
+        .exec()
         .context("running `cargo metadata`")?;
-    if !output.status.success() {
-        bail!(
-            "`cargo metadata` failed while looking for the target directory:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let json = String::from_utf8_lossy(&output.stdout);
-    // A hand-rolled field lookup rather than a `serde_json` dependency: this is
-    // the only field the xtask ever reads out of the metadata, and it is a
-    // plain string at the top level.
-    let key = "\"target_directory\":\"";
-    let start = json
-        .find(key)
-        .map(|i| i + key.len())
-        .ok_or_else(|| anyhow!("`cargo metadata` reported no target_directory"))?;
-    let end = json[start..]
-        .find('"')
-        .ok_or_else(|| anyhow!("`cargo metadata`'s target_directory was not terminated"))?;
-    // JSON escapes the backslashes in a Windows path; nothing else in a path
-    // cargo itself produced needs unescaping.
-    Ok(PathBuf::from(
-        json[start..start + end].replace("\\\\", "\\"),
-    ))
+    Ok(metadata.target_directory.into_std_path_buf())
 }
 
 /// `-p foo -p bar <cargo args>`, or a bare `foo <cargo args>`.
@@ -216,27 +191,17 @@ fn bundle_name(root: &Path, package: &str) -> nice_plug_xtask::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(anyhow!("reading {}: {error}", path.display())),
     };
-    Ok(named(&config, package).unwrap_or_else(|| package.to_owned()))
+    configured_name(&config, package).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// The `name` of `package`'s section in a `bundler.toml`.
-///
-/// A hand-rolled lookup rather than a `toml` dependency, for the same reason
-/// the target directory is read the way it is: one key, one shape, read once.
-fn named(config: &str, package: &str) -> Option<String> {
-    let mut ours = false;
-    for line in config.lines() {
-        let line = line.trim();
-        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            ours = section.trim().trim_matches('"') == package;
-        } else if ours
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "name"
-        {
-            return Some(value.trim().trim_matches('"').to_owned());
-        }
-    }
-    None
+fn configured_name(config: &str, package: &str) -> nice_plug_xtask::Result<String> {
+    let config: toml::Table = config.parse()?;
+    Ok(config
+        .get(package)
+        .and_then(|section| section.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(package)
+        .to_owned())
 }
 
 #[cfg(test)]
@@ -249,10 +214,10 @@ mod tests {
     /// which is the same noise as a bundler that produced nothing.
     #[test]
     fn the_name_comes_from_the_bundler_config() {
-        let config = "[audio-graph-plugin]\nname = \"AudioGraph\"\n";
+        let config = "[audio-graph-plugin]\nname = 'AudioGraph' # Product name\n";
         assert_eq!(
-            named(config, "audio-graph-plugin").as_deref(),
-            Some("AudioGraph")
+            configured_name(config, "audio-graph-plugin").unwrap(),
+            "AudioGraph"
         );
     }
 
@@ -283,9 +248,15 @@ mod tests {
     /// A package the config says nothing about keeps its own name.
     #[test]
     fn a_package_without_a_section_is_not_renamed() {
-        let config = "[other-plugin]\nname = \"Other\"\n";
-        assert_eq!(named(config, "audio-graph-plugin"), None);
-        // A section without a `name` is the same case: nothing renames it.
-        assert_eq!(named("[audio-graph-plugin]\n", "audio-graph-plugin"), None);
+        for config in [
+            "",
+            "[other-plugin]\nname = \"Other\"\n",
+            "[audio-graph-plugin]\n",
+        ] {
+            assert_eq!(
+                configured_name(config, "audio-graph-plugin").unwrap(),
+                "audio-graph-plugin"
+            );
+        }
     }
 }

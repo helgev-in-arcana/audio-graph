@@ -277,10 +277,8 @@ pub enum AudioOp {
 /// What an [`AudioOp::Math`] does to each sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioMathOp {
-    /// Take out any constant offset: a first-order high-pass at
-    /// [`DC_CUTOFF_HZ`]. What a chain that rectifies, waveshapes or sums an
-    /// offset in leaves behind, and what eats headroom and thumps on the next
-    /// gate.
+    /// A first-order high-pass at 5 Hz removes DC offsets that consume
+    /// headroom and cause clicks when the signal is gated.
     #[default]
     #[serde(rename = "RemoveDc")]
     RemoveDc,

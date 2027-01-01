@@ -34,6 +34,7 @@
 //! Cached metadata is derived data: deleting the file costs a rescan and loses
 //! no user preferences. A caller without a writable cache can scan in memory.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -172,39 +173,41 @@ pub fn cached(path: &Path) -> Vec<Module> {
 /// # Threading
 ///
 /// **This loads third-party code.** Call it off the UI thread, on a thread
-/// that has had [`crate::init_thread`] called on it.
+/// that has had [`plugin_host::init_thread`] called on it.
 pub fn refresh(directories: &[PathBuf], cache_path: Option<&Path>) -> Vec<Module> {
-    let known = cache_path.map_or_else(Vec::new, cached);
-    let mut out = Vec::new();
+    let mut known = HashMap::new();
+    for module in cache_path.map_or_else(Vec::new, cached) {
+        known
+            .entry((module.format, module.path.clone()))
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(module);
+    }
+    let mut cache = Cache::default();
 
-    for (format, path) in crate::installed_modules(directories) {
+    for key in crate::installed_modules(directories) {
+        let candidates = known.remove(&key).unwrap_or_default();
+        let (format, path) = key;
         let stamp = stamp_of(&path);
-        // Unchanged since we looked: keep what we know, including the fact that
-        // it could not be opened.
-        if let Some(hit) = known
-            .iter()
-            .find(|m| m.path == path && m.stamp == stamp && m.format == format)
-        {
-            out.push(hit.clone());
-            continue;
-        }
-        if let Some(module) = scan_one(format, &path, stamp) {
-            out.push(module);
-        } else if let Some(previous) = known.iter().find(|m| m.path == path && m.format == format) {
-            // Keep the old stamp so a deferred scan is retried after the owner releases it.
-            out.push(previous.clone());
+        // Prefer the first exact match even in a cache containing duplicate entries.
+        let previous = candidates
+            .into_iter()
+            .min_by_key(|module| module.stamp != stamp);
+        match previous {
+            Some(hit) if hit.stamp == stamp => cache.modules.push(hit),
+            // A busy module keeps its old stamp so the next scan retries it.
+            old => cache.modules.extend(scan_one(format, &path, stamp).or(old)),
         }
     }
 
     // Sorted so the file is stable between runs and a diff of it means
     // something; a module that vanished is simply not here.
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    cache.modules.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(cache_path) = cache_path
-        && let Err(e) = store(cache_path, &out)
+        && let Err(e) = store(cache_path, &cache)
     {
         log::warn!("plugin-host: the plugin cache could not be saved: {e}");
     }
-    out
+    cache.modules
 }
 
 /// Opens one module and writes down what it holds.
@@ -217,7 +220,7 @@ fn scan_one(format: Format, path: &Path, stamp: Stamp) -> Option<Module> {
             classes: classes
                 .into_iter()
                 .map(|c| Class {
-                    id: c.id,
+                    id: c.identity.plugin_id,
                     name: c.name,
                     category: c.category,
                     is_instrument: c.is_instrument,
@@ -245,15 +248,12 @@ fn scan_one(format: Format, path: &Path, stamp: Stamp) -> Option<Module> {
 /// Writes the module cache to disk the same way the settings are written:
 /// beside the target and renamed over it, so a crash halfway through leaves
 /// the previous cache rather than half of the new one.
-fn store(path: &Path, modules: &[Module]) -> Result<(), String> {
+fn store(path: &Path, cache: &Cache) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
-    let cache = Cache {
-        modules: modules.to_vec(),
-    };
-    let json = serde_json::to_vec_pretty(&cache).map_err(|e| format!("encoding cache: {e}"))?;
+    let json = serde_json::to_vec_pretty(cache).map_err(|e| format!("encoding cache: {e}"))?;
 
     let temp = path.with_extension("json.new");
     std::fs::write(&temp, &json).map_err(|e| format!("writing {}: {e}", temp.display()))?;

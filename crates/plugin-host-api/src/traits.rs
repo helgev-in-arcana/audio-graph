@@ -13,9 +13,7 @@
 
 use crate::buffers::{AudioBuffers, AudioConfig};
 use crate::events::{Event, EventSink, TimeContext};
-use crate::params::{
-    Capabilities, IoLayout, NoteDialects, ParamId, ParamInfo, ParamSnapshot, VoiceInfo,
-};
+use crate::params::{Capabilities, IoLayout, ParamId, ParamInfo, ParamSnapshot, VoiceInfo};
 use crate::{Processor, Result};
 
 /// What the sub-plugin reported about its output for this block.
@@ -101,7 +99,14 @@ pub trait SubPluginMain {
     /// Requests arriving during delivery remain pending for a subsequent tick.
     fn tick(&mut self) {}
 
-    /// Complete pending descriptor updates, preserving requests that cannot yet be applied.
+    /// Service one main-thread turn, then inspect the metadata requested by it.
+    fn tick_and_refresh(&mut self) -> Result<MetadataUpdate> {
+        self.tick();
+        self.refresh_metadata()
+    }
+
+    /// Complete pending descriptor updates without advancing timers or GUI callbacks.
+    /// A retry after deactivation must not deliver a second main-thread turn.
     /// A failure leaves the update pending and must not be followed by activation
     /// until a later refresh succeeds.
     fn refresh_metadata(&mut self) -> Result<MetadataUpdate> {
@@ -113,9 +118,7 @@ pub trait SubPluginMain {
     /// Auxiliary buses keep their declared widths until activation.
     fn request_main_bus_channels(&mut self, input: u16, output: u16) -> Result<()> {
         let layout = self.io_layout();
-        if layout.main_input_channels() == input
-            && layout.outputs.first().map_or(0, |bus| bus.channels) == output
-        {
+        if layout.main_input_channels() == input && layout.main_output_channels() == output {
             Ok(())
         } else {
             Err(crate::HostError::UnsupportedBusConfig(
@@ -140,29 +143,8 @@ pub trait SubPluginMain {
         None
     }
 
-    /// Which note dialects the plugin's note input accepts, named.
-    ///
-    /// Purely diagnostic, and empty for a format that has no such notion —
-    /// VST3 does not, having exactly one way to deliver a note. The question
-    /// this answers is whether any plugin here would actually benefit from us
-    /// speaking MIDI 2.0, which is otherwise easy to guess at and hard to know.
-    fn note_dialects(&self) -> NoteDialects {
-        NoteDialects::NONE
-    }
-
-    /// Input ports whose native note dialect reports voice completion with `NoteEnd`.
-    /// A host may reclaim other ports' note bookkeeping at delivery of NoteOff;
-    /// that policy does not describe the duration of their audible release tails.
-    fn note_end_ports(&self) -> Vec<i16> {
-        Vec::new()
-    }
-
-    /// The plugin's audio buses and note input/output layout.
-    ///
-    /// Read after loading and used to build the node's sockets. Batched for the
-    /// same reason as `params`: one round trip, so an out-of-process backend is
-    /// not a per-bus conversation.
-    fn io_layout(&self) -> IoLayout;
+    /// Borrow a complete snapshot in native port order until the next mutable operation.
+    fn io_layout(&self) -> &IoLayout;
 
     /// Current values of every parameter, in one round trip.
     /// Call `tick` first to reflect completed processing in main-thread caches.
@@ -195,7 +177,20 @@ pub trait SubPluginMain {
     /// An existing activation must finish before another can start.
     /// Success guarantees that the native buffer plan matches `config`; unsupported
     /// dimensions must be rejected rather than silently adapted.
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor>;
+    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
+        self.activate_with_note_inputs(config, None)
+    }
+
+    /// Choose the native input indices addressed by [`NoteEvent::port`](crate::NoteEvent::port).
+    /// `None` uses the format default (first VST3 bus, all routable CLAP ports).
+    /// `Some(&[])` disables note delivery. Unavailable selections fail activation.
+    /// A sparse selection preserves native numbering. Note events for unselected
+    /// ports are ignored, and all-port releases cover only selected inputs.
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor>;
 }
 
 /// Audio-thread surface. `Send` so it can be moved to the audio thread once,

@@ -4,70 +4,65 @@ use std::path::Path;
 use std::sync::Arc;
 
 use plugin_host::{
-    AudioBuffers, AudioConfig, BufferLayout, ClassInfo, Event, EventSink, NoteEvent, Plugin,
+    AudioBuffers, AudioConfig, BufferLayout, Event, EventSink, Module, NoteEvent, Plugin,
     ProcessStatus, SubPluginMain, SubPluginProcessor, TimeContext,
 };
 
 use crate::host::CliHost;
 use crate::wav::Audio;
 
-/// Pick the class to instantiate: an explicit id, otherwise the module's first.
-///
-/// The id is whatever the format calls one — a VST3 class id in hex, a CLAP
-/// reverse-DNS name — so the same argument works for both and this never has to
-/// ask which format it is looking at.
-pub fn choose_class(path: &Path, wanted: Option<&str>) -> Result<ClassInfo, String> {
-    let classes = plugin_host::scan_module(path).map_err(|e| e.to_string())?;
-    match wanted.filter(|t| !t.is_empty()) {
-        Some(text) => classes
-            .into_iter()
-            .find(|c| c.id == text)
-            .ok_or_else(|| format!("no plugin with id {text} in {}", path.display())),
-        None => classes
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("{} exports no plugin", path.display())),
-    }
+pub fn create(module: &Module, wanted: Option<&str>, host: Arc<CliHost>) -> Result<Plugin, String> {
+    let wanted = wanted.filter(|id| !id.is_empty());
+    module.create(wanted, host).map_err(|error| {
+        // A listed plugin can itself fail to instantiate. Only replace the
+        // native error when the requested class is actually absent.
+        match wanted {
+            Some(id) if !module.classes().iter().any(|c| c.identity.plugin_id == id) => {
+                format!("no plugin with id {id} in {}", module.path().display())
+            }
+            None if module.classes().is_empty() => {
+                format!("{} exports no plugin", module.path().display())
+            }
+            _ => error.to_string(),
+        }
+    })
 }
 
-/// Load `path`, choosing `wanted` or its first plugin, and say which it was.
-///
-/// The pair is what nearly every command here needs, and putting it in one
-/// place is what keeps the CLI from knowing which format it just loaded.
-pub fn load(
+pub fn instantiate(
     path: &Path,
     wanted: Option<&str>,
-    host: Arc<dyn plugin_host::HostContext>,
-) -> Result<(ClassInfo, Plugin), String> {
-    let class = choose_class(path, wanted)?;
-    let mut plugin = Plugin::load(path, Some(&class.id), host).map_err(|e| e.to_string())?;
+    host: Arc<CliHost>,
+) -> Result<Plugin, String> {
+    let module = Module::open(path).map_err(|e| e.to_string())?;
+    create(&module, wanted, host)
+}
+
+pub fn load(path: &Path, wanted: Option<&str>) -> Result<Plugin, String> {
+    let mut plugin = instantiate(path, wanted, Arc::new(CliHost::new()))?;
     prefer_stereo(&mut plugin)?;
-    Ok((class, plugin))
+    Ok(plugin)
 }
 
 pub fn prefer_stereo(plugin: &mut Plugin) -> Result<(), String> {
+    plugin.tick_and_refresh().map_err(|e| e.to_string())?;
     let layout = plugin.io_layout();
     let input = layout.main_input_channels();
-    let output = layout.outputs.first().map_or(0, |bus| bus.channels);
+    let output = layout.main_output_channels();
     if input == 1 || output == 1 {
         let _ = plugin.request_main_bus_channels(
             if input == 1 { 2 } else { input },
             if output == 1 { 2 } else { output },
         );
+        plugin.refresh_metadata().map_err(|e| e.to_string())?;
     }
-    plugin.refresh_metadata().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Main-bus widths, as a harness has to activate with them: `(in, out)`.
-///
-/// The plugin's declared shape before negotiation, which is the only thing a
-/// caller can ask for — and, for CLAP, the only thing there is (there is no
-/// negotiation at all).
+/// The harness wires bus zero even when the plugin declares only auxiliaries.
 pub fn bus_widths(plugin: &Plugin) -> (u32, u32) {
-    let layout = SubPluginMain::io_layout(plugin);
+    let layout = plugin.io_layout();
     (
-        u32::from(layout.main_input_channels()),
+        layout.inputs.first().map_or(0, |b| u32::from(b.channels)),
         layout.outputs.first().map_or(0, |b| u32::from(b.channels)),
     )
 }
@@ -111,11 +106,8 @@ pub fn render_with_state(
     block_size: u32,
     events: &[(usize, Event)],
 ) -> Result<RenderOutcome, String> {
-    let class = choose_class(path, class_cid)?;
-
     let host = Arc::new(CliHost::new());
-    let mut plugin =
-        Plugin::load(path, Some(&class.id), host.clone()).map_err(|e| e.to_string())?;
+    let mut plugin = instantiate(path, class_cid, host.clone())?;
     if let Some(state) = state {
         // Before activate, as a DAW does: the wrapper loads its sub-plugin at
         // activate, and it has to know which one by then.
@@ -123,10 +115,9 @@ pub fn render_with_state(
     }
     prefer_stereo(&mut plugin)?;
 
-    let layout = SubPluginMain::io_layout(&plugin);
+    let (plugin_in, plugin_out) = bus_widths(&plugin);
     // An instrument reports no input bus; feeding it one would fail bus setup.
-    let input_channels = u32::from(layout.main_input_channels()).min(input.channels);
-    let plugin_out = layout.outputs.first().map_or(0, |b| u32::from(b.channels));
+    let input_channels = plugin_in.min(input.channels);
     let output_channels = if plugin_out == 0 {
         2
     } else {
@@ -162,7 +153,7 @@ pub fn render_with_state(
     let mut blocks = 0usize;
 
     while position < input.frames {
-        if plugin.refresh_metadata().map_err(|e| e.to_string())?
+        if plugin.tick_and_refresh().map_err(|e| e.to_string())?
             == plugin_host::MetadataUpdate::NeedsDeactivation
         {
             processor.deactivate();

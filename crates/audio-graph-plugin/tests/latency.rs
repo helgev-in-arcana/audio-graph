@@ -131,9 +131,7 @@ fn the_daw_is_told_what_the_graph_costs() {
         "only the plugins the audio goes through may move the track"
     );
 
-    // A plugin that changes its mind: lookahead switched on after the project
-    // is already open. It announces that itself, and the tick is what goes and
-    // looks — no activation anywhere in this, which is the whole difficulty.
+    // An inactive CLAP plugin can only be queried at its next activation.
     wrapper.deactivate();
     {
         let mut state = wrapper.shared().main();
@@ -148,10 +146,11 @@ fn the_daw_is_told_what_the_graph_costs() {
             .expect("the fixture announces it");
     }
     wrapper.tick();
+    assert_eq!(wrapper.shared().latency(), LATENCY);
     assert_eq!(
-        wrapper.shared().latency(),
-        LATENCY * 2,
-        "a sub-plugin that says its latency moved has to be answered by the          tick: read again, recompiled around, and left as the number the DAW          will be told"
+        wrapper.activate(WrapperKind::Effect, &layout, &LIVE),
+        Some(LATENCY * 2),
+        "the new latency must reach the DAW before the first block"
     );
 
     wrapper.deactivate();

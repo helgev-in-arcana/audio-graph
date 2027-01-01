@@ -8,10 +8,10 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::schedule::ScheduleView;
+use crate::schedule::{ScheduleView, clamp_resolution, rows_for};
 use plugin_host::{
-    AudioBuffers, AudioConfig, ClassInfo, Event, EventSink, MainThread, ParamEvent, ParamId,
-    ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
+    AudioBuffers, AudioConfig, BlockEvents, ClassInfo, Event, EventSink, MainThread, ParamEvent,
+    ParamId, ParamInfo, ParamInterpolation, Plugin, ProcessStatus, Processor, SubPluginMain,
     SubPluginProcessor, Target, TimeContext,
 };
 
@@ -19,8 +19,6 @@ use crate::InstanceEventSink;
 use crate::context::{InstanceContext, InstanceId, SubHostContext};
 use crate::instances::{InstanceIo, ParamTarget};
 use crate::slots::{ResolvedTarget, SlotTable, TargetPriority};
-
-pub use plugin_host::PluginRef as SubPluginRef;
 
 /// Main-thread manager for loaded sub-plugin instances and their parameter slot bindings.
 ///
@@ -61,7 +59,7 @@ pub struct SubHostConfig {
     pub target_priority: TargetPriority,
 }
 
-/// A loaded sub-plugin instance and its reference metadata.
+/// A child and the lifetime of its assignment to this instance slot.
 ///
 /// Teardown order — editor before instance, instance before module — lives
 /// inside `plugin_host::Plugin`, which owns all three, so dropping this struct
@@ -69,7 +67,62 @@ pub struct SubHostConfig {
 struct Loaded {
     source: InstanceId,
     plugin: Plugin,
-    reference: SubPluginRef,
+}
+
+impl Loaded {
+    /// Two sources, one shape: the slot table is the DAW's automation lanes,
+    /// and the lanes past it are whatever else the caller drives directly. The
+    /// merge in `SubHostProcessor::process` does not care which is which.
+    fn targets_for(
+        &self,
+        slots: &SlotTable,
+        priority: TargetPriority,
+        direct: &[ParamTarget],
+    ) -> Result<Vec<ScheduledParam>, String> {
+        // Only the slots bound against *this* instance. Handing every
+        // instance the whole table would make one slot drive the same
+        // parameter on every copy.
+        let instance = self.source.index;
+        let mut targets = slots.active_targets(instance);
+        let bound = targets.len();
+        let params = self.plugin.params();
+        for (lane, target) in direct.iter().enumerate() {
+            if target.instance != instance {
+                continue;
+            }
+            let Some(info) = params.iter().find(|p| p.id.0 == target.param) else {
+                // The parameter went away with a plugin update. The socket
+                // stays in the graph, the same way an unresolved binding
+                // stays in the slot table.
+                continue;
+            };
+            targets.push((
+                slots.count() + lane,
+                ResolvedTarget {
+                    instance: target.instance,
+                    id: info.id,
+                },
+            ));
+        }
+        if priority == TargetPriority::PreferSlots {
+            targets.rotate_left(bound);
+        }
+        let mut resolved: Vec<ScheduledParam> = Vec::new();
+        for (lane, target) in targets {
+            if let Some(previous) = resolved.iter_mut().find(|p| p.id == target.id) {
+                if priority == TargetPriority::RejectConflicts {
+                    return Err(format!(
+                        "multiple lanes target parameter {} on instance {instance}",
+                        target.id.0
+                    ));
+                }
+                previous.lane = lane;
+            } else {
+                resolved.push(ScheduledParam::new(lane, target.id));
+            }
+        }
+        Ok(resolved)
+    }
 }
 
 /// Holds the previous occupant until the caller accepts the new one's configuration.
@@ -98,8 +151,11 @@ impl Replacement {
         }
         host.instances[index] = self.previous;
         host.latencies[index] = self.latency;
-        host.slots.unresolve(self.installed.index);
-        host.resolve_instance_slots(index);
+        if host.instances[index].is_some() {
+            host.resolve_instance_slots(index);
+        } else {
+            host.slots.unresolve(self.installed.index);
+        }
         Ok(())
     }
 }
@@ -217,10 +273,6 @@ impl SubHost {
         self.latencies.get(instance).copied().unwrap_or(0)
     }
 
-    pub fn reference(&self, instance: usize) -> Option<&SubPluginRef> {
-        self.at(instance).map(|loaded| &loaded.reference)
-    }
-
     pub fn source(&self, instance: usize) -> Option<InstanceId> {
         self.at(instance).map(|loaded| loaded.source)
     }
@@ -240,10 +292,7 @@ impl SubHost {
     /// For a harness that wants a plugin to open with a particular patch
     /// already in it; a DAW does this through the normal state path instead.
     pub fn load_sub_state(&mut self, instance: usize, blob: &[u8]) -> Result<(), String> {
-        let loaded = self.at_mut(instance).ok_or("no sub-plugin loaded")?;
-        Self::apply_state(&mut loaded.plugin, blob)?;
-        self.resolve_instance_slots(instance);
-        Ok(())
+        self.prepare_instance(instance, |plugin| Self::apply_state(plugin, blob))
     }
 
     fn apply_state(plugin: &mut dyn SubPluginMain, blob: &[u8]) -> Result<(), String> {
@@ -251,8 +300,7 @@ impl SubHost {
         // A plugin may finish taking the blob on a main-thread callback, and
         // until it runs it still reports its old values. Same rule as in
         // `save_instance_state`.
-        plugin.tick();
-        plugin.refresh_metadata().map_err(|e| e.to_string())?;
+        plugin.tick_and_refresh().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -275,7 +323,7 @@ impl SubHost {
     /// loaded, which draws as a node with no sockets rather than as an error.
     pub fn io_layout(&self, instance: usize) -> plugin_host::IoLayout {
         self.at(instance)
-            .map(|l| SubPluginMain::io_layout(&l.plugin))
+            .map(|l| SubPluginMain::io_layout(&l.plugin).clone())
             .unwrap_or_default()
     }
 
@@ -284,7 +332,7 @@ impl SubHost {
     /// Reused rather than always-increasing, so that dropping one sub-plugin
     /// and adding another does not walk off the end of `max_instances`.
     pub fn free_instance(&self) -> Option<usize> {
-        (0..self.config.max_instances).find(|&i| self.reference(i).is_none())
+        (0..self.config.max_instances).find(|&i| !self.is_loaded(i))
     }
 
     pub fn params(&self, instance: usize) -> &[ParamInfo] {
@@ -343,22 +391,16 @@ impl SubHost {
             parent: Arc::clone(&self.context),
         });
         let mut plugin = Plugin::load(path, class_id, context).map_err(|e| e.to_string())?;
-        plugin.refresh_metadata().map_err(|e| e.to_string())?;
+        plugin.tick_and_refresh().map_err(|e| e.to_string())?;
         if let Some(bytes) = state {
             Self::apply_state(&mut plugin, bytes)?;
         }
         let prepared = prepare(&mut plugin)?;
-        let reference = plugin.reference();
 
         // Only after the new one is known good, so a failed load leaves the
         // user with what they had rather than with nothing.
-        let previous = self.instances[instance].replace(MainThread::new(Loaded {
-            source,
-            plugin,
-            reference,
-        }));
+        let previous = self.instances[instance].replace(MainThread::new(Loaded { source, plugin }));
         let latency = std::mem::take(&mut self.latencies[instance]);
-        self.slots.unresolve(source.index);
         self.resolve_instance_slots(instance);
         Ok((
             Replacement {
@@ -384,18 +426,11 @@ impl SubHost {
 
     /// Releases native resources and clears their resolved parameter targets.
     pub fn unload(&mut self, instance: usize) {
-        self.detach(instance);
-    }
-
-    fn detach(&mut self, instance: usize) {
-        // Dropping the entry tears down editor, instance and module in that
-        // order — see the note on `Loaded`.
-        if let Some(slot) = self.instances.get_mut(instance) {
-            *slot = None;
-        }
-        if let Some(latency) = self.latencies.get_mut(instance) {
-            *latency = 0;
-        }
+        let Some(slot) = self.instances.get_mut(instance) else {
+            return;
+        };
+        *slot = None;
+        self.latencies[instance] = 0;
         // Bindings stay; only this instance's resolutions go. The other
         // instances are still loaded and still being driven.
         self.slots.unresolve(instance as u32);
@@ -465,25 +500,21 @@ impl SubHost {
         }
     }
 
-    /// Refresh each instance's descriptors and parameter bindings before rebuilding processors.
-    pub fn refresh_metadata(&mut self) -> Result<plugin_host::MetadataUpdate, String> {
+    /// Deliver every child's callbacks before a failing descriptor read can interrupt the pass.
+    pub fn tick_and_refresh(&mut self) -> Result<plugin_host::MetadataUpdate, String> {
         use plugin_host::MetadataUpdate;
+        self.tick_editors();
         let mut result = MetadataUpdate::Unchanged;
-        for (instance, loaded) in self.instances.iter_mut().enumerate() {
-            let Some(loaded) = loaded.as_mut() else {
+        for instance in 0..self.instances.len() {
+            let Some(loaded) = self.at_mut(instance) else {
                 continue;
             };
-            let loaded = loaded.get_mut();
             let update = loaded
                 .plugin
                 .refresh_metadata()
                 .map_err(|e| e.to_string())?;
             if update == MetadataUpdate::Refreshed {
-                self.slots.resolve_against(
-                    instance as u32,
-                    &loaded.reference.id,
-                    loaded.plugin.params(),
-                );
+                self.resolve_instance_slots(instance);
             }
             result = result.max(update);
         }
@@ -507,13 +538,13 @@ impl SubHost {
     }
 
     fn resolve_instance_slots(&mut self, instance: usize) {
-        let Some(loaded) = self.instances.get(instance).and_then(Option::as_ref) else {
+        let Some(loaded) = &self.instances[instance] else {
             return;
         };
         let loaded = loaded.get();
         self.slots.resolve_against(
-            instance as u32,
-            &loaded.reference.id,
+            loaded.source.index,
+            &loaded.plugin.class().identity,
             loaded.plugin.params(),
         );
     }
@@ -525,70 +556,42 @@ impl SubHost {
         slot: usize,
         param_id: ParamId,
     ) -> Result<(), String> {
-        let loaded = self.at(instance).ok_or("no sub-plugin loaded")?;
-        let param = SubPluginMain::params(&loaded.plugin)
+        let loaded = self
+            .instances
+            .get(instance)
+            .and_then(Option::as_ref)
+            .ok_or("no sub-plugin loaded")?
+            .get();
+        let param = loaded
+            .plugin
+            .params()
             .iter()
             .find(|p| p.id == param_id)
             .ok_or_else(|| format!("no parameter {}", param_id.0))?;
-        let plugin_id = loaded.reference.id.clone();
-        let param = param.clone();
-        self.slots.bind(slot, instance as u32, &plugin_id, &param);
+        self.slots.bind(
+            slot,
+            loaded.source.index,
+            &loaded.plugin.class().identity,
+            param,
+        );
         Ok(())
     }
 
-    /// Resolves all parameter targets for a given instance into
-    /// `(lane_index, ResolvedTarget)` pairs.
+    /// The finest parameter resolution the processors of the next
+    /// [`activate`][Self::activate] will be driven at.
     ///
-    /// Two sources, one shape: the slot table is the DAW's automation lanes,
-    /// and the lanes past it are whatever else the caller drives directly. The
-    /// merge in `SubHostProcessor::process` does not care which is which.
-    fn targets_for(
-        &self,
-        instance: usize,
-        direct: &[ParamTarget],
-    ) -> Result<Vec<(usize, ResolvedTarget)>, String> {
-        // Only the slots bound against *this* instance. Handing every
-        // instance the whole table would make one slot drive the same
-        // parameter on every copy.
-        let mut targets = self.slots.active_targets(instance as u32);
-        let slots = targets.len();
-        let params = self.params(instance);
-        for (lane, target) in direct.iter().enumerate() {
-            if target.instance as usize != instance {
-                continue;
-            }
-            let Some(info) = params.iter().find(|p| p.id.0 == target.param) else {
-                // The parameter went away with a plugin update. The socket
-                // stays in the graph, the same way an unresolved binding
-                // stays in the slot table.
-                continue;
-            };
-            targets.push((
-                self.slots.count() + lane,
-                ResolvedTarget {
-                    instance: target.instance,
-                    id: info.id,
-                },
-            ));
-        }
-        if self.config.target_priority == TargetPriority::PreferSlots {
-            targets.rotate_left(slots);
-        }
-        let mut resolved: Vec<(usize, ResolvedTarget)> = Vec::new();
-        for candidate in targets {
-            if let Some(previous) = resolved.iter_mut().find(|(_, t)| t.id == candidate.1.id) {
-                if self.config.target_priority == TargetPriority::RejectConflicts {
-                    return Err(format!(
-                        "multiple lanes target parameter {} on instance {instance}",
-                        candidate.1.id.0
-                    ));
-                }
-                *previous = candidate;
-            } else {
-                resolved.push(candidate);
-            }
-        }
-        Ok(resolved)
+    /// What sizes their event buffers: a moving parameter is one point per
+    /// row, so a resolution of one sample needs thirty-two times the room of
+    /// one of thirty-two. Sized for what is asked rather than for the finest
+    /// on offer, because that is tens of megabytes an instance for a setting
+    /// most patches never choose. A processor handed a finer schedule than
+    /// this refuses the call.
+    pub fn set_resolution(&mut self, resolution: u32) {
+        self.resolution = clamp_resolution(resolution);
+    }
+
+    pub fn resolution(&self) -> u32 {
+        self.resolution
     }
 
     /// Activates all loaded sub-plugins for audio processing.
@@ -602,26 +605,6 @@ impl SubHost {
     /// because whether a sidechain is switched on depends on whether anything
     /// was wired to it. An instance `io` does not mention is activated with
     /// `config` as it stands.
-    /// The finest parameter resolution the processors of the next
-    /// [`activate`][Self::activate] will be driven at.
-    ///
-    /// What sizes their event buffers: a moving parameter is one point per
-    /// row, so a resolution of one sample needs thirty-two times the room of
-    /// one of thirty-two. Sized for what is asked rather than for the finest
-    /// on offer, because that is tens of megabytes an instance for a setting
-    /// most patches never choose. A processor handed a finer schedule than
-    /// this refuses the call.
-    pub fn set_resolution(&mut self, resolution: u32) {
-        self.resolution = resolution.clamp(
-            crate::schedule::MIN_RESOLUTION,
-            *crate::schedule::RESOLUTION_CHOICES.last().unwrap(),
-        );
-    }
-
-    pub fn resolution(&self) -> u32 {
-        self.resolution
-    }
-
     pub fn activate(
         &mut self,
         config: AudioConfig,
@@ -657,7 +640,7 @@ impl SubHost {
         // `process` is not allowed to grow it, and per instance because every
         // lane times every row would be room for parameters nothing is bound
         // to.
-        let rows = config.max_block_size.div_ceil(self.resolution).max(1) as usize + 1;
+        let rows = rows_for(config.max_block_size, self.resolution) + 1;
         let capacity = |targets: usize| {
             targets
                 .checked_mul(rows)
@@ -668,20 +651,15 @@ impl SubHost {
                 .ok_or("event capacity overflow")
         };
 
-        let mut processors: Vec<Option<SubHostProcessor>> = Vec::new();
-        for instance in 0..self.instances.len() {
-            if self.at(instance).is_none() {
+        let mut processors = Vec::with_capacity(self.instances.len());
+        for (instance, loaded) in self.instances.iter_mut().enumerate() {
+            let Some(loaded) = loaded else {
                 processors.push(None);
                 continue;
-            }
-            // Before the plugin is borrowed for activation, because this
-            // reads both the slot table and the plugin's parameter list.
-            let targets = self.targets_for(instance, direct)?;
-            let capacity = capacity(targets.len())?;
-            let Some(loaded) = self.at_mut(instance) else {
-                unreachable!("checked just above")
             };
-            // Apply per-instance bus configuration overrides if specified.
+            let loaded = loaded.get_mut();
+            let targets = loaded.targets_for(&self.slots, self.config.target_priority, direct)?;
+            let capacity = capacity(targets.len())?;
             let config = AudioConfig {
                 max_input_events: capacity as u32,
                 ..match io.iter().find(|e| e.instance as usize == instance) {
@@ -689,38 +667,31 @@ impl SubHost {
                     None => config,
                 }
             };
-            match loaded.plugin.activate(config) {
-                Ok(processor) => {
-                    let latency = loaded.plugin.latency_samples();
-                    let note_end_ports = loaded.plugin.note_end_ports();
-                    let interpolation = loaded.plugin.capabilities().param_interpolation;
-                    let source = loaded.source;
-                    self.latencies[instance] = latency;
-                    processors.push(Some(SubHostProcessor {
-                        source,
-                        config,
-                        lanes: self.config.lanes,
-                        processor,
-                        note_end_ports,
-                        last_sent: vec![f64::NAN; targets.len()],
-                        targets,
-                        interpolation,
-                        resolution: self.resolution,
-                        scratch: Vec::with_capacity(capacity),
-                    }));
-                }
-                Err(e) => {
-                    let message = e.to_string();
-                    SubHostProcessors {
-                        entries: processors,
-                        failed: false,
-                    }
-                    .deactivate();
-                    return Err(message);
-                }
-            }
+            let processor = loaded.plugin.activate(config).map_err(|e| e.to_string())?;
+            let latency = loaded.plugin.latency_samples();
+            let note_end_ports = loaded
+                .plugin
+                .io_layout()
+                .note_inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.reports_note_end())
+                .filter_map(|(i, _)| i16::try_from(i).ok())
+                .collect();
+            let interpolation = loaded.plugin.capabilities().param_interpolation;
+            self.latencies[instance] = latency;
+            processors.push(Some(SubHostProcessor {
+                source: loaded.source,
+                config,
+                lanes: self.config.lanes,
+                processor,
+                note_end_ports,
+                targets,
+                interpolation,
+                resolution: self.resolution,
+                scratch: Vec::with_capacity(capacity),
+            }));
         }
-
         Ok(SubHostProcessors {
             entries: processors,
             failed: false,
@@ -750,6 +721,36 @@ impl SubHost {
 /// is generous.
 const INCOMING_EVENT_CAPACITY: usize = 1024;
 
+struct ScheduledParam {
+    lane: usize,
+    id: ParamId,
+    last_sent: f64,
+}
+
+impl ScheduledParam {
+    fn new(lane: usize, id: ParamId) -> Self {
+        // NaN forces delivery of the initial value, including zero.
+        Self {
+            lane,
+            id,
+            last_sent: f64::NAN,
+        }
+    }
+
+    fn send(&mut self, scratch: &mut Vec<Event>, sample_offset: u32, value: f64) -> bool {
+        self.last_sent = value;
+        push(
+            scratch,
+            Event::Param(ParamEvent::SetNormalized {
+                id: self.id,
+                target: Target::Global,
+                value,
+                sample_offset,
+            }),
+        )
+    }
+}
+
 /// Audio-thread processor for a single sub-plugin instance.
 pub struct SubHostProcessor {
     source: InstanceId,
@@ -759,10 +760,7 @@ pub struct SubHostProcessor {
     processor: Processor,
     /// Parameter targets and their schedule lane indices, captured at
     /// activate so the audio thread never walks the slot table.
-    targets: Vec<(usize, ResolvedTarget)>,
-    /// Cached normalized values previously sent to sub-plugin parameters to deduplicate events.
-    /// Initialized to `f64::NAN` so the initial values are always dispatched.
-    last_sent: Vec<f64>,
+    targets: Vec<ScheduledParam>,
     /// What the format makes of the samples between two points, which
     /// decides whether a held value needs a point of its own. Captured at
     /// activate, with the targets.
@@ -804,24 +802,32 @@ impl SubHostProcessor {
         context: &TimeContext,
         out_events: &mut EventSink,
     ) -> ProcessStatus {
-        if chunk.end.checked_sub(chunk.start) != Some(buffers.frame_count())
-            || chunk.end > slots.frames()
-            || slots.frames() > self.config.max_block_size
-            || slots.lanes() != self.lanes
-            || slots.resolution() < self.resolution
-            || !events.is_sorted_by_key(Event::sample_offset)
-            || events.iter().any(|e| e.sample_offset() >= slots.frames())
-        {
+        let Some(events) = BlockEvents::new(events, slots.frames()).filter(|_| {
+            chunk.end.checked_sub(chunk.start) == Some(buffers.frame_count())
+                && chunk.end <= slots.frames()
+                && slots.frames() <= self.config.max_block_size
+                && slots.lanes() == self.lanes
+                && slots.resolution() >= self.resolution
+        }) else {
             buffers.clear_output();
-            self.last_sent.fill(f64::NAN);
+            self.forget_values();
             return ProcessStatus::Error;
-        }
+        };
         self.scratch.clear();
         let mut complete = true;
-        // Everything before the chunk was sent on an earlier call;
-        // everything after it belongs to a later one.
-        let events = slice(events, &chunk);
-        let mut next_note = 0;
+        // At equal offsets automation precedes incoming events, including
+        // the final point of a linear ramp.
+        let mut incoming = events.in_range(chunk.clone()).iter().peekable();
+        let mut append_before = |scratch: &mut Vec<Event>, boundary: u32| {
+            let mut complete = true;
+            while let Some(event) = incoming.next_if(|e| e.sample_offset() < boundary) {
+                complete &= push(
+                    scratch,
+                    event.at_offset(event.sample_offset() - chunk.start),
+                );
+            }
+            complete
+        };
 
         // The rows starting inside this chunk; the rest are another call's
         // business. Worked out rather than filtered for, because at a fine
@@ -843,21 +849,9 @@ impl SubHostProcessor {
             .then(|| slots.end_row())
             .flatten();
         for index in first..end {
-            let offset = slots.offset(index) - chunk.start;
-
-            // Anything the DAW sent that lands before this boundary goes
-            // first, so the stream stays sorted.
-            while next_note < events.len()
-                && events[next_note].sample_offset() - chunk.start < offset
-            {
-                let event = events[next_note];
-                complete &= push(
-                    &mut self.scratch,
-                    event.at_offset(event.sample_offset() - chunk.start),
-                );
-                next_note += 1;
-            }
-
+            let boundary = slots.offset(index);
+            complete &= append_before(&mut self.scratch, boundary);
+            let offset = boundary - chunk.start;
             let values = slots.row(index);
             // What comes after this row within this same call: the next row,
             // or for the block's last row, the block's end. See the anchor
@@ -871,7 +865,8 @@ impl SubHostProcessor {
             } else {
                 None
             };
-            for (target_index, &(slot, target)) in self.targets.iter().enumerate() {
+            for target in &mut self.targets {
+                let slot = target.lane;
                 let Some(&normalized) = values.get(slot) else {
                     continue;
                 };
@@ -889,22 +884,10 @@ impl SubHostProcessor {
                 let moves_next = next
                     .and_then(|row| row.get(slot))
                     .is_some_and(|&after| after != normalized);
-                if self.last_sent[target_index] == normalized && !moves_next {
+                if target.last_sent == normalized && !moves_next {
                     continue;
                 }
-                self.last_sent[target_index] = normalized;
-                // Normalized, as the lane holds it: the backend maps it the
-                // way the format does, so a slot drives the plugin exactly as
-                // the DAW's own automation of that parameter would.
-                complete &= push(
-                    &mut self.scratch,
-                    Event::Param(ParamEvent::SetNormalized {
-                        id: target.id,
-                        target: Target::Global,
-                        value: normalized,
-                        sample_offset: offset,
-                    }),
-                );
+                complete &= target.send(&mut self.scratch, offset, normalized);
             }
         }
 
@@ -919,42 +902,22 @@ impl SubHostProcessor {
             let from = slots.offset(last);
             let at = slots.frames() - 1;
             let fraction = f64::from(at - from) / f64::from(slots.frames() - from);
-            while next_note < events.len() && events[next_note].sample_offset() < at {
-                let event = events[next_note];
-                complete &= push(
-                    &mut self.scratch,
-                    event.at_offset(event.sample_offset() - chunk.start),
-                );
-                next_note += 1;
-            }
+            complete &= append_before(&mut self.scratch, at);
             let values = slots.row(last);
-            for (target_index, &(slot, target)) in self.targets.iter().enumerate() {
+            for target in &mut self.targets {
+                let slot = target.lane;
                 let (Some(&held), Some(&going)) = (values.get(slot), end_values.get(slot)) else {
                     continue;
                 };
                 let value = held + (going - held) * fraction;
-                if going == held || value == self.last_sent[target_index] {
+                if going == held || value == target.last_sent {
                     continue;
                 }
-                self.last_sent[target_index] = value;
-                complete &= push(
-                    &mut self.scratch,
-                    Event::Param(ParamEvent::SetNormalized {
-                        id: target.id,
-                        target: Target::Global,
-                        value,
-                        sample_offset: at - chunk.start,
-                    }),
-                );
+                complete &= target.send(&mut self.scratch, at - chunk.start, value);
             }
         }
 
-        for &event in &events[next_note..] {
-            complete &= push(
-                &mut self.scratch,
-                event.at_offset(event.sample_offset() - chunk.start),
-            );
-        }
+        complete &= append_before(&mut self.scratch, chunk.end);
 
         let status = if complete {
             let context = chunk_context(*context, chunk.start, self.config.sample_rate);
@@ -965,7 +928,7 @@ impl SubHostProcessor {
             ProcessStatus::Error
         };
         if status == ProcessStatus::Error {
-            self.last_sent.fill(f64::NAN);
+            self.forget_values();
         }
         status
     }
@@ -974,7 +937,13 @@ impl SubHostProcessor {
         self.processor.reset();
         // After a reset the sub-plugin's idea of its parameters is no longer
         // something we can assume, so force a resend.
-        self.last_sent.iter_mut().for_each(|v| *v = f64::NAN);
+        self.forget_values();
+    }
+
+    fn forget_values(&mut self) {
+        for target in &mut self.targets {
+            target.last_sent = f64::NAN;
+        }
     }
 }
 
@@ -1100,18 +1069,6 @@ impl crate::instances::AudioInstances for BoundInstances<'_> {
         self.processors.failed |= status == ProcessStatus::Error;
         self.out_events.collect(processor.source, chunk.offset);
     }
-}
-
-/// Returns the slice of events falling within the sample offset range of
-/// `chunk`.
-///
-/// The stream is sorted, so this is a range rather than a filter — which is
-/// what makes it free of allocation, and free of any per-event work at all on
-/// the blocks where every event falls in the first chunk.
-fn slice<'a>(events: &'a [Event], chunk: &Range<u32>) -> &'a [Event] {
-    let start = events.partition_point(|e| e.sample_offset() < chunk.start);
-    let end = events.partition_point(|e| e.sample_offset() < chunk.end);
-    &events[start..end.max(start)]
 }
 
 fn chunk_context(mut context: TimeContext, offset: u32, sample_rate: f64) -> TimeContext {
@@ -1282,7 +1239,6 @@ mod tests {
                         note_end_ports: Vec::new(),
                         processor: Processor::new(Echo),
                         targets: Vec::new(),
-                        last_sent: vec![f64::NAN; LANES],
                         interpolation: ParamInterpolation::Hold,
                         resolution: 1,
                         scratch: Vec::with_capacity(8),
@@ -1343,8 +1299,10 @@ mod tests {
             lanes: LANES,
             note_end_ports: Vec::new(),
             processor: Processor::new(Recorder { seen: seen.clone() }),
-            targets,
-            last_sent: vec![f64::NAN; LANES],
+            targets: targets
+                .into_iter()
+                .map(|(lane, target)| ScheduledParam::new(lane, target.id))
+                .collect(),
             interpolation: ParamInterpolation::Hold,
             resolution: 1,
             scratch: Vec::with_capacity(4096),
@@ -1793,6 +1751,36 @@ mod tests {
         );
     }
 
+    /// Incoming events at a row boundary or the last ramp sample follow the scheduled parameter.
+    #[test]
+    fn automation_precedes_simultaneous_notes() {
+        let target = ResolvedTarget {
+            instance: 0,
+            id: ParamId(3),
+        };
+        let (mut processor, seen) = harness(vec![(0, target)]);
+        processor.interpolation = ParamInterpolation::Linear;
+        let mut schedule = SlotSchedule::new(LANES, 8, 4).unwrap();
+        schedule.begin(8).unwrap();
+        schedule.row_mut(1)[0] = 0.5;
+        schedule.end_row_mut()[0] = 1.0;
+        let notes = [0, 4, 7].map(|sample_offset| {
+            Event::Note(NoteEvent::Midi {
+                port: 0,
+                data: [0xc0, 1, 0],
+                sample_offset,
+            })
+        });
+        run_scheduled(&mut processor, &schedule, &notes);
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 6);
+        for ([param, incoming], note) in events.as_chunks::<2>().0.iter().zip(notes) {
+            assert!(matches!(param, Event::Param(_)));
+            assert_eq!(param.sample_offset(), note.sample_offset());
+            assert_eq!(*incoming, note);
+        }
+    }
+
     #[test]
     fn the_merged_stream_stays_sorted_by_offset() {
         let target = ResolvedTarget {
@@ -1845,7 +1833,15 @@ mod tests {
             default: 0.0,
             flags: ParamFlags::AUTOMATABLE,
         };
-        table.bind(5, 0, "CID", &param);
+        table.bind(
+            5,
+            0,
+            &plugin_host::PluginIdentity {
+                format: plugin_host::Format::Clap,
+                plugin_id: "CID".into(),
+            },
+            &param,
+        );
         let targets = table.active_targets(0);
         assert_eq!(
             targets,

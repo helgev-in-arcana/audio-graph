@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use plugin_host::PluginRef;
+use plugin_host::PluginIdentity;
 
 use crate::catalogue;
 
-/// Where a saved [`PluginRef`] may be found, most likely first, without
+/// Where a saved [`PluginIdentity`] may be found, most likely first, without
 /// loading anything.
 ///
 /// The id is the authority and the path only a hint, so a project that moved
@@ -24,17 +24,24 @@ use crate::catalogue;
 /// that takes, which is also what checks the hint: a file at the hint's path
 /// that no longer exports the id fails to load and the next candidate is
 /// tried.
-pub fn reference_candidates(reference: &PluginRef, known: &[catalogue::Module]) -> Vec<PathBuf> {
+pub fn reference_candidates(
+    identity: &PluginIdentity,
+    path_hint: &Path,
+    known: &[catalogue::Module],
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if reference.path_hint.exists() {
-        out.push(reference.path_hint.clone());
+    if path_hint.exists() {
+        out.push(path_hint.to_path_buf());
     }
     let mut listed: Vec<(bool, &PathBuf)> = known
         .iter()
         .filter(|module| {
-            module.format == reference.format
+            module.format == identity.format
                 && module.error.is_none()
-                && module.classes.iter().any(|class| class.id == reference.id)
+                && module
+                    .classes
+                    .iter()
+                    .any(|class| class.id == identity.plugin_id)
                 && module.path.exists()
         })
         .map(|module| {

@@ -14,17 +14,11 @@ impl Children {
     pub fn insert(&mut self, node: NodeId, source: InstanceId) {
         self.instances.insert(node, source);
     }
-    pub fn list(&self) -> Vec<(NodeId, InstanceId)> {
-        self.instances
-            .iter()
-            .map(|(&node, &source)| (node, source))
-            .collect()
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, InstanceId)> + '_ {
+        self.instances.iter().map(|(&node, &source)| (node, source))
     }
     pub fn source(&self, node: NodeId) -> Option<InstanceId> {
         self.instances.get(&node).copied()
-    }
-    pub fn free_index(&self, host: &SubHost) -> Option<usize> {
-        (0..host.config().max_instances).find(|&i| !host.is_loaded(i))
     }
     pub fn remove(&mut self, node: NodeId, host: &mut SubHost) {
         if let Some(source) = self.instances.remove(&node) {
@@ -75,7 +69,7 @@ impl Children {
         refresh(plugin)?;
         let mut layout = plugin.io_layout();
         let input = layout.main_input_channels();
-        let output = layout.outputs.first().map_or(0, |bus| bus.channels);
+        let output = layout.main_output_channels();
         if input == 1 || output == 1 {
             let _ = plugin.request_main_bus_channels(
                 if input == 1 { 2 } else { input },
@@ -84,15 +78,19 @@ impl Children {
             refresh(plugin)?;
             layout = plugin.io_layout();
         }
-        Ok((layout, plugin.latency_samples()))
+        Ok((layout.clone(), plugin.latency_samples()))
     }
     pub fn restore(
         record: &PluginRecord,
         known: &[plugin_scan::catalogue::Module],
         mut load: impl FnMut(&Path, &str, Option<&[u8]>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let reference = record.reference.native();
-        let paths = plugin_scan::reference_candidates(&reference, known);
+        let reference = record.reference.identity();
+        let paths = plugin_scan::reference_candidates(
+            &reference,
+            Path::new(&record.reference.path_hint),
+            known,
+        );
         let state = record
             .state
             .as_deref()
@@ -103,7 +101,7 @@ impl Children {
             if plugin_host::Format::from_path(&path) != Some(reference.format) {
                 continue;
             }
-            match load(&path, &reference.id, state.as_deref()) {
+            match load(&path, &reference.plugin_id, state.as_deref()) {
                 Ok(()) => return Ok(()),
                 Err(problem) => error = problem,
             }

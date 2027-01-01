@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 
 use plugin_host_api::HostError;
 
+#[cfg(target_os = "windows")]
+const ENTRY_POINTS: (&str, &str) = ("InitDll", "ExitDll");
+#[cfg(target_os = "macos")]
+const ENTRY_POINTS: (&str, &str) = ("bundleEntry", "bundleExit");
+#[cfg(all(unix, not(target_os = "macos")))]
+const ENTRY_POINTS: (&str, &str) = ("ModuleEntry", "ModuleExit");
+
 /// An opened shared library, plus the VST3 entry/exit contract.
 ///
 /// The exit function must run *after* every COM pointer into the module has
@@ -22,39 +29,10 @@ pub struct Library {
 }
 
 impl Library {
-    /// Load the binary for `path`, which may be a bundle directory or a plain
-    /// shared library, and run the VST3 module entry point.
-    pub fn open(path: &Path) -> Result<Library, HostError> {
-        let binary_path = resolve_binary(path)?;
-        let mut lib = Library {
-            library: plugin_module::Library::open(&binary_path)?,
-            entered: false,
-        };
-        lib.enter()?;
-        Ok(lib)
-    }
-
-    /// Look up an exported symbol. Returns `None` if it is absent, which is a
-    /// normal outcome — the entry points are all optional in practice.
-    pub(crate) fn lookup(&self, name: &str) -> Option<*mut std::ffi::c_void> {
-        self.library.symbol(name)
-    }
-
-    fn enter(&mut self) -> Result<(), HostError> {
-        // Naming differs per platform, and plugins built from older SDKs may
-        // omit the entry point entirely, in which case there is nothing to do.
-        #[cfg(target_os = "windows")]
-        let names = ["InitDll"];
-        #[cfg(target_os = "macos")]
-        let names = ["bundleEntry"];
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let names = ["ModuleEntry"];
-
-        for name in names {
-            let Some(sym) = self.lookup(name) else {
-                continue;
-            };
-
+    pub fn open_binary(binary: &Path) -> Result<Library, HostError> {
+        let library = plugin_module::Library::open(binary)?;
+        let (name, _) = ENTRY_POINTS;
+        let entered = if let Some(sym) = library.symbol(name) {
             let ok = unsafe {
                 #[cfg(target_os = "windows")]
                 {
@@ -63,55 +41,45 @@ impl Library {
                 }
                 #[cfg(unix)]
                 {
-                    // Both `bundleEntry` and `ModuleEntry` take the platform
-                    // handle for the module. The SDK passes a `CFBundleRef` on
-                    // macOS; plugins use it only to locate their own resources
-                    // and tolerate null, which is what a dlopen-based loader
-                    // can offer.
+                    // The dlopen loader does not supply a platform bundle handle.
                     let f: extern "C" fn(*mut std::ffi::c_void) -> bool = std::mem::transmute(sym);
                     f(std::ptr::null_mut())
                 }
             };
-
             if !ok {
                 return Err(HostError::ModuleLoad(format!(
                     "{name} returned false for {}",
-                    self.library.path().display()
+                    binary.display()
                 )));
             }
-            self.entered = true;
-            return Ok(());
-        }
+            true
+        } else {
+            false
+        };
+        Ok(Library { library, entered })
+    }
 
-        Ok(())
+    /// Look up an exported symbol. Returns `None` if it is absent, which is a
+    /// normal outcome — the entry points are all optional in practice.
+    pub(crate) fn lookup(&self, name: &str) -> Option<*mut std::ffi::c_void> {
+        self.library.symbol(name)
     }
 }
 
 impl Drop for Library {
     fn drop(&mut self) {
-        if self.entered {
-            #[cfg(target_os = "windows")]
-            let names = ["ExitDll"];
-            #[cfg(target_os = "macos")]
-            let names = ["bundleExit"];
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let names = ["ModuleExit"];
-
-            for name in names {
-                if let Some(sym) = self.lookup(name) {
-                    unsafe {
-                        let f: extern "system" fn() -> bool = std::mem::transmute(sym);
-                        f();
-                    }
-                    break;
-                }
+        let (_, exit) = ENTRY_POINTS;
+        if self.entered
+            && let Some(sym) = self.lookup(exit)
+        {
+            unsafe {
+                let f: extern "system" fn() -> bool = std::mem::transmute(sym);
+                f();
             }
         }
     }
 }
 
-/// Subdirectory of `Contents/` for the architecture we were built for, and the
-/// extension the binary inside it carries.
 const fn platform_dir() -> (&'static str, &'static str) {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {

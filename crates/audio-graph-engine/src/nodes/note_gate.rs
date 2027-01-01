@@ -75,22 +75,7 @@ impl Node for NoteGate {
 
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(if self.invert { "shut at" } else { "open at" });
-            changed |= ui
-                .add(egui::DragValue::new(&mut self.threshold).speed(0.01))
-                .changed();
-            if ui
-                .selectable_label(self.invert, "invert")
-                .on_hover_text("pass while the control is below the threshold")
-                .clicked()
-            {
-                self.invert = !self.invert;
-                changed = true;
-            }
-        });
-        changed
+        super::widgets::gate_controls(ui, &mut self.threshold, &mut self.invert)
     }
 }
 

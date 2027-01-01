@@ -124,8 +124,8 @@ fn the_native_exports_match_the_frozen_manifest() {
             let class = classes
                 .iter()
                 .find(|class| match format {
-                    Format::Clap => class.id == id,
-                    Format::Vst3 => class.id.replace('-', "").to_lowercase() == id,
+                    Format::Clap => class.identity.plugin_id == id,
+                    Format::Vst3 => class.identity.plugin_id.replace('-', "").to_lowercase() == id,
                 })
                 .unwrap_or_else(|| panic!("missing {format} class {id}"));
             assert_eq!(
@@ -133,7 +133,8 @@ fn the_native_exports_match_the_frozen_manifest() {
                 contract["instrument"].as_bool().unwrap()
             );
             let native_buses = (format == Format::Clap).then(|| clap_buses(&path, id));
-            let plugin = Plugin::load(&path, Some(&class.id), Arc::new(Host)).unwrap();
+            let plugin =
+                Plugin::load(&path, Some(&class.identity.plugin_id), Arc::new(Host)).unwrap();
             let params = plugin.params();
             let visible: Vec<_> = params
                 .iter()
@@ -194,7 +195,7 @@ fn the_native_exports_match_the_frozen_manifest() {
             }
             assert_eq!(json!(inputs), contract["inputs"], "{format} {id} inputs");
             assert_eq!(json!(outputs), contract["outputs"], "{format} {id} outputs");
-            assert!(layout.accepts_notes);
+            assert!(layout.accepts_notes());
             assert!(!layout.emits_notes);
         }
     }

@@ -5,16 +5,9 @@ use crate::compile::{AudioCx, CompileError, ParamCx};
 use crate::engine::{AudioEvalContext, AudioIo, AudioSamples, TremoloClock};
 use crate::ir::{AudioKernel, AudioOp, KernelState, ResetReason, TremoloSpec};
 #[cfg(feature = "ui")]
-use crate::nodes::widgets::NodeUi;
+use crate::nodes::widgets::{DEFAULT_FADE_MS, NodeUi, fade_controls};
 use crate::nodes::{Node, TremoloKeys};
 use crate::port::{Port, PortKey, PortType};
-
-/// How long the gain takes to cross between cut and sounding, in
-/// milliseconds: an Audio Gate's fade, for an Audio Gate's reason. At 120 bpm
-/// a 32nd note is 62.5 ms, so a 5 ms slide leaves most of a step at full
-/// level.
-#[cfg(feature = "ui")]
-const FADE_MS: f64 = 5.0;
 
 /// Cuts audio into steps while a key switch says so: what cutting a
 /// recording up by hand would give, for release-cut playing, without the
@@ -142,18 +135,12 @@ crate::nodes::persistence::impl_codec!(
     |node: &AudioTremolo| {
         super::persistence::audio_channels(node.channels)?;
         node.keys.validate()?;
-        super::persistence::bounded("fade in (ms)", node.fade_in_ms, super::persistence::FADE_MS)?;
-        super::persistence::bounded(
-            "fade out (ms)",
-            node.fade_out_ms,
-            super::persistence::FADE_MS,
-        )
+        super::persistence::fade_times(node.fade_in_ms, node.fade_out_ms)
     },
-    |node: &mut AudioTremolo| {
-        use super::persistence::{FADE_MS, clamp};
-        node.fade_in_ms = clamp(node.fade_in_ms, FADE_MS);
-        node.fade_out_ms = clamp(node.fade_out_ms, FADE_MS);
-    }
+    |node: &mut AudioTremolo| super::persistence::clamp_fade_times(
+        &mut node.fade_in_ms,
+        &mut node.fade_out_ms
+    )
 );
 
 impl AudioTremolo {
@@ -220,20 +207,12 @@ impl Node for AudioTremolo {
     #[cfg(feature = "ui")]
     fn controls(&mut self, ui: &mut egui::Ui, _cx: &mut NodeUi<'_>) -> bool {
         let mut changed = self.keys.controls(ui);
-        for (label, value) in [
-            ("fade in (ms)", &mut self.fade_in_ms),
-            ("fade out (ms)", &mut self.fade_out_ms),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                changed |= ui
-                    .add(
-                        super::widgets::bounded_drag(value, super::persistence::FADE_MS).speed(0.1),
-                    )
-                    .on_hover_text("zero cuts hard, which clicks on anything loud")
-                    .changed();
-            });
-        }
+        changed |= fade_controls(
+            ui,
+            &mut self.fade_in_ms,
+            &mut self.fade_out_ms,
+            "zero cuts hard, which clicks on anything loud",
+        );
         changed
     }
 }
@@ -246,8 +225,8 @@ impl AudioTremolo {
             AudioTremolo {
                 channels: 2,
                 keys: TremoloKeys::defaults(),
-                fade_in_ms: FADE_MS,
-                fade_out_ms: FADE_MS,
+                fade_in_ms: DEFAULT_FADE_MS,
+                fade_out_ms: DEFAULT_FADE_MS,
             },
         )]
     }

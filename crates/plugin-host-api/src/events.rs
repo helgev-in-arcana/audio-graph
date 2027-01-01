@@ -385,6 +385,22 @@ impl NoteEvent {
         }
     }
 
+    /// A wire into a child can address a different port from the source.
+    pub fn with_port(mut self, destination: i16) -> Self {
+        match &mut self {
+            NoteEvent::NoteOn { port, .. }
+            | NoteEvent::NoteOff { port, .. }
+            | NoteEvent::NoteEnd { port, .. }
+            | NoteEvent::Expression { port, .. }
+            | NoteEvent::PolyPressure { port, .. }
+            | NoteEvent::Cc { port, .. }
+            | NoteEvent::PitchBend { port, .. }
+            | NoteEvent::ChannelPressure { port, .. }
+            | NoteEvent::Midi { port, .. } => *port = destination,
+        }
+        self
+    }
+
     /// The MIDI channel this event is on, if it is on one.
     pub fn channel(&self) -> Option<i16> {
         match *self {
@@ -471,6 +487,33 @@ impl Event {
     }
 }
 
+/// An ordered, in-range slice borrowed for one block. Equal timestamps keep
+/// their input order, including edits at the same sample as a note.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockEvents<'a>(&'a [Event]);
+
+impl<'a> BlockEvents<'a> {
+    pub fn new(events: &'a [Event], frames: u32) -> Option<Self> {
+        if events.last().is_some_and(|e| e.sample_offset() >= frames) {
+            return None;
+        }
+        events
+            .is_sorted_by_key(Event::sample_offset)
+            .then_some(Self(events))
+    }
+
+    pub fn as_slice(self) -> &'a [Event] {
+        self.0
+    }
+
+    /// Offsets stay relative to the original block until the caller merges its automation.
+    pub fn in_range(self, chunk: std::ops::Range<u32>) -> &'a [Event] {
+        let start = self.0.partition_point(|e| e.sample_offset() < chunk.start);
+        let end = self.0.partition_point(|e| e.sample_offset() < chunk.end);
+        &self.0[start..end.max(start)]
+    }
+}
+
 /// Collects events emitted *by* the sub-plugin during `process`.
 ///
 /// Capacity is fixed at construction. The caller clears it at the start of
@@ -546,6 +589,25 @@ impl EventSink {
 #[cfg(test)]
 mod sink_tests {
     use super::*;
+
+    /// Block boundaries are exclusive and simultaneous events stay together in a chunk.
+    #[test]
+    fn checked_events_preserve_whole_groups() {
+        let at = |sample_offset| {
+            Event::Param(ParamEvent::GestureBegin {
+                id: ParamId(1),
+                sample_offset,
+            })
+        };
+        let events = [at(0), at(2), at(2), at(3)];
+        let block = BlockEvents::new(&events, 4).unwrap();
+        assert_eq!(block.in_range(2..3), &events[1..3]);
+        assert_eq!(block.in_range(0..2), &events[..1]);
+        assert!(BlockEvents::new(&events, 3).is_none());
+        assert!(BlockEvents::new(&[at(2), at(1)], 4).is_none());
+        assert!(BlockEvents::new(&[], 0).is_some());
+        assert!(BlockEvents::new(&[at(0)], 0).is_none());
+    }
 
     /// Capacity and overflow survive cloning and repeated appends until the caller clears.
     #[test]

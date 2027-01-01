@@ -25,7 +25,7 @@ pub(crate) use notes::NoteCx;
 
 use crate::DelayLineId;
 use crate::graph::{Graph, NodeId};
-use crate::ir::{MAX_NOTE_BUFS, NoteOp, Op, Program, RingOwner, Rings, Stage};
+use crate::ir::{MAX_NOTE_BUFS, Op, Program, RingOwner, Rings, Stage};
 use crate::port::PortType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,11 +113,10 @@ impl std::error::Error for CompileError {}
 /// Compiles a [`Graph`] into an execution [`Program`] for a host with `slot_count` automation slots.
 pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileError> {
     let slot_count = env.slot_count;
-    let resolved = ResolvedGraph::new(graph, env)?;
-    let graph = &resolved;
+    let mut resolved = ResolvedGraph::new(graph, env)?;
+    let graph = &mut resolved;
     let mut order: Vec<NodeId> = Vec::new();
     let mut mark = vec![Mark::New; graph.nodes.len()];
-    let index: Vec<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
 
     // Only what feeds an output matters: a node the user has dropped on the
     // canvas but not wired up yet must cost the audio thread nothing.
@@ -125,20 +124,23 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     // Every sink is a root. `DelayWrite` is one even though nothing reads it —
     // that is exactly what makes a delay line a graph cut rather than an edge.
     // So is anything the user has marked always-on.
-    let sinks: Vec<NodeId> = graph
+    let sinks = graph
         .nodes
         .iter()
         .filter(|n| n.always_on || n.kind.is_sink())
-        .map(|n| n.id)
-        .collect();
+        .map(|n| n.id);
 
     // Delay lines, numbered in the order their endpoints appear. Done before the
     // walk so that a `DelayRead` compiled early already knows its line index.
     let lines = collect_lines(graph)?;
 
-    for &root in &sinks {
-        visit(graph, &index, root, &mut mark, &mut order)?;
+    for root in sinks {
+        visit(graph, root, &mut mark, &mut order)?;
     }
+
+    // A dead branch never consumes its source. Counting its links as
+    // readers would pin buffers and activate otherwise unused plugin buses.
+    graph.links.retain(|link| order.contains(&link.to));
 
     // Where the graph has to be cut, and what each piece runs at. All three
     // passes below cut their ops the same way, so that a stage is one
@@ -147,29 +149,23 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
 
     // Notes first: both halves below need to be able to name a note buffer,
     // and which buffer leaves which socket is pure topology.
-    let mut notes = notes::compile_notes(graph, &order, &plan)?;
+    let mut notes = notes::compile_notes(graph, &plan)?;
 
     let mut cx = ParamCx::new(graph, &lines, slot_count, &notes);
-    for stage in 0..plan.stages.len() {
-        for (index, &id) in order.iter().enumerate() {
-            if plan.of[index] != stage {
-                continue;
-            }
-            let node = graph.node(id).expect("ordering only contains real nodes");
-            cx.begin(id);
+    for stage in &plan {
+        for node in &stage.nodes {
+            cx.begin(node.id);
             node.kind.compile(&mut cx)?;
         }
         cx.close_stage();
     }
-    let param = cx.finish();
+    let mut param = cx.finish();
 
     // The gates and generators booked their lanes during the pass above.
-    notes::resolve_lanes(&mut notes, plan.stages.len(), &param.audio_lanes);
+    notes::resolve_lanes(&mut notes, &param.audio_lanes)?;
 
-    let mut param = param;
     let audio = audio::compile_audio(
         graph,
-        &order,
         &plan,
         &lines,
         &param.audio_lanes,
@@ -184,26 +180,18 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
     // Dropped when all three of a stage's lists are empty, which is most of
     // them, most of the time.
     let program_stages: Vec<Stage> = plan
-        .stages
         .iter()
         .enumerate()
-        .map(|(index, &chunking)| Stage {
+        .map(|(index, stage)| Stage {
             params: param.spans[index],
             notes: notes.spans[index],
             audio: audio.spans[index],
             outputs: param.output_spans[index],
             note_bufs: notes.ops[notes.spans[index].range()]
                 .iter()
-                .map(|op| match *op {
-                    NoteOp::Input { out, .. }
-                    | NoteOp::Emit { out, .. }
-                    | NoteOp::Filter { out, .. }
-                    | NoteOp::Merge { out, .. }
-                    | NoteOp::Custom { out, .. }
-                    | NoteOp::Tremolo { out, .. } => 1u16 << (out as usize % MAX_NOTE_BUFS),
-                })
+                .map(|op| 1u16 << (usize::from(op.output()) % MAX_NOTE_BUFS))
                 .fold(0, |mask, bit| mask | bit),
-            chunking,
+            chunking: stage.chunking,
         })
         .filter(|stage| {
             !(stage.params.is_empty() && stage.notes.is_empty() && stage.audio.is_empty())
@@ -219,7 +207,7 @@ pub fn compile(graph: &Graph, env: CompileEnv<'_>) -> Result<Program, CompileErr
         custom_audio: audio.custom_audio,
         note_ops: notes.ops,
         custom_notes: notes.custom_notes,
-        note_bufs: notes.bufs,
+        note_bufs: notes.streams.len() as u16,
         note_streams: notes.streams,
         param_targets: param.param_targets,
         audio_lane_base: (slot_count + crate::ir::MAX_GRAPH_PARAMS) as u16,
@@ -317,12 +305,11 @@ enum Mark {
 /// finishes: a node is appended only once everything it reads is already in.
 fn visit(
     graph: &ResolvedGraph,
-    index: &[NodeId],
     id: NodeId,
     mark: &mut [Mark],
     order: &mut Vec<NodeId>,
 ) -> Result<(), CompileError> {
-    let Some(pos) = index.iter().position(|&n| n == id) else {
+    let Some(pos) = graph.nodes.iter().position(|n| n.id == id) else {
         return Ok(());
     };
     match mark[pos] {
@@ -333,10 +320,10 @@ fn visit(
     mark[pos] = Mark::Open;
 
     let node = &graph.nodes[pos];
-    for port in 0..node.kind.input_ports().len() {
+    for port in 0..node.inputs.len() {
         let port = u8::try_from(port).expect("resolved port count");
         if let Some((from, _)) = graph.source_of(id, port) {
-            visit(graph, index, from, mark, order)?;
+            visit(graph, from, mark, order)?;
         }
     }
 

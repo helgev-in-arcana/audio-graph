@@ -24,7 +24,7 @@ pub struct TremoloRow {
 /// each cuts, and how much of a step sounds.
 ///
 /// Shared so the two can be set alike and cut alike. Both run the same clock
-/// over the same keys; see [`TremoloSpec`].
+/// over the same keys.
 ///
 /// The grid starts at the moment a key is struck, not on the host's bar
 /// lines. That makes the phase something the player sets by where the key

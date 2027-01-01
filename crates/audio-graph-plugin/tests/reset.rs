@@ -197,88 +197,80 @@ fn a_reset_gives_the_daw_back_the_notes_the_graph_was_holding() {
 fn output_overflow_resets_the_native_plugin_and_the_note_ledger() {
     let _thread = plugin_host::init_thread().unwrap();
     for command in [5.0, 11.0] {
-        let mut wrapper = Wrapper::default();
-        wrapper
-            .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
-            .unwrap();
-        wrapper
-            .shared()
-            .load(&harness::fixture_as_clap(&format!(
-                "event-failure-reset-{command}"
-            )))
-            .unwrap();
-        wrapper.shared().adopt_default_patch();
-        wrapper
-            .shared()
-            .edit_graph_data(|graph| {
-                let (plugin, note_port) = graph
-                    .nodes
-                    .iter()
-                    .find_map(|node| {
-                        if let NodeKind::Plugin(plugin) = &node.kind {
-                            Some((node.id, plugin.ports.input_count()))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-                let input = graph.add(NodeKind::NoteIn, [0.0, 200.0]);
-                support::connect(graph, input, 0, plugin, note_port);
-            })
-            .unwrap();
-        wrapper.shared().publish_graph();
-        let mut daw = Daw::playing();
-        daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
+        check_processing_failure(&format!("event-failure-reset-{command}"), |wrapper, _| {
+            wrapper
+                .shared()
+                .main()
+                .host
+                .set_sub_param(0, plugin_host::ParamId(5), command)
+                .unwrap();
+        });
+    }
+}
+
+/// A MIDI-only child must not hold a note indefinitely when its release only names the voice ID.
+#[test]
+fn a_wildcard_note_off_resets_a_midi_only_child() {
+    let _thread = plugin_host::init_thread().unwrap();
+    check_processing_failure("wildcard-release.midi-only", |_, daw| {
+        daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOff {
             timing: 0,
             voice_id: VoiceID::ID(42),
-            channel: Channel::Number(0),
-            key: Key::Number(60),
-            velocity: 1.0,
+            channel: Channel::Wildcard,
+            key: Key::Wildcard,
+            velocity: 0.0,
         });
-        let mut held = Block::silent(FRAMES);
-        held.process(&mut wrapper, &mut daw);
-        assert!(held.peak() > 0.0);
-        assert!(daw.outgoing.is_empty());
+    });
+}
+
+fn check_processing_failure(name: &str, trigger: impl FnOnce(&Wrapper, &mut Daw)) {
+    let mut wrapper = playing_with_notes(name);
+    let mut daw = Daw::playing();
+    daw.incoming.push(nice_plug::prelude::NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: VoiceID::ID(42),
+        channel: Channel::Number(0),
+        key: Key::Number(60),
+        velocity: 1.0,
+    });
+    let mut held = Block::silent(FRAMES);
+    held.process(&mut wrapper, &mut daw);
+    assert!(held.peak() > 0.0);
+    assert!(daw.outgoing.is_empty());
+    trigger(&wrapper, &mut daw);
+    Block::silent(FRAMES).process(&mut wrapper, &mut daw);
+    assert!(daw.outgoing.iter().any(|event| matches!(
+        event,
+        nice_plug::prelude::NoteEvent::VoiceTerminated {
+            voice_id: VoiceID::ID(42),
+            ..
+        }
+    )));
+    let mut after = Block::silent(FRAMES);
+    after.process(&mut wrapper, &mut daw);
+    assert_eq!(after.peak(), 0.0, "the native voice must stop too");
+    assert!(
         wrapper
             .shared()
-            .main()
-            .host
-            .set_sub_param(0, plugin_host::ParamId(5), command)
-            .unwrap();
-        Block::silent(FRAMES).process(&mut wrapper, &mut daw);
-        assert!(daw.outgoing.iter().any(|event| matches!(
-            event,
-            nice_plug::prelude::NoteEvent::VoiceTerminated {
-                voice_id: VoiceID::ID(42),
-                ..
-            }
-        )));
-        let mut after = Block::silent(FRAMES);
-        after.process(&mut wrapper, &mut daw);
-        assert_eq!(after.peak(), 0.0, "the native voice must stop too");
-        assert!(
-            wrapper
-                .shared()
-                .error_message(audio_graph_plugin::ErrorSource::Processing)
-                .is_none()
-        );
-        wrapper.tick();
-        assert!(
-            wrapper
-                .shared()
-                .error_message(audio_graph_plugin::ErrorSource::Processing)
-                .is_some()
-        );
+            .error_message(audio_graph_plugin::ErrorSource::Processing)
+            .is_none()
+    );
+    wrapper.tick();
+    assert!(
         wrapper
-            .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
-            .unwrap();
-        assert!(
-            wrapper
-                .shared()
-                .error_message(audio_graph_plugin::ErrorSource::Processing)
-                .is_none()
-        );
-    }
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::Processing)
+            .is_some()
+    );
+    wrapper
+        .activate(WrapperKind::Effect, &fx_layout(), &LIVE)
+        .unwrap();
+    assert!(
+        wrapper
+            .shared()
+            .error_message(audio_graph_plugin::ErrorSource::Processing)
+            .is_none()
+    );
 }
 
 /// A running wrapper with the fixture wired in to out and notes wired to it.

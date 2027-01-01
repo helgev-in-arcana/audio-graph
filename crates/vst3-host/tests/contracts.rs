@@ -15,6 +15,36 @@ fn fixture() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Only successfully initialized objects receive terminate, even when their peer fails.
+#[test]
+fn termination_pairs_with_successful_initialization() {
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let fail =
+        unsafe { observer.get::<unsafe extern "C" fn(bool)>(b"audit_vst_fail_init") }.unwrap();
+    let count =
+        unsafe { observer.get::<unsafe extern "C" fn(bool) -> u32>(b"audit_vst_terminations") }
+            .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let create = || Vst3Plugin::create(&module, cid, Arc::new(Host));
+    let counts = || unsafe { (count(false), count(true)) };
+    let (component, controller) = counts();
+
+    unsafe { fail(false) };
+    assert!(create().is_err());
+    assert_eq!(counts(), (component, controller));
+
+    unsafe { fail(true) };
+    assert!(create().is_err());
+    assert_eq!(counts(), (component + 1, controller));
+
+    drop(create().unwrap());
+    assert_eq!(counts(), (component + 2, controller + 1));
+}
+
 /// GUI edits, automation and native output converge in plain units without overriding newer edits.
 #[test]
 fn parameter_values_cross_both_native_threads() {
@@ -80,13 +110,24 @@ fn parameter_values_cross_both_native_threads() {
         })
     };
     let mut sink = EventSink::with_capacity(8);
+    let initial = plugin.snapshot().get(ParamId(0));
     assert_eq!(run(&mut processor, &[event(2.5)], &mut sink), 0.25);
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert_eq!(plugin.snapshot().get(ParamId(0)), initial);
     plugin.tick();
     assert_eq!(plugin.snapshot().get(ParamId(0)), Some(2.5));
     assert!(context.0.lock().unwrap().is_empty());
     unsafe {
         edit(0.75);
     }
+    assert_eq!(
+        plugin.refresh_metadata().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert!(context.0.lock().unwrap().is_empty());
     plugin.tick();
     assert_eq!(*context.0.lock().unwrap(), [7.5]);
     assert_eq!(run(&mut processor, &[], &mut sink), 0.75);
@@ -160,6 +201,207 @@ fn input_overflow_preserves_pending_main_edits() {
         ProcessStatus::Continue
     );
     assert_eq!(output, [0.5; 8]);
+}
+
+/// A stereo effect can still read its declared stereo bus when the caller wires no input.
+#[test]
+fn inactive_inputs_supply_silence_across_block_sizes() {
+    use plugin_host_api::{
+        AudioBuffers, BufferLayout, EventSink, ProcessStatus, SubPluginProcessor, TimeContext,
+    };
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let module = Module::open(fixture_path()).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin
+        .activate(AudioConfig {
+            input_channels: 0,
+            max_block_size: 64,
+            ..AudioConfig::default()
+        })
+        .unwrap();
+    let mut sink = EventSink::with_capacity(8);
+    for frames in [64, 1, 23] {
+        let mut output = vec![9.0; 2 * frames as usize];
+        let mut buffers = AudioBuffers::new(&[], &mut output, 0, 2, frames, BufferLayout::Planar);
+        assert_eq!(
+            processor.process(&mut buffers, &[], &TimeContext::default(), &mut sink),
+            ProcessStatus::Continue
+        );
+        assert!(output.iter().all(|&sample| sample == 0.0));
+    }
+}
+
+/// Negotiated audio and note layouts include inactive buses, while activation follows routing.
+#[test]
+fn negotiation_keeps_the_inactive_suffix() {
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    for fixed in [false, true] {
+        unsafe { next(fixed, 0b01) };
+        let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+        let config = AudioConfig {
+            aux_inputs: AuxBuses::new(&[1]),
+            ..AudioConfig::default()
+        };
+        plugin.activate(config).unwrap().deactivate();
+        let [first, second] = plugin.io_layout().note_inputs.as_slice() else {
+            panic!("both native event inputs must be visible");
+        };
+        assert_eq!((first.channels, first.routable), (Some(16), true));
+        assert_eq!((second.channels, second.routable), (Some(4), true));
+        plugin.request_main_bus_channels(2, 2).unwrap();
+        plugin.activate(config).unwrap().deactivate();
+    }
+}
+
+/// Native input numbers survive sparse activation, and reassignment changes only the CC destinations.
+#[test]
+fn note_inputs_route_independently_of_controller_assignments() {
+    use plugin_host_api::*;
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let swap =
+        unsafe { observer.get::<unsafe extern "C" fn()>(b"audit_vst_swap_assignments") }.unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    let config = AudioConfig {
+        aux_inputs: AuxBuses::new(&[1]),
+        ..AudioConfig::default()
+    };
+    let play = |processor: &mut Processor| {
+        let mut output = [0.0; 4];
+        let mut buffers = AudioBuffers::new(&[0.; 6], &mut output, 3, 2, 2, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        let note = |port, velocity| {
+            Event::Note(NoteEvent::NoteOn {
+                note_id: None,
+                port,
+                channel: 2,
+                key: 60,
+                velocity,
+                sample_offset: 0,
+            })
+        };
+        let pedal = |port, value| {
+            Event::Note(NoteEvent::Cc {
+                port,
+                channel: 2,
+                cc: 64,
+                value,
+                sample_offset: 0,
+            })
+        };
+        let events = [note(0, 0.5), note(1, 1.), pedal(0, 0.25), pedal(1, 0.75)];
+        assert_eq!(
+            processor.process(
+                &mut buffers,
+                &events,
+                &TimeContext::default(),
+                &mut EventSink::with_capacity(4)
+            ),
+            ProcessStatus::Continue
+        );
+        output
+    };
+    // The fixture writes velocity by native bus on the left and CC value by parameter ID on the right.
+    unsafe { next(false, 0b11) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[0, 1]))
+        .unwrap();
+    assert_eq!(play(&mut processor), [0.5, 1., 0.25, 0.75]);
+    unsafe { swap() };
+    assert_eq!(
+        plugin.tick_and_refresh().unwrap(),
+        MetadataUpdate::Unchanged
+    );
+    assert_eq!(play(&mut processor), [0.5, 1., 0.75, 0.25]);
+    processor.deactivate();
+    drop(plugin);
+
+    unsafe { next(false, 0b10) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    assert!(matches!(
+        plugin.activate_with_note_inputs(config, Some(&[2])),
+        Err(HostError::UnsupportedBusConfig(_))
+    ));
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[1]))
+        .unwrap();
+    assert_eq!(play(&mut processor), [0., 1., 0., 0.75]);
+    processor.deactivate();
+    drop(plugin);
+
+    unsafe { next(false, 0) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let mut processor = plugin.activate_with_note_inputs(config, Some(&[])).unwrap();
+    assert_eq!(play(&mut processor), [0.; 4]);
+}
+
+/// A release without a VST3 address rejects the block before DSP and preserves queued edits.
+#[test]
+fn unrepresentable_note_off_preserves_main_edits() {
+    use plugin_host_api::*;
+    let _thread = vst3_host::init_apartment().unwrap();
+    let _lock = fixture();
+    let path = fixture_path();
+    let observer = unsafe { libloading::Library::new(&path) }.unwrap();
+    let next =
+        unsafe { observer.get::<unsafe extern "C" fn(bool, u8)>(b"audit_vst_next_aux_layout") }
+            .unwrap();
+    let module = Module::open(&path).unwrap();
+    let cid = module.audio_modules().unwrap()[0].cid;
+    unsafe { next(false, 0b10) };
+    let mut plugin = Vst3Plugin::create(&module, cid, Arc::new(Host)).unwrap();
+    let config = AudioConfig {
+        aux_inputs: AuxBuses::new(&[1]),
+        ..AudioConfig::default()
+    };
+    let mut processor = plugin
+        .activate_with_note_inputs(config, Some(&[1]))
+        .unwrap();
+    let mut run = |port, channel, key| {
+        let mut output = [9.0; 4];
+        let mut buffers = AudioBuffers::new(&[0.; 6], &mut output, 3, 2, 2, BufferLayout::Planar)
+            .with_aux_inputs(config.aux_inputs);
+        let off = Event::Note(NoteEvent::NoteOff {
+            note_id: Some(9),
+            port,
+            channel,
+            key,
+            velocity: 0.,
+            sample_offset: 0,
+        });
+        let status = processor.process(
+            &mut buffers,
+            &[off],
+            &TimeContext::default(),
+            &mut EventSink::with_capacity(4),
+        );
+        (status, output)
+    };
+    plugin.set_param(ParamId(0), 0.5).unwrap();
+    let before = plugin.save_state().unwrap();
+    for (port, channel, key) in [(-1, -1, 60), (1, 2, -1), (1, 2, 128)] {
+        assert_eq!(run(port, channel, key), (ProcessStatus::Error, [0.; 4]));
+        assert_eq!(plugin.save_state().unwrap(), before);
+    }
+    // The inactive input cannot own a voice, so its release does not block the edit.
+    assert_eq!(run(0, -1, -1), (ProcessStatus::Continue, [0., 0., 0.5, 0.]));
 }
 
 /// Refused widths and missing buses cannot yield a processor for a different configuration.

@@ -44,14 +44,16 @@ use crate::config::SLOT_COUNT;
 use crate::document::{Document, DocumentState};
 use crate::notification::{ErrorSource, Notifications, note_loss_message};
 use crate::sockets::{LiveSockets, Socket};
-use crate::state::{PluginRecord, PluginReference, SavedBinding, base64_encode};
+use crate::state::{PluginRecord, PluginReference, SavedBinding, Settings, base64_encode};
 use crate::touched::Touched;
 use audio_graph_engine::NodeId;
 use audio_graph_engine::{DEFAULT_QUANTUM, Granularity, Graph, Program, ProgramPublisher, compile};
 use audio_graph_engine::{NodeKind, PluginPorts};
 use parking_lot::Mutex;
 use plugin_host::{AudioConfig, MainThread};
-use subhost_adapter::{DEFAULT_RESOLUTION, InstanceIo, ParamTarget, SubHost, SubHostProcessors};
+use subhost_adapter::{
+    DEFAULT_RESOLUTION, InstanceIo, ParamTarget, ResolvedTarget, SubHost, SubHostProcessors,
+};
 
 use crate::params::WrapperParams;
 use crate::view::View;
@@ -112,7 +114,15 @@ pub struct MainState {
     /// activate, like the slot bindings, so a new socket only reaches audio
     /// after a restart.
     pub graph_params: Vec<ParamTarget>,
+    /// The running processors can still use the previous bindings while the canvas has a cycle.
+    bound_slots: [Option<ResolvedTarget>; SLOT_COUNT],
     rebind_required: bool,
+}
+
+impl MainState {
+    fn slot_targets(&self) -> [Option<ResolvedTarget>; SLOT_COUNT] {
+        array::from_fn(|slot| self.host.slots().resolved(slot))
+    }
 }
 
 /// The graph being edited, reachable from whichever thread the editor is on.
@@ -130,6 +140,19 @@ pub struct Patch {
 }
 
 impl Patch {
+    fn new(document: u64, content: DocumentState) -> Self {
+        let mut notifications = Notifications::default();
+        if let DocumentState::Retained { recovery, .. } = &content {
+            notifications.report(ErrorSource::State, recovery.reason());
+        }
+        Self {
+            content,
+            document,
+            compile_error: None,
+            notifications,
+        }
+    }
+
     pub fn graph(&self) -> Option<&Graph> {
         self.content.editable().map(Document::graph)
     }
@@ -306,14 +329,10 @@ impl Shared {
                 config: None,
                 instance_io: Vec::new(),
                 graph_params: Vec::new(),
+                bound_slots: [None; SLOT_COUNT],
                 rebind_required: false,
             })),
-            patch: Mutex::new(Patch {
-                content: DocumentState::Editable(Document::new()),
-                document: 0,
-                compile_error: None,
-                notifications: Notifications::default(),
-            }),
+            patch: Mutex::new(Patch::new(0, DocumentState::Editable(Document::new()))),
             patch_owner: AtomicU64::new(0),
             audio: Mutex::new(AudioState {
                 document: 0,
@@ -413,46 +432,44 @@ impl Shared {
 
     /// Rebuild what the editor draws. Main thread only, from the tick.
     ///
-    /// Everything in the snapshot comes from the sub-plugin host, which is why
-    /// the editor cannot simply read it: on X11 the editor is not on the thread
-    /// the host is bound to.
-    /// Taking both `main` and `view` with `try_` lets a busy editor keep its
-    /// previous snapshot until the next tick.
+    /// Read labels from the document even for missing children. Drop the
+    /// patch guard before accessing the main-thread host for live metadata.
     pub(crate) fn publish_view(&self) {
-        let (names, slots) = {
-            let patch = self.patch();
-            let Some(document) = patch.content.editable() else {
-                return;
-            };
-            (
-                document
-                    .children()
-                    .map(|(node, child)| (node, child.reference.display_name.clone()))
-                    .collect::<Vec<_>>(),
-                document.slots().to_vec(),
-            )
-        };
-        let Some(state) = self.try_main() else { return };
-        let Some(mut view) = self.view.try_lock() else {
+        let patch = self.patch();
+        let Some(document) = patch.content.editable() else {
             return;
         };
-        view.rebuild(&state.host, self.generation());
-        view.instances_by_node = state.children.list();
-        view.plugin_names = names;
-        view.slots = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.binding.as_ref().map(|binding| {
-                    (
-                        index,
-                        binding.param_name.clone(),
-                        state.host.slots().resolved(index).is_some(),
-                    )
+        let Some(mut view) = self.try_view() else {
+            return;
+        };
+        let generation = self.generation();
+        let document_data = (!view.is_current(generation)).then(|| {
+            let names = document
+                .children()
+                .map(|(node, child)| (node, child.reference.display_name.clone()))
+                .collect();
+            let slots = document
+                .slots()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| {
+                    Some((index, slot.binding.as_ref()?.param_name.clone(), false))
                 })
-            })
-            .collect();
-        view.free_instance = state.children.free_index(&state.host);
+                .collect::<Vec<_>>();
+            (names, slots)
+        });
+        drop(patch);
+
+        let Some(state) = self.try_main() else { return };
+        view.refresh_host(&state.host, generation);
+        if let Some((names, mut slots)) = document_data {
+            for (index, _, resolved) in &mut slots {
+                *resolved = state.host.slots().resolved(*index).is_some();
+            }
+            view.instances_by_node = state.children.iter().collect();
+            view.plugin_names = names;
+            view.slots = slots;
+        }
     }
 
     /// Hand `task` to the main thread, to run on its next tick.
@@ -544,21 +561,9 @@ impl Shared {
     }
 
     pub fn set_quantum(&self, quantum: u32) {
-        if !audio_graph_engine::QUANTUM_CHOICES.contains(&quantum) {
-            return;
+        if audio_graph_engine::QUANTUM_CHOICES.contains(&quantum) {
+            self.edit_settings(|settings| settings.sub_block = quantum);
         }
-        let mut patch = self.patch();
-        let Some(document) = patch.content.editable_mut() else {
-            return;
-        };
-        let mut settings = document.settings();
-        if settings.sub_block == quantum {
-            return;
-        }
-        settings.sub_block = quantum;
-        document.set_settings(settings);
-        self.quantum.store(quantum, Ordering::Relaxed);
-        self.params.state.edited();
     }
 
     pub fn resolution(&self) -> u32 {
@@ -566,21 +571,22 @@ impl Shared {
     }
 
     pub fn set_resolution(&self, resolution: u32) {
-        if !subhost_adapter::RESOLUTION_CHOICES.contains(&resolution) {
-            return;
+        if subhost_adapter::RESOLUTION_CHOICES.contains(&resolution) {
+            self.edit_settings(|settings| settings.param_resolution = resolution);
         }
+    }
+
+    fn edit_settings(&self, edit: impl FnOnce(&mut Settings)) {
         let mut patch = self.patch();
         let Some(document) = patch.content.editable_mut() else {
             return;
         };
         let mut settings = document.settings();
-        if settings.param_resolution == resolution {
-            return;
+        edit(&mut settings);
+        if document.set_settings(settings) {
+            self.sync_settings(document);
+            self.params.state.edited();
         }
-        settings.param_resolution = resolution;
-        document.set_settings(settings);
-        self.resolution.store(resolution, Ordering::Relaxed);
-        self.params.state.edited();
     }
 
     /// Both ways the block is cut, as the engine takes them, given the
@@ -726,7 +732,7 @@ impl Shared {
     }
 
     pub fn child_instances(&self) -> Vec<(NodeId, subhost_adapter::InstanceId)> {
-        self.main().children.list()
+        self.main().children.iter().collect()
     }
     pub fn graph(&self) -> Graph {
         self.patch().graph().cloned().unwrap_or_default()
@@ -765,14 +771,14 @@ impl Shared {
         let index = node
             .and_then(|node| main.children.source(node))
             .map(|source| source.index as usize)
-            .or_else(|| main.children.free_index(&main.host))
+            .or_else(|| main.host.free_instance())
             .ok_or("no free plugin instance")?;
         let (replacement, ports) =
             main.host
                 .replace_prepared(index, path, class_id, state, Children::prepare_ports)?;
         let reference = PluginReference::from_native(
             main.host
-                .reference(index)
+                .class(index)
                 .expect("prepared child occupies its reserved slot"),
         );
         Ok((replacement, reference, ports))
@@ -812,7 +818,7 @@ impl Shared {
     }
     fn finish_child_edit<T>(&self, result: Result<T, String>) -> Result<T, String> {
         self.configure_slots();
-        let resumed = self.resume();
+        let resumed = self.rebind();
         self.changed();
         self.store_state();
         match result {
@@ -848,9 +854,7 @@ impl Shared {
             return Ok(true);
         }
         match edit {
-            GraphEdit::AddPlugin { path, pos } => {
-                self.add_plugin(&path, pos)?;
-            }
+            GraphEdit::AddPlugin { path, pos } => return self.add_plugin(&path, pos).map(|_| true),
             GraphEdit::RemoveNode(node) => {
                 let owns_child = {
                     let patch = self.patch();
@@ -886,13 +890,17 @@ impl Shared {
             }
             GraphEdit::Publish => {}
         }
+        self.publish_edit().map(|()| true)
+    }
+
+    fn publish_edit(&self) -> Result<(), String> {
         // The edit survives even when the graph cannot currently compile.
         self.params.state.edited();
         self.configure_slots();
         let result = self.publish(false);
         self.changed();
         self.store_state();
-        result.map(|_| true)
+        result
     }
 
     /// Tell the editor its cached view of the sub-plugin is out of date.
@@ -910,7 +918,7 @@ impl Shared {
     pub(crate) fn activate(&self, config: AudioConfig) -> Result<(), String> {
         self.main().config = Some(config);
         self.programs.reset();
-        let result = self.publish(true);
+        let result = self.rebind();
         if result.is_ok() {
             self.processing_error.store(0, Ordering::Release);
             self.clear_error(self.document_generation(), ErrorSource::Processing);
@@ -925,8 +933,7 @@ impl Shared {
 
     fn compile_graph(graph: &Graph, children: &Children) -> Result<Program, String> {
         let instances: Vec<_> = children
-            .list()
-            .into_iter()
+            .iter()
             .map(|(node, source)| (node, source.index))
             .collect();
         compile(
@@ -985,6 +992,7 @@ impl Shared {
                 || state.rebind_required
                 || state.instance_io != program.instances()
                 || state.graph_params != program.param_targets()
+                || state.bound_slots != state.slot_targets()
                 || state.host.resolution() != resolution
         };
         if !rebuild {
@@ -1038,6 +1046,7 @@ impl Shared {
             let mut state = self.main();
             state.instance_io = program.instances().to_vec();
             state.graph_params = program.param_targets().to_vec();
+            state.bound_slots = state.slot_targets();
             state.rebind_required = false;
         }
         self.latency.store(program.latency(), Ordering::Relaxed);
@@ -1143,7 +1152,7 @@ impl Shared {
                     .map_err(|error| format!("could not capture state before import: {error}"))?;
                 let reference = PluginReference::from_native(
                     main.host
-                        .reference(source.index as usize)
+                        .class(source.index as usize)
                         .ok_or("plugin is unavailable")?,
                 );
                 (reference, bytes)
@@ -1210,7 +1219,7 @@ impl Shared {
             let source = main.children.source(node).ok_or("plugin is unavailable")?;
             let reference = main
                 .host
-                .reference(source.index as usize)
+                .class(source.index as usize)
                 .ok_or("plugin is unavailable")?;
             let param = main
                 .host
@@ -1218,10 +1227,7 @@ impl Shared {
                 .iter()
                 .find(|param| param.id == id)
                 .ok_or("parameter is unavailable")?;
-            (
-                PluginReference::from_native(reference).identity(),
-                param.name.clone(),
-            )
+            (reference.identity.clone(), param.name.clone())
         };
         {
             let mut patch = self.patch();
@@ -1236,27 +1242,19 @@ impl Shared {
                     param_name: name,
                 }),
             )?;
-            self.params.state.edited();
         }
-        self.configure_slots();
-        self.rebind()?;
-        self.changed();
-        self.store_state();
-        Ok(())
+        self.publish_edit()
     }
+
     pub fn clear_slot(&self, slot: usize) -> Result<(), String> {
         self.patch()
             .content
             .editable_mut()
             .ok_or("document is retained")?
             .bind_slot(slot, None)?;
-        self.params.state.edited();
-        self.configure_slots();
-        self.rebind()?;
-        self.changed();
-        self.store_state();
-        Ok(())
+        self.publish_edit()
     }
+
     pub fn rename_slot(&self, slot: usize, name: Option<String>) -> Result<(), String> {
         self.patch()
             .content
@@ -1300,13 +1298,9 @@ impl Shared {
                 name,
                 binding: binding.and_then(|(node, binding)| {
                     let source = children.source(node)?;
-                    let reference = host.reference(source.index as usize)?;
-                    if PluginReference::from_native(reference).identity() != binding.identity {
-                        return None;
-                    }
                     Some(subhost_adapter::Binding {
                         instance: source.index,
-                        plugin_id: binding.identity.plugin_id,
+                        identity: binding.identity,
                         param_id: binding.param_id,
                         param_name: binding.param_name,
                     })
@@ -1366,11 +1360,13 @@ impl Shared {
         }
     }
 
-    /// Complete descriptor changes before publishing a graph that depends on them.
-    pub fn refresh_metadata(&self) -> Result<(), String> {
+    /// A suspended child still needs GUI callbacks while the graph waits for a retry.
+    pub fn tick_children(&self) -> Result<(), String> {
         use plugin_host::MetadataUpdate;
-        if !self.main().rebind_required {
-            let update = self.main().host.refresh_metadata();
+        if self.main().rebind_required {
+            self.main().host.tick_editors();
+        } else {
+            let update = self.main().host.tick_and_refresh();
             match update {
                 Ok(MetadataUpdate::Unchanged) => return Ok(()),
                 Ok(MetadataUpdate::Refreshed) if !self.native_layout_changed() => {
@@ -1389,15 +1385,14 @@ impl Shared {
         self.configure_slots();
         self.changed();
         prepared?;
-        self.resume()
+        self.rebind()
     }
 
     fn native_layout_changed(&self) -> bool {
         let layouts: Vec<_> = {
             let main = self.main();
             main.children
-                .list()
-                .into_iter()
+                .iter()
                 .map(|(node, source)| (node, main.host.io_layout(source.index as usize)))
                 .collect()
         };
@@ -1471,8 +1466,7 @@ impl Shared {
     fn read_latencies(host: &mut SubHost, children: &Children) -> Vec<(NodeId, u32)> {
         host.reread_latencies();
         children
-            .list()
-            .into_iter()
+            .iter()
             .map(|(node, source)| (node, host.sub_latency(source.index as usize)))
             .collect()
     }
@@ -1536,12 +1530,7 @@ impl Shared {
     }
 
     pub fn unload(&self) {
-        let nodes: Vec<_> = self
-            .child_instances()
-            .iter()
-            .map(|(node, _)| *node)
-            .collect();
-        for node in nodes {
+        for (node, _) in self.child_instances() {
             self.unload_instance(node);
         }
     }
@@ -1553,12 +1542,11 @@ impl Shared {
             let MainState { host, children, .. } = &mut *main;
             children.remove(node, host);
         }
-        let _ = self.resume();
+        let _ = self.rebind();
         self.changed();
     }
 
-    /// Re-activate after something the processor caches has changed — the slot
-    /// bindings, which are read once at activate.
+    /// Rebuild the processors after changing a child or a cached slot binding.
     pub fn rebind(&self) -> Result<(), String> {
         self.publish(true)
     }
@@ -1597,18 +1585,29 @@ impl Shared {
         drop(processor);
     }
 
-    fn resume(&self) -> Result<(), String> {
-        self.publish(true)
-    }
-
     pub fn restore_error(&self) -> Option<String> {
-        match &self.patch().content {
-            DocumentState::Retained { recovery, .. } => Some(recovery.reason().to_owned()),
-            _ => None,
-        }
+        self.patch().restore_error().map(str::to_owned)
     }
 
     pub(crate) fn restore_document(&self, document: Document) {
+        self.replace_patch(|| DocumentState::Editable(document));
+    }
+
+    pub(crate) fn retain_state(&self, json: &str, error: String, receipt: u64) {
+        self.replace_patch(|| DocumentState::Retained {
+            recovery: Arc::new(crate::Recovery::graph(json.as_bytes(), error)),
+            receipt,
+        });
+    }
+
+    fn sync_settings(&self, document: &Document) {
+        let settings = document.settings();
+        self.quantum.store(settings.sub_block, Ordering::Relaxed);
+        self.resolution
+            .store(settings.param_resolution, Ordering::Relaxed);
+    }
+
+    fn replace_patch(&self, prepare: impl FnOnce() -> DocumentState) {
         self.suspend();
         // An old block must finish before the reset is armed, or it could
         // consume the request and refill delay history for the next patch.
@@ -1618,47 +1617,16 @@ impl Shared {
             let MainState { host, children, .. } = &mut *main;
             children.clear(host);
         }
-        let settings = document.settings();
-        self.quantum.store(settings.sub_block, Ordering::Relaxed);
-        self.resolution
-            .store(settings.param_resolution, Ordering::Relaxed);
+        let content = prepare();
         let mut patch = self.patch();
-        let epoch = patch
-            .document
-            .checked_add(1)
-            .expect("document epoch exhausted");
-        *patch = Patch {
-            content: DocumentState::Editable(document),
-            document: epoch,
-            compile_error: None,
-            notifications: Notifications::default(),
-        };
-        drop(patch);
-        self.changed();
-    }
-
-    pub(crate) fn retain_state(&self, json: &str, error: String, receipt: u64) {
-        self.suspend();
-        self.request_reset();
-        {
-            let mut main = self.main();
-            let MainState { host, children, .. } = &mut *main;
-            children.clear(host);
+        if let Some(document) = content.editable() {
+            self.sync_settings(document);
         }
-        let mut notifications = Notifications::default();
-        notifications.report(ErrorSource::State, &error);
-        let recovery = Arc::new(crate::Recovery::graph(json.as_bytes(), error));
-        let mut patch = self.patch();
         let epoch = patch
             .document
             .checked_add(1)
             .expect("document epoch exhausted");
-        *patch = Patch {
-            content: DocumentState::Retained { recovery, receipt },
-            document: epoch,
-            compile_error: None,
-            notifications,
-        };
+        *patch = Patch::new(epoch, content);
         drop(patch);
         self.changed();
     }
@@ -1679,28 +1647,27 @@ impl Shared {
 
     fn capture_children(&self, selected: Option<NodeId>) -> Option<ChildCapture> {
         let mut capture = ChildCapture::default();
-        let mut main = self.try_main()?;
-        let children = main.children.list();
-        for &(node, source) in &children {
+        let MainState { host, children, .. } = &mut *self.try_main()?;
+        for (node, source) in children.iter() {
             if selected.is_some_and(|id| id != node) {
                 continue;
             }
             let index = source.index as usize;
-            if main.host.source(index) != Some(source) {
+            if host.source(index) != Some(source) {
                 return None;
             }
-            match main.host.save_instance_state(index) {
+            match host.save_instance_state(index) {
                 Ok(bytes) => capture.updates.push((node, bytes)),
                 Err(error) => {
-                    let name = &main.host.reference(index)?.display_name;
+                    let name = &host.class(index)?.name;
                     capture.failures.push((node, format!("{name}: {error}")));
                 }
             }
         }
-        if children.iter().any(|&(node, source)| {
-            main.children.source(node) != Some(source)
-                || main.host.source(source.index as usize) != Some(source)
-        }) {
+        if children
+            .iter()
+            .any(|(_, source)| host.source(source.index as usize) != Some(source))
+        {
             return None;
         }
         Some(capture)
@@ -1722,7 +1689,7 @@ impl Shared {
             }
         };
         let ChildCapture { updates, failures } = self.capture_children(None)?;
-        if !snapshot.apply_snapshots(revision, updates.clone()) {
+        if !snapshot.apply_snapshots(revision, updates) {
             return None;
         }
         let result = snapshot.encode();
@@ -1731,7 +1698,12 @@ impl Shared {
             return None;
         }
         let document = patch.content.editable_mut()?;
-        document.apply_snapshots(revision, updates);
+        // The snapshot differs only in captured child states. A concurrent
+        // edit keeps the live document, while the save still reflects its
+        // starting revision. Drop the displaced copy outside the patch lock.
+        if document.revision() == revision && snapshot.revision() != revision {
+            std::mem::swap(document, &mut snapshot);
+        }
         if !failures.is_empty() {
             let errors: Vec<_> = failures.into_iter().map(|(_, message)| message).collect();
             patch
@@ -1746,6 +1718,18 @@ impl Shared {
                 None
             }
         }
+    }
+
+    /// A VST3 host can read state to initialize the controller before activation.
+    /// That read alone must not suppress the development child of a fresh instance.
+    pub(crate) fn is_initial_document(&self) -> bool {
+        let patch = self.patch();
+        patch.document == 0
+            && patch
+                .content
+                .editable()
+                .is_some_and(|document| document.revision() == 0)
+            && self.params.state.generation() == 0
     }
 
     /// A host delivery requests restoration even when its bytes equal an earlier save.
@@ -1924,7 +1908,7 @@ mod tests {
             .publish(shared.compile_program().unwrap(), 48_000.0);
         assert!(shared.begin_block(&mut engine).is_none());
         assert_eq!(engine.publication(), previous);
-        shared.resume().unwrap();
+        shared.rebind().unwrap();
         assert!(shared.begin_block(&mut engine).is_some());
         assert!(engine.publication() > previous);
     }
@@ -1968,6 +1952,24 @@ mod tests {
         shared.publish_graph();
         assert_eq!(shared.begin_block(&mut engine).unwrap().resolution, 4);
         assert_eq!(shared.main().host.resolution(), 4);
+    }
+
+    /// Only an untouched initial document may accept a development child after a host snapshot.
+    #[test]
+    fn an_initial_snapshot_is_neither_an_edit_nor_a_host_delivery() {
+        let fresh = shared();
+        fresh.store_state();
+        assert!(fresh.is_initial_document());
+        fresh.params().state.replace(fresh.params().state.current());
+        assert!(!fresh.is_initial_document());
+
+        let edited = shared();
+        edited.rename_slot(0, Some("Level".into())).unwrap();
+        assert!(!edited.is_initial_document());
+
+        let replaced = shared();
+        replaced.restore_document(Document::new());
+        assert!(!replaced.is_initial_document());
     }
 
     /// The wrapper's own last word on the state is not mistaken for the DAW's.

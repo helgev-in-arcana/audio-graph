@@ -3,23 +3,18 @@ use serde_json::{Value, json};
 
 pub fn describe(path: &str) -> Result<(Value, audio_graph_engine::PluginPorts), String> {
     use plugin_host::SubPluginMain;
-    let (class, plugin) = crate::render::load(
-        std::path::Path::new(path),
-        None,
-        std::sync::Arc::new(crate::host::CliHost::new()),
-    )
-    .map_err(|error| error.to_string())?;
+    let plugin = crate::render::load(std::path::Path::new(path), None)?;
     Ok((
-        reference(&class, path),
-        audio_graph_engine::PluginPorts::from_layout(&plugin.io_layout(), 0)?,
+        reference(plugin.class()),
+        audio_graph_engine::PluginPorts::from_layout(plugin.io_layout(), 0)?,
     ))
 }
 
-pub fn reference(class: &plugin_host::ClassInfo, path: &str) -> Value {
+pub fn reference(class: &plugin_host::ClassInfo) -> Value {
     json!({
-        "format": class.format.tag(),
-        "plugin_id": class.id,
-        "path_hint": path,
+        "format": class.identity.format.tag(),
+        "plugin_id": class.identity.plugin_id,
+        "path_hint": class.path,
         "display_name": class.name,
     })
 }
@@ -124,11 +119,10 @@ pub fn replace_graph(
         "nodes": nodes,
         "links": links,
     });
-    document["slots"] = json!(
-        (0..32)
-            .map(|_| json!({"name":null,"binding":null}))
-            .collect::<Vec<_>>()
-    );
+    document["slots"] = Value::Array(vec![
+        json!({"name": null, "binding": null});
+        crate::SUB_HOST.slot_count
+    ]);
     Ok(())
 }
 
@@ -157,6 +151,30 @@ mod tests {
     use audio_graph_engine::{AudioIn, AudioOut};
     use plugin_host::{Format, SubPluginMain};
     use std::sync::Arc;
+
+    /// Editing a nested, twice-encoded document preserves its encoding and the other opaque chunk.
+    #[test]
+    fn editing_the_controller_preserves_component_bytes() {
+        let original = r#"{"sub_block":32,"slots":[]}"#;
+        let edited = r#"{"sub_block":16,"slots":[]}"#;
+        let component = [0xff, 0, 1];
+        let controller =
+            json!({"fields": {"state": serde_json::to_string(original).unwrap()}}).to_string();
+        let mut blob = (component.len() as u32).to_le_bytes().to_vec();
+        blob.extend((controller.len() as u32).to_le_bytes());
+        blob.extend(component);
+        blob.extend(controller.bytes());
+        assert_eq!(crate::read_wrapper_state(&blob).unwrap(), original);
+        let result = crate::edit_wrapper_state(&blob, edited).unwrap();
+        let [first, second] = crate::halves(&result).unwrap();
+        assert_eq!(first, component);
+        let outer: Value = serde_json::from_slice(second).unwrap();
+        assert_eq!(
+            outer["fields"]["state"],
+            serde_json::to_string(edited).unwrap()
+        );
+        assert!(crate::halves(&result[..result.len() - 1]).is_err());
+    }
 
     fn block(plugin: &mut plugin_host::Plugin, level: f32) -> Vec<f32> {
         use plugin_host::{
@@ -192,6 +210,31 @@ mod tests {
         output
     }
 
+    /// Standalone probes must use the same hosting limits and routing policy as the wrapper.
+    #[test]
+    fn probe_configuration_matches_the_wrapper() {
+        assert_eq!(crate::SUB_HOST, audio_graph_plugin::SUB_HOST);
+    }
+
+    /// The live demo must survive the wrapper's document validation and compile for playback.
+    #[test]
+    fn the_live_patch_loads_and_compiles() {
+        use audio_graph_engine::{CompileEnv, compile};
+        use audio_graph_plugin::Document;
+
+        let mut state: Value = serde_json::from_str(&Document::new().encode().unwrap()).unwrap();
+        replace_graph(&mut state, &crate::live_patch(), &[]).unwrap();
+        let patch = Document::decode(&state.to_string()).unwrap();
+        compile(
+            patch.graph(),
+            CompileEnv {
+                slot_count: crate::SUB_HOST.slot_count,
+                instances: &[],
+            },
+        )
+        .unwrap();
+    }
+
     /// The independent diagnostic writer produces a document both native wrapper formats actually execute.
     #[test]
     fn the_reference_writer_loads_and_plays_through_both_formats() {
@@ -211,17 +254,20 @@ mod tests {
                     format.extension()
                 ),
             );
-            let class = plugin_host::scan_module(&path)
-                .unwrap()
-                .into_iter()
+            let module = plugin_host::Module::open(&path).unwrap();
+            let class = module
+                .classes()
+                .iter()
                 .find(|class| !class.is_instrument)
                 .unwrap();
-            let (_, mut wrapper) = crate::render::load(
-                &path,
-                Some(&class.id),
+            let mut wrapper = crate::render::create(
+                &module,
+                Some(&class.identity.plugin_id),
                 Arc::new(crate::host::CliHost::new()),
             )
             .unwrap();
+            drop(module);
+            crate::render::prefer_stereo(&mut wrapper).unwrap();
             block(&mut wrapper, 0.0);
             let baseline = wrapper.save_state().unwrap();
             let mut document: Value =

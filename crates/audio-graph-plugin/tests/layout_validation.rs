@@ -153,14 +153,8 @@ fn rejected_activation_returns_the_previous_processors() {
     assert_ne!(shared.child_instances(), occupants);
 }
 
-/// A failed replacement must resume the last runnable plan even during an invalid canvas edit.
-#[test]
-fn failed_replacement_during_an_existing_cycle_keeps_playing() {
-    let _thread = plugin_host::init_thread().unwrap();
-    let (mut wrapper, x) = playing_fixture("replace-invalid-edit");
-    let y = add_branch(&wrapper, x, "replace-invalid-edit-branch");
-    let shared = wrapper.shared().clone();
-    assert_eq!(render(&mut wrapper), 0.5);
+fn close_cycle(wrapper: &Wrapper, x: NodeId, y: NodeId) {
+    let shared = wrapper.shared();
     shared
         .edit_graph_data(|graph| {
             let output = graph.node(y).unwrap().kind.output_ports()[0].key;
@@ -169,6 +163,48 @@ fn failed_replacement_during_an_existing_cycle_keeps_playing() {
         })
         .unwrap();
     shared.publish_graph();
+}
+
+/// A slot edit during a cycle reaches the next playable plan without interrupting the current one.
+#[test]
+fn slot_bindings_survive_a_failed_compilation() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, x) = playing_fixture("slot-invalid-edit");
+    let y = add_branch(&wrapper, x, "slot-invalid-edit-branch");
+    let shared = wrapper.shared().clone();
+    let links = shared.graph().links;
+    close_cycle(&wrapper, x, y);
+    let generation = shared.generation();
+    assert!(
+        shared
+            .bind_slot(x, 0, plugin_host::ParamId(0))
+            .unwrap_err()
+            .contains("loops back")
+    );
+    assert_eq!(render(&mut wrapper), 0.5);
+    assert!(shared.generation() > generation);
+    assert!(saved(&wrapper).slots[0].binding.is_some());
+
+    shared.edit_graph_data(|graph| graph.links = links).unwrap();
+    shared.publish_graph();
+    assert!(shared.patch().compile_error.is_none());
+    assert!(shared.has_processors());
+    assert_eq!(
+        render(&mut wrapper),
+        0.0,
+        "slot zero drives gain after repair"
+    );
+}
+
+/// A failed replacement must resume the last runnable plan even during an invalid canvas edit.
+#[test]
+fn failed_replacement_during_an_existing_cycle_keeps_playing() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let (mut wrapper, x) = playing_fixture("replace-invalid-edit");
+    let y = add_branch(&wrapper, x, "replace-invalid-edit-branch");
+    let shared = wrapper.shared().clone();
+    assert_eq!(render(&mut wrapper), 0.5);
+    close_cycle(&wrapper, x, y);
     let previous = shared.patch().compile_error.clone().unwrap();
     let occupants = shared.child_instances();
     assert!(

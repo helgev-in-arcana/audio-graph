@@ -8,9 +8,12 @@ The window half of VST3 editor hosting: everything that happens between an
 - `EditorWindow` — owns a container window and the plugin's view together, and
   is therefore the one place the teardown order is written: the view is removed
   and released before the controller terminates.
-- `PlugFrame` — the `IPlugFrame` a plugin calls to request a resize, with the
-  Linux `IRunLoop` used for timer and descriptor callbacks. Container close
-  requests are observed by `EditorWindow` through `WindowState`.
+- `EditorWindow::open` installs its own `IPlugFrame` before attaching the view.
+  A plugin resize that changes dimensions receives `onSize` before
+  `resizeView` returns, including requests made during attachment.
+- `EditorWindow::sync_size` handles user resizing according to `canResize` and
+  `checkSizeConstraint`. On Linux it also dispatches timer and descriptor
+  callbacks registered through the frame's `IRunLoop`.
 - Naming the platform handle the way VST3 expects it.
 
 ## Not this crate's job

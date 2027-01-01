@@ -56,6 +56,16 @@ pub(crate) use impl_codec;
 
 pub(super) const FADE_MS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
 
+pub(super) fn fade_times(fade_in_ms: f64, fade_out_ms: f64) -> Result<(), String> {
+    bounded("fade in (ms)", fade_in_ms, FADE_MS)?;
+    bounded("fade out (ms)", fade_out_ms, FADE_MS)
+}
+
+pub(super) fn clamp_fade_times(fade_in_ms: &mut f64, fade_out_ms: &mut f64) {
+    *fade_in_ms = clamp(*fade_in_ms, FADE_MS);
+    *fade_out_ms = clamp(*fade_out_ms, FADE_MS);
+}
+
 pub(super) fn bounded(
     field: &str,
     value: f64,

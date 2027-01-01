@@ -37,7 +37,7 @@ const KEYS: usize = 128;
 /// An index into the entry pool, and the note id the graph hands out.
 type Idx = u16;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Entry {
     port: i16,
     channel: i16,
@@ -71,36 +71,20 @@ struct Entry {
     ever_delivered: bool,
     /// Whether the end of this note has been reported to the DAW. Once only.
     reported: bool,
-    /// Which voice of a per-voice parameter evaluation this note owns.
-    ///
-    /// Unused today and reserved deliberately: CLAP's `events.h` gives the
-    /// existence of `NOTE_END` as "when using polyphonic modulations, the host
-    /// has to allocate and release voices for its polyphonic modulator", which
-    /// is this ledger. Keeping the field means the entry is not a fixed triple
-    /// that a later voice allocator would have to break open.
-    #[allow(dead_code)]
-    voice_slot: Option<u16>,
     live: bool,
 }
 
 impl Entry {
-    const EMPTY: Entry = Entry {
-        port: 0,
-        channel: 0,
-        key: 0,
-        daw_id: None,
-        serial: 0,
-        next: None,
-        older: None,
-        newer: None,
-        voices: 0,
-        released: false,
-        fresh: false,
-        ever_delivered: false,
-        reported: false,
-        voice_slot: None,
-        live: false,
-    };
+    fn report(&self, out: &mut Vec<Ended>) {
+        if out.len() < out.capacity() {
+            out.push(Ended {
+                port: self.port,
+                channel: self.channel,
+                key: self.key,
+                daw_id: self.daw_id,
+            });
+        }
+    }
 }
 
 /// A note the graph has finished with, to be reported back to the DAW.
@@ -170,7 +154,7 @@ impl Default for NoteLedger {
 impl NoteLedger {
     pub fn new() -> NoteLedger {
         NoteLedger {
-            entries: vec![Entry::EMPTY; MAX_LIVE_NOTES],
+            entries: vec![Entry::default(); MAX_LIVE_NOTES],
             fallback: Vec::new(),
             free: (0..MAX_LIVE_NOTES as Idx).rev().collect(),
             head: vec![None; CHANNELS * KEYS],
@@ -196,10 +180,10 @@ impl NoteLedger {
         for destination in &mut self.fallback {
             destination.notes.fill(Delivery::default());
         }
-        self.entries.iter_mut().for_each(|e| *e = Entry::EMPTY);
+        self.entries.fill(Entry::default());
         self.free.clear();
         self.free.extend((0..MAX_LIVE_NOTES as Idx).rev());
-        self.head.iter_mut().for_each(|h| *h = None);
+        self.head.fill(None);
         self.oldest = None;
         self.newest = None;
         self.released = 0;
@@ -222,14 +206,7 @@ impl NoteLedger {
             if !entry.live || entry.reported {
                 continue;
             }
-            if out.len() < out.capacity() {
-                out.push(Ended {
-                    port: entry.port,
-                    channel: entry.channel,
-                    key: entry.key,
-                    daw_id: entry.daw_id,
-                });
-            }
+            entry.report(out);
         }
         self.clear();
     }
@@ -320,16 +297,9 @@ impl NoteLedger {
             key,
             daw_id,
             serial,
-            next: None,
-            older: None,
-            newer: None,
-            voices: 0,
-            released: false,
             fresh: true,
-            ever_delivered: false,
-            reported: false,
-            voice_slot: None,
             live: true,
+            ..Entry::default()
         };
         self.age_push(index);
 
@@ -525,15 +495,18 @@ impl NoteLedger {
         std::mem::swap(&mut self.fallback, next);
     }
 
+    fn fallback_delivery(&mut self, id: i32, instance: u32) -> Option<(&Entry, &mut Delivery)> {
+        let index = usize::try_from(id).ok()?;
+        let entry = self.entries.get(index).filter(|entry| entry.live)?;
+        let destination = self.fallback.iter_mut().find(|d| d.instance == instance)?;
+        Some((entry, &mut destination.notes[index]))
+    }
+
     pub(crate) fn delivered_with_fallback(&mut self, id: i32, instance: u32, port: i16) {
         self.delivered(id);
-        let Some(entry) = self.entries.get(id as usize).filter(|e| e.live) else {
+        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
             return;
         };
-        let Some(destination) = self.fallback.iter_mut().find(|d| d.instance == instance) else {
-            return;
-        };
-        let delivery = &mut destination.notes[id as usize];
         if delivery.serial != entry.serial || delivery.port != port {
             *delivery = Delivery {
                 serial: entry.serial,
@@ -545,13 +518,9 @@ impl NoteLedger {
     }
 
     pub(crate) fn released_to(&mut self, id: i32, instance: u32, port: i16) {
-        let Some(entry) = self.entries.get(id as usize).filter(|e| e.live) else {
+        let Some((entry, delivery)) = self.fallback_delivery(id, instance) else {
             return;
         };
-        let Some(destination) = self.fallback.iter_mut().find(|d| d.instance == instance) else {
-            return;
-        };
-        let delivery = &mut destination.notes[id as usize];
         if delivery.serial == entry.serial && delivery.port == port && delivery.count != 0 {
             delivery.count -= 1;
             self.finished(id);
@@ -595,14 +564,7 @@ impl NoteLedger {
             // arrived in is over and it never went anywhere at all.
             let settled = entry.ever_delivered || entry.fresh;
             if !entry.reported && entry.voices == 0 && settled {
-                if out.len() < out.capacity() {
-                    out.push(Ended {
-                        port: entry.port,
-                        channel: entry.channel,
-                        key: entry.key,
-                        daw_id: entry.daw_id,
-                    });
-                }
+                entry.report(out);
                 self.entries[index].reported = true;
             }
             self.entries[index].fresh = false;
@@ -610,7 +572,7 @@ impl NoteLedger {
             if entry.reported && entry.released && entry.voices == 0 {
                 self.unlink(index as Idx);
                 self.retire(index as Idx);
-                self.entries[index] = Entry::EMPTY;
+                self.entries[index] = Entry::default();
                 self.free.push(index as Idx);
             }
         }

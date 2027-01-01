@@ -9,19 +9,20 @@ use std::path::{Path, PathBuf};
 
 use plugin_host_api::Result;
 
-use crate::format::{FORMATS, Format};
+use crate::format::Format;
 
-/// Information describing a single plugin class exported by a module.
-///
-/// The union of what the two formats say about themselves, narrowed to what a
-/// browser and a saved binding actually need.
+/// A class can move between modules without changing identity. The two
+/// formats have separate ID namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIdentity {
+    pub format: Format,
+    pub plugin_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassInfo {
-    pub format: Format,
-    /// Stable identity, and the authority a saved binding is resolved by. A
-    /// VST3 class id in platform-independent hex, or a CLAP reverse-DNS id —
-    /// opaque either way.
-    pub id: String,
+    pub identity: PluginIdentity,
     pub name: String,
     pub vendor: String,
     pub version: String,
@@ -33,80 +34,89 @@ pub struct ClassInfo {
     pub path: PathBuf,
 }
 
-/// Serialized reference used to locate a plugin across sessions and machines.
-///
-/// The path is a hint and the id is the authority, because plugin folders
-/// differ between machines.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginRef {
-    pub format: Format,
-    pub id: String,
-    pub path_hint: PathBuf,
-    pub display_name: String,
+/// A snapshot of one open factory. Classes can change across loads.
+/// Instances retain their own reference to the native module.
+pub struct Module {
+    pub(crate) factory: Factory,
+    path: PathBuf,
+    classes: Vec<ClassInfo>,
 }
 
-impl ClassInfo {
-    pub fn reference(&self) -> PluginRef {
-        PluginRef {
-            format: self.format,
-            id: self.id.clone(),
-            path_hint: self.path.clone(),
-            display_name: self.name.clone(),
-        }
+pub(crate) enum Factory {
+    Vst3(vst3_host::Module),
+    Clap(clap_host::Module),
+}
+
+impl Module {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_as(Format::require_from_path(path)?, path)
+    }
+
+    pub fn open_as(format: Format, path: &Path) -> Result<Self> {
+        let (factory, classes) = match format {
+            Format::Vst3 => {
+                let module = vst3_host::Module::open(path)?;
+                let classes = module
+                    .audio_modules()?
+                    .into_iter()
+                    .map(|c| ClassInfo {
+                        identity: PluginIdentity {
+                            format,
+                            plugin_id: c.cid.to_hex(),
+                        },
+                        is_instrument: c.is_instrument(),
+                        name: c.name,
+                        vendor: c.vendor,
+                        version: c.version,
+                        category: c.subcategories,
+                        path: path.to_path_buf(),
+                    })
+                    .collect();
+                (Factory::Vst3(module), classes)
+            }
+            Format::Clap => {
+                let module = clap_host::Module::open(path)?;
+                let classes = module
+                    .descriptors()
+                    .iter()
+                    .map(|c| ClassInfo {
+                        is_instrument: c.is_instrument(),
+                        category: c.features.join("|"),
+                        identity: PluginIdentity {
+                            format,
+                            plugin_id: c.id.clone(),
+                        },
+                        name: c.name.clone(),
+                        vendor: c.vendor.clone(),
+                        version: c.version.clone(),
+                        path: path.to_path_buf(),
+                    })
+                    .collect();
+                (Factory::Clap(module), classes)
+            }
+        };
+        Ok(Self {
+            factory,
+            classes,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn classes(&self) -> &[ClassInfo] {
+        &self.classes
+    }
+
+    /// The path supplied to this handle. Two spellings may share the same native factory.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
-/// Inspects `path` to list exported plugin classes and unloads the module.
-///
-/// The format is taken from the extension; a path that is neither is an error
-/// rather than a guess.
+/// Inspect a module without retaining the factory for creation.
 pub fn scan_module(path: &Path) -> Result<Vec<ClassInfo>> {
-    let format = Format::from_path(path).ok_or_else(|| {
-        plugin_host_api::HostError::ModuleLoad(format!("{} is not a plugin module", path.display()))
-    })?;
-    scan_module_as(format, path)
+    Ok(Module::open(path)?.classes)
 }
 
-/// As [`scan_module`], for a caller that already knows the format.
 pub fn scan_module_as(format: Format, path: &Path) -> Result<Vec<ClassInfo>> {
-    match format {
-        Format::Vst3 => {
-            let module = vst3_host::Module::open(path)?;
-            Ok(module
-                .audio_modules()?
-                .into_iter()
-                .map(|c| ClassInfo {
-                    format,
-                    is_instrument: c.is_instrument(),
-                    id: c.cid.to_hex(),
-                    name: c.name,
-                    vendor: c.vendor,
-                    version: c.version,
-                    category: c.subcategories,
-                    path: path.to_path_buf(),
-                })
-                .collect())
-        }
-        Format::Clap => {
-            let module = clap_host::Module::open(path)?;
-            Ok(module
-                .classes()?
-                .into_iter()
-                .map(|c| ClassInfo {
-                    format,
-                    is_instrument: c.is_instrument(),
-                    category: c.features.join("|"),
-                    id: c.id,
-                    name: c.name,
-                    vendor: c.vendor,
-                    version: c.version,
-                    path: path.to_path_buf(),
-                })
-                .collect())
-        }
-    }
+    Ok(Module::open_as(format, path)?.classes)
 }
-
-/// Suppress an unused-import warning where only one format is compiled.
-#[allow(dead_code)]
-const _: [Format; 2] = FORMATS;

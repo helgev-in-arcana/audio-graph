@@ -84,7 +84,19 @@ fn native_state_capture_is_fallible_and_retryable() {
     assert_eq!(host.save_instance_state(0).unwrap(), good);
     host.unload(0);
     assert!(host.save_instance_state(0).is_err());
-    assert!(host.reference(0).is_none());
+    assert!(host.class(0).is_none());
+}
+
+/// An out-of-range unload must not clear the bindings of a different, live instance.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn unload_does_not_truncate_the_instance_index() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let mut host = host();
+    host.load(0, &fixture("invalid-unload"), None).unwrap();
+    host.bind_slot(0, 0, ParamId(0)).unwrap();
+    host.unload(u32::MAX as usize + 1);
+    assert_eq!(host.slots().resolved(0).unwrap().id, ParamId(0));
 }
 
 /// A rejected replacement restores its exact native occupant and cannot roll back a different host or generation.
@@ -120,6 +132,44 @@ fn replacement_rollback_is_bound_to_the_installed_lifetime() {
     let latest = owner.source(0).unwrap();
     assert!(stale.rollback(&mut owner).is_err());
     assert_eq!(owner.source(0), Some(latest));
+}
+
+/// Rolling back to a vacancy keeps the binding for a future load but removes its live target.
+#[test]
+fn rollback_to_an_empty_instance_leaves_the_slot_unresolved() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("vacant-rollback");
+    let mut host = host();
+    let (replacement, ()) = host
+        .replace_prepared(0, &path, None, None, |_| Ok(()))
+        .unwrap();
+    host.bind_slot(0, 0, ParamId(0)).unwrap();
+    assert!(replacement.rollback(&mut host).is_ok());
+    assert!(host.slots().resolved(0).is_none());
+    host.load(0, &path, None).unwrap();
+    assert_eq!(host.slots().resolved(0).unwrap().id, ParamId(0));
+}
+
+/// A later child's rejected layout releases earlier activations, even across a vacant slot.
+#[test]
+fn partial_activation_can_be_retried() {
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("activation-retry");
+    let mut host = host();
+    host.load(0, &path, None).unwrap();
+    host.load(2, &path, None).unwrap();
+    let mono = subhost_adapter::InstanceIo {
+        instance: 2,
+        input_channels: 2,
+        output_channels: 1,
+        aux_inputs: vec![],
+        aux_outputs: vec![],
+    };
+    assert!(host.activate(audio_config(), &[mono], &[]).is_err());
+    let mut processors = host.activate(audio_config(), &[], &[]).unwrap();
+    assert!(processors.get_mut(0).is_some());
+    assert!(processors.get_mut(1).is_none());
+    assert!(processors.get_mut(2).is_some());
 }
 
 /// Invalid preparation is rejected before native activation and remains retryable.
@@ -185,6 +235,44 @@ fn activation_validates_lanes_and_instance_io() {
         plugin_host::ProcessStatus::Error
     );
     assert_eq!(output, [0.0; 64]);
+}
+
+/// A failed descriptor read on one child cannot starve another child's GUI callbacks.
+#[test]
+fn refresh_errors_do_not_interrupt_callback_delivery() {
+    use clap_test_plugin::{PARAM_ASK, ask};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use subhost_adapter::{InstanceId, SubHostContext};
+    #[derive(Default)]
+    struct Edits(AtomicUsize);
+    impl SubHostContext for Edits {
+        fn host_name(&self) -> &str {
+            "callback test"
+        }
+        fn request_restart(&self, _: InstanceId, _: RestartReason) {}
+        fn param_edited(&self, source: InstanceId, _: ParamId, _: f64) {
+            if source.index == 1 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let _thread = plugin_host::init_thread().unwrap();
+    let path = fixture("callback-delivery");
+    let edits = Arc::new(Edits::default());
+    let mut host = SubHost::new(edits.clone(), host().config());
+    host.load(0, &path, None).unwrap();
+    host.load(1, &path, None).unwrap();
+    host.set_sub_param(0, ParamId(PARAM_ASK), ask::REQUEUE_METADATA)
+        .unwrap();
+    host.set_sub_param(1, ParamId(PARAM_ASK), ask::REQUEST_FLUSH)
+        .unwrap();
+    assert!(host.tick_and_refresh().is_err());
+    assert_eq!(edits.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host.tick_and_refresh().unwrap(),
+        plugin_host::MetadataUpdate::Refreshed
+    );
+    assert_eq!(edits.0.load(Ordering::Relaxed), 1);
 }
 
 /// Instance-local IDs remain distinguishable after merging and after a slot is replaced.

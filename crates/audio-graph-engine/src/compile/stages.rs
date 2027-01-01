@@ -19,19 +19,17 @@
 //! is what lets a sidechain be drawn on the canvas rather than wired behind
 //! it.
 
-use super::resolve::ResolvedGraph as Graph;
+use super::resolve::{ResolvedGraph as Graph, ResolvedNode};
 use crate::compile::Line;
 use crate::graph::NodeId;
 use crate::ir::Chunking;
 use crate::nodes::NodeKind;
 use crate::port::PortType;
+use std::collections::BTreeMap;
 
-/// How a program's nodes divide into stages.
-pub(super) struct Plan {
-    /// What each stage runs at, in the order they run.
-    pub stages: Vec<Chunking>,
-    /// Which stage each entry of `order` belongs to.
-    pub of: Vec<usize>,
+pub(super) struct PlannedStage<'a> {
+    pub chunking: Chunking,
+    pub nodes: Vec<&'a ResolvedNode<'a>>,
 }
 
 /// Which loop a node belongs to, if any.
@@ -58,7 +56,11 @@ type Component = Option<usize>;
 /// that pair by construction: an edge crossing it would have been a boundary
 /// and put them on different levels. So sorting by the pair gives an order
 /// every edge points forwards along, whichever way the second half is read.
-pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
+pub(super) fn plan<'a>(
+    graph: &'a Graph<'a>,
+    order: &[NodeId],
+    lines: &[Line],
+) -> Vec<PlannedStage<'a>> {
     let n = order.len();
     let at = |id: NodeId| order.iter().position(|&node| node == id);
 
@@ -79,30 +81,26 @@ pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
     let components = components(graph, order, lines, &forward, &backward, &at);
     let levels = levels(&components, &forward, &cuts, n);
 
-    // One stage per distinct key, in the order they run.
-    let keys: Vec<(u16, bool)> = (0..n)
-        .map(|index| (levels[index], components[index].is_some()))
-        .collect();
-    let mut distinct = keys.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-
-    Plan {
-        stages: distinct
-            .iter()
-            .map(|&(_, looped)| {
-                if looped {
+    // Group once for all three passes. Insertion order within each group
+    // preserves dependencies between nodes executing at the same rate.
+    let mut stages = BTreeMap::new();
+    for (index, &id) in order.iter().enumerate() {
+        let looped = components[index].is_some();
+        let stage = stages
+            .entry((levels[index], looped))
+            .or_insert_with(|| PlannedStage {
+                chunking: if looped {
                     Chunking::SubBlock
                 } else {
                     Chunking::WholeBlock
-                }
-            })
-            .collect(),
-        of: keys
-            .iter()
-            .map(|key| distinct.iter().position(|at| at == key).unwrap_or(0))
-            .collect(),
+                },
+                nodes: Vec::new(),
+            });
+        stage
+            .nodes
+            .push(graph.node(id).expect("ordering only contains real nodes"));
     }
+    stages.into_values().collect()
 }
 
 /// Whether a value crossing this link changes rate.
@@ -115,16 +113,10 @@ pub(super) fn plan(graph: &Graph, order: &[NodeId], lines: &[Line]) -> Plan {
 fn rate_cut(graph: &Graph, from: NodeId, from_port: u8, to: NodeId) -> bool {
     let carries_audio = graph
         .node(from)
-        .and_then(|node| {
-            node.kind
-                .output_ports()
-                .get(from_port as usize)
-                .map(|p| p.ty)
-        })
+        .and_then(|node| node.outputs.get(from_port as usize).map(|p| p.ty))
         .is_some_and(|ty| matches!(ty, PortType::Audio { .. }));
     let makes_something_else = graph.node(to).is_some_and(|node| {
-        node.kind
-            .output_ports()
+        node.outputs
             .iter()
             .any(|port| !matches!(port.ty, PortType::Audio { .. }))
     });
@@ -154,7 +146,7 @@ fn components(
             .iter()
             .enumerate()
             .filter(|&(_, &id)| {
-                matches!(graph.node(id).map(|node| &node.kind),
+                matches!(graph.node(id).map(|node| node.kind),
                     Some(NodeKind::DelayRead(read)) if read.line == line.id)
             })
             .map(|(index, _)| index)

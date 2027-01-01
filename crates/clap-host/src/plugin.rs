@@ -8,13 +8,10 @@
 //!   -> stop_processing() -> deactivate() -> destroy()
 //! ```
 //!
-//! What CLAP does *not* have is bus negotiation. A plugin's audio ports are
-//! whatever it declares; there is no `setBusArrangements` to argue with. That
-//! moves the work from persuading the plugin to matching what it already is,
-//! which is why [`PortLayout`] is read once at load and treated as authority
-//! from then on.
+//! CLAP audio ports have fixed widths until a rescan. Keep the native order
+//! so that activation and processing address the same buses.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::{CString, c_char};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,14 +55,14 @@ use clap_sys::process::{
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use plugin_host_api::{
     AudioBuffers, AudioConfig, BusInfo, Capabilities, Event, EventSink, HostContext, HostError,
-    IoLayout, MainThread, NoteDialects, ParamFlags, ParamId, ParamInfo, ParamInterpolation,
-    ParamSnapshot, ParamValue, ProcessStatus, Processor, RestartReason, Result, SubPluginMain,
-    SubPluginProcessor, TimeContext, VoiceInfo, reclaim_main_thread,
+    IoLayout, MainThread, NoteDialects, NoteEvent, NoteInput, ParamFlags, ParamId, ParamInfo,
+    ParamInterpolation, ParamSnapshot, ParamValue, ProcessStatus, Processor, RestartReason, Result,
+    SubPluginMain, SubPluginProcessor, TimeContext, VoiceInfo, reclaim_main_thread,
 };
 
 use crate::events::{InputEvents, OutputEvents, to_transport};
 use crate::gui::ClapEditor;
-use crate::host::{AudioThreadGuard, HostShim, PendingRequests};
+use crate::host::{AudioThreadGuard, HostShim, MetadataRequests, PendingRequests};
 use crate::module::{ClassInfo, Module, ModuleInner};
 use crate::stream::{InStream, OutStream};
 use crate::util::from_char_array;
@@ -82,23 +79,14 @@ const MAX_EVENTS_PER_BLOCK: usize = 2048;
 /// value that needs more than this to display is not one a knob can show.
 const PARAM_TEXT_CAPACITY: usize = 256;
 
-/// One audio port a plugin declares.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Port {
-    name: String,
-    channels: u16,
-    is_main: bool,
-}
-
-/// Every audio port of one plugin, in declaration order.
-///
-/// Read once at load and never re-read while an instance is active: CLAP allows
-/// a plugin to rescan its ports, but only while inactive, and the host is told
-/// through `clap.audio-ports` when it happens.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PortLayout {
-    inputs: Vec<Port>,
-    outputs: Vec<Port>,
+/// Each wider scan includes the narrower ones, so requests can coalesce
+/// without losing a structural change to a subsequent rename.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rescan {
+    None,
+    Parameters,
+    AudioNames,
+    All,
 }
 
 /// Where one declared port's audio comes from, or goes.
@@ -106,12 +94,8 @@ struct PortLayout {
 enum Binding {
     /// Channels start at this offset in the caller's flat region.
     Caller(usize),
-    /// The graph wired nothing here. Inputs read silence; outputs are written
-    /// and thrown away.
-    ///
-    /// CLAP has no inactive port — `audio_inputs_count` is the declared count
-    /// and a plugin will read every entry — so an unwired port is given real
-    /// memory rather than a null pointer.
+    /// Even a deactivated port needs a buffer. The plugin may ignore the
+    /// constant mask, so every input sample must contain silence.
     Scratch(usize),
 }
 
@@ -121,14 +105,8 @@ pub struct ClapPlugin {
 
     class: ClassInfo,
     params: Vec<ParamInfo>,
-    ports: PortLayout,
-    metadata_dirty: bool,
-    metadata_structural: bool,
-    note_inputs: usize,
-    note_outputs: usize,
-    note_end_ports: Vec<i16>,
-    /// Diagnostic only; see `SubPluginMain::note_dialects`.
-    note_dialects: NoteDialects,
+    ports: IoLayout,
+    rescan: Rescan,
 
     ext_params: *const clap_plugin_params,
     ext_state: *const clap_plugin_state,
@@ -146,17 +124,18 @@ pub struct ClapPlugin {
     /// The plugin's embedded GUI editor instance, if open.
     editor: Option<ClapEditor>,
 
-    latency: Cell<u32>,
+    latency: u32,
     /// Last answer from `clap.voice-info`, re-read when the plugin says it
     /// changed. `None` when the plugin does not implement the extension.
-    voices: Cell<Option<VoiceInfo>>,
+    voices: Option<VoiceInfo>,
     /// Main-thread edits waiting for the processor, exactly as the VST3 backend
     /// keeps them: CLAP delivers values only through events, so an edit made
     /// while audio is running has to ride the next block.
     pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
     /// Event buffers for a main-thread `params.flush`, which is the inactive
     /// path for the same edits.
-    flush_buffers: RefCell<(InputEvents, OutputEvents)>,
+    flush_input: InputEvents,
+    flush_output: OutputEvents,
     /// Values already handed over by `flush`, kept so `activate` can hand them
     /// over a second time as ordinary events.
     ///
@@ -169,19 +148,33 @@ pub struct ClapPlugin {
     /// Dropped by `load_state`, so whichever of the two happened last wins, and
     /// emptied by the activate that replays it, so a value the audio thread has
     /// since changed is not undone by a later activate.
-    flushed: RefCell<Vec<(ParamId, f64)>>,
+    flushed: Vec<(ParamId, f64)>,
     context: Arc<dyn HostContext>,
 }
 
 impl ClapPlugin {
     /// Create and fully initialise the plugin `id` from `module`.
     pub fn create(module: &Module, id: &str, context: Arc<dyn HostContext>) -> Result<ClapPlugin> {
-        let class = module
-            .classes()?
-            .into_iter()
-            .find(|c| c.id == id)
+        let index = module
+            .descriptors()
+            .iter()
+            .position(|c| c.id == id)
             .ok_or_else(|| HostError::ClassNotFound(format!("{id} is not in this module")))?;
+        Self::create_at(module, index, context)
+    }
 
+    /// The index belongs to this handle's filtered descriptor list, never to a saved project.
+    pub fn create_at(
+        module: &Module,
+        index: usize,
+        context: Arc<dyn HostContext>,
+    ) -> Result<ClapPlugin> {
+        let class = module
+            .descriptors()
+            .get(index)
+            .ok_or_else(|| HostError::ClassNotFound(format!("no descriptor at index {index}")))?
+            .clone();
+        let id = class.id.as_str();
         let host = HostShim::new(Arc::clone(&context));
         let c_id = CString::new(id)
             .map_err(|_| HostError::ClassNotFound("plugin id has an interior nul".into()))?;
@@ -197,14 +190,16 @@ impl ClapPlugin {
         }
         host.set_plugin(plugin);
 
-        // From here on the instance has to be destroyed on every failure path.
-        let init_ok = unsafe { (*plugin).init }.is_none_or(|f| unsafe { f(plugin) });
-        if !init_ok {
-            unsafe {
-                if let Some(destroy) = (*plugin).destroy {
-                    destroy(plugin);
-                }
-            }
+        // A failed init still requires destroy while the host and module are alive.
+        let instance = ClapInstance {
+            plugin,
+            active: Cell::new(false),
+            host,
+            _module: module.handle(),
+        };
+        if let Some(init) = unsafe { (*plugin).init }
+            && !unsafe { init(plugin) }
+        {
             return Err(HostError::ModuleLoad(format!(
                 "clap_plugin::init returned false for {id}"
             )));
@@ -220,10 +215,6 @@ impl ClapPlugin {
         let ext_render = unsafe { extension::<clap_plugin_render>(plugin, CLAP_EXT_RENDER) };
         let ext_voice_info =
             unsafe { extension::<clap_plugin_voice_info>(plugin, CLAP_EXT_VOICE_INFO) };
-        let ext_audio_ports =
-            unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
-        let ext_note_ports =
-            unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
         // Both spellings: the id gained a version suffix when the extension
         // left draft, and plugins in the wild answer to either.
         let mut ext_ports_activation = unsafe {
@@ -238,28 +229,16 @@ impl ClapPlugin {
             };
         }
 
-        let instance = Arc::new(MainThread::new(ClapInstance {
-            plugin,
-            active: Cell::new(false),
-            host,
-            _module: module.handle(),
-        }));
+        let instance = Arc::new(MainThread::new(instance));
         let params = unsafe { read_params(plugin, ext_params) }?;
-        let ports = unsafe { read_ports(plugin, ext_audio_ports) }?;
-        let (note_inputs, note_outputs, note_end_ports, note_dialects) =
-            unsafe { read_note_ports(plugin, ext_note_ports) }?;
+        let ports = unsafe { read_layout(plugin) }?;
 
         Ok(ClapPlugin {
             instance,
             class,
             params,
             ports,
-            metadata_dirty: false,
-            metadata_structural: false,
-            note_inputs,
-            note_outputs,
-            note_end_ports,
-            note_dialects,
+            rescan: Rescan::None,
             ext_params,
             ext_state,
             ext_latency,
@@ -268,14 +247,12 @@ impl ClapPlugin {
             ext_voice_info,
             ext_ports_activation,
             editor: None,
-            latency: Cell::new(0),
-            voices: Cell::new(None),
+            latency: 0,
+            voices: None,
             pending_edits: Arc::new(Mutex::new(Vec::with_capacity(MAX_EVENTS_PER_BLOCK))),
-            flush_buffers: RefCell::new((
-                InputEvents::new(MAX_EVENTS_PER_BLOCK),
-                OutputEvents::new(MAX_EVENTS_PER_BLOCK),
-            )),
-            flushed: RefCell::new(Vec::new()),
+            flush_input: InputEvents::new(MAX_EVENTS_PER_BLOCK),
+            flush_output: OutputEvents::new(MAX_EVENTS_PER_BLOCK),
+            flushed: Vec::new(),
             context,
         })
     }
@@ -311,20 +288,8 @@ impl ClapPlugin {
     }
 
     /// The plugin's declared audio buses and note capability.
-    pub fn io_layout(&self) -> IoLayout {
-        let bus = |p: &Port| BusInfo {
-            name: p.name.clone(),
-            channels: p.channels,
-            // CLAP marks the bus a plugin actually processes; everything else
-            // is auxiliary, which is exactly the core's distinction.
-            is_aux: !p.is_main,
-        };
-        IoLayout {
-            inputs: self.ports.inputs.iter().map(bus).collect(),
-            outputs: self.ports.outputs.iter().map(bus).collect(),
-            accepts_notes: self.note_inputs > 0,
-            emits_notes: self.note_outputs > 0,
-        }
+    pub fn io_layout(&self) -> &IoLayout {
+        &self.ports
     }
 
     /// Whether the plugin offers an editor at all.
@@ -334,8 +299,8 @@ impl ClapPlugin {
 
     /// Whether the open editor can be resized by the user.
     pub fn editor_can_resize(&self) -> bool {
-        !self.ext_gui.is_null()
-            && unsafe { crate::gui::can_resize(self.instance.get().plugin, self.ext_gui) }
+        !self.instance.get().host.gui_closed()
+            && self.editor.as_ref().is_some_and(ClapEditor::can_resize)
     }
 
     /// Open the plugin's own editor in a top-level window.
@@ -349,22 +314,30 @@ impl ClapPlugin {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn open_editor(&mut self, owner: *mut std::ffi::c_void) -> std::result::Result<(), String> {
         if self.editor.is_some() {
-            return Ok(());
+            if !self.instance.get().host.gui_closed() {
+                return Ok(());
+            }
+            self.close_editor();
         }
         if self.ext_gui.is_null() {
             return Err("this plugin has no editor".into());
         }
-        let title = self.class.name.clone();
+        let instance = self.instance.get();
+        instance.host.begin_gui();
         // SAFETY: both pointers belong to this instance, and `self.editor` is
         // dropped in `Drop` before `destroy` runs.
         let editor =
-            unsafe { ClapEditor::open(self.instance.get().plugin, self.ext_gui, &title, owner) }?;
+            unsafe { ClapEditor::open(instance.plugin, self.ext_gui, &self.class.name, owner) }?;
         self.editor = Some(editor);
         Ok(())
     }
 
     pub fn close_editor(&mut self) {
-        self.editor = None;
+        if let Some(editor) = self.editor.take()
+            && !self.instance.get().host.gui_destroyed()
+        {
+            editor.hide();
+        }
     }
 
     pub fn editor_is_open(&self) -> bool {
@@ -393,9 +366,13 @@ impl ClapPlugin {
         self.instance.get().host.tick_fds();
 
         if let Some(editor) = self.editor.as_mut() {
-            editor.sync_size();
-            if editor.close_requested() {
-                self.editor = None;
+            let host = &self.instance.get().host;
+            if host.gui_closed() || editor.close_requested() {
+                self.close_editor();
+            } else if let Some((width, height)) = host.take_gui_resize() {
+                editor.apply_requested_resize(width, height);
+            } else {
+                editor.sync_size();
             }
         }
     }
@@ -406,7 +383,8 @@ impl ClapPlugin {
             self.context.state_changed();
         }
         if requests.flush {
-            // Active plugins exchange these values in the next process call.
+            // A processor returned on another thread still appears active until reclaimed.
+            reclaim_main_thread();
             self.flush_params(true);
         }
         if requests.callback
@@ -415,73 +393,64 @@ impl ClapPlugin {
             unsafe { on_main_thread(self.instance.get().plugin) };
         }
 
-        if requests.param_rescan != 0 {
-            self.metadata_dirty |= requests.param_rescan & !CLAP_PARAM_RESCAN_VALUES != 0;
-            self.metadata_structural |= requests.param_rescan & CLAP_PARAM_RESCAN_ALL != 0;
-            for (flags, reason) in [
-                (CLAP_PARAM_RESCAN_ALL, RestartReason::ParamList),
-                (
-                    CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO,
-                    RestartReason::ParamTitles,
-                ),
-                (CLAP_PARAM_RESCAN_VALUES, RestartReason::ParamValues),
-            ] {
-                if requests.param_rescan & flags != 0 {
-                    self.context.request_restart(reason);
-                }
-            }
-        }
+        self.apply_metadata(requests.metadata);
 
         if requests.voice_info && self.instance.get().active.get() {
-            self.voices
-                .set(unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) });
+            self.voices =
+                unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) };
         }
 
-        if requests.latency {
+        // CLAP permits latency.get only during activation or while active.
+        // Some plugins also signal changes mid-run instead of requesting a restart.
+        if requests.latency && self.instance.get().active.get() {
             let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-            self.latency.set(latency);
-            self.context.latency_changed(latency);
+            if self.latency != latency {
+                self.latency = latency;
+                self.context.latency_changed(latency);
+            }
         }
+    }
 
-        if let Some((width, height)) = requests.gui_resize
-            && let Some(editor) = self.editor.as_mut()
+    fn apply_metadata(&mut self, requests: MetadataRequests) {
+        if requests == MetadataRequests::default() {
+            return;
+        }
+        let scan = if requests.restart
+            || requests.param_rescan & CLAP_PARAM_RESCAN_ALL != 0
+            || requests.audio_ports & !clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
+                != 0
+            || requests.note_ports & !clap_sys::ext::note_ports::CLAP_NOTE_PORTS_RESCAN_NAMES != 0
         {
-            editor.apply_requested_resize(width, height);
+            Rescan::All
+        } else if requests.audio_ports != 0 {
+            Rescan::AudioNames
+        } else if requests.param_rescan & !CLAP_PARAM_RESCAN_VALUES != 0 {
+            Rescan::Parameters
+        } else {
+            // Note port names are not cached.
+            Rescan::None
+        };
+        self.rescan = self.rescan.max(scan);
+        for (flags, reason) in [
+            (CLAP_PARAM_RESCAN_ALL, RestartReason::ParamList),
+            (
+                CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO,
+                RestartReason::ParamTitles,
+            ),
+            (CLAP_PARAM_RESCAN_VALUES, RestartReason::ParamValues),
+        ] {
+            if requests.param_rescan & flags != 0 {
+                self.context.request_restart(reason);
+            }
         }
-
-        if requests.gui_closed {
-            self.editor = None;
-        }
-
         if requests.restart || requests.audio_ports != 0 || requests.note_ports != 0 {
-            self.metadata_dirty = true;
-            self.metadata_structural |= requests.restart
-                || requests.audio_ports
-                    & !clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_NAMES
-                    != 0
-                || requests.note_ports & !clap_sys::ext::note_ports::CLAP_NOTE_PORTS_RESCAN_NAMES
-                    != 0;
             self.context.request_restart(RestartReason::IoConfig);
         }
     }
 
-    /// Tell the plugin which of its ports the graph actually wired.
-    ///
-    /// `bind_ports` already gives every unwired port real memory, because CLAP
-    /// has no null buffer — but memory is not the cost that matters. A plugin
-    /// with an unused sidechain still filters it, and one with unused aux
-    /// outputs still renders them; Surge XT computes both of its scene outputs
-    /// whether or not anything reads them. This extension is the only way to
-    /// say "do not bother", and it is the only thing in this backend that saves
-    /// the plugin work rather than teaching us about it.
-    ///
-    /// Every port is set explicitly rather than only the unwired ones: ports
-    /// start active, but an instance outlives a deactivate/activate pair, so a
-    /// port turned off for one configuration would stay off for the next.
-    ///
-    /// Called with the plugin deactivated, which is when CLAP allows this
-    /// unconditionally — so `can_activate_while_processing` never has to be
-    /// asked.
+    /// Deactivation lets the plugin skip work on unwired ports. Apply both
+    /// states while the plugin is inactive so a port disabled for one layout
+    /// can be used by the next, even without live reconfiguration support.
     fn set_port_activation(&self, plan: &BindingPlan) {
         if self.ext_ports_activation.is_null() {
             return;
@@ -493,8 +462,7 @@ impl ClapPlugin {
         let apply = |is_input: bool, bindings: &[(u16, Binding)]| {
             for (index, (_, binding)) in bindings.iter().enumerate() {
                 let active = matches!(binding, Binding::Caller(_));
-                // The sample size is the buffer's, in bits, and zero when the
-                // port is being turned off. This backend is `f32` throughout.
+                // CLAP uses zero for an unspecified sample size.
                 let sample_size = if active { 32 } else { 0 };
                 let ok = unsafe {
                     set_active(
@@ -574,7 +542,7 @@ impl ClapPlugin {
     /// The inactive half of `set_param`. While audio is running the processor
     /// drains the same queue, so this must not be called then — CLAP says
     /// `flush` and `process` may never overlap.
-    fn flush_params(&self, requested: bool) {
+    fn flush_params(&mut self, requested: bool) {
         if self.ext_params.is_null() || self.instance.get().active.get() {
             return;
         }
@@ -587,24 +555,20 @@ impl ClapPlugin {
         if pending.is_empty() && !requested {
             return;
         }
-        let mut buffers = self.flush_buffers.borrow_mut();
-        let (input, output) = &mut *buffers;
-        input.clear();
-        output.clear();
-        let mut flushed = self.flushed.borrow_mut();
+        self.flush_input.clear();
+        self.flush_output.clear();
         for (id, plain) in pending.drain(..) {
-            input.push_param(id, plain, 0);
-            flushed.retain(|(existing, _)| *existing != id);
-            flushed.push((id, plain));
+            self.flush_input.push_param(id, plain, 0);
+            self.flushed.retain(|(existing, _)| *existing != id);
+            self.flushed.push((id, plain));
         }
-        drop(flushed);
         drop(pending);
-        let in_raw = input.as_raw();
-        let out_raw = output.as_raw();
+        let in_raw = self.flush_input.as_raw();
+        let out_raw = self.flush_output.as_raw();
         unsafe { flush(self.instance.get().plugin, in_raw, out_raw) };
-        let notify = |id, value: f64, recordable: bool| {
+        let snapshot = self.flush_output.overflowed().then(|| self.snapshot());
+        let mut notify = |id, value: f64, recordable: bool| {
             self.flushed
-                .borrow_mut()
                 .retain(|(old, plain)| *old != id || *plain == value);
             if recordable
                 && value.is_finite()
@@ -616,12 +580,12 @@ impl ClapPlugin {
                 self.context.param_edited(id, value);
             }
         };
-        if output.overflowed() {
-            for value in self.snapshot().values {
+        if let Some(snapshot) = snapshot {
+            for value in snapshot.values {
                 notify(value.id, value.plain, true);
             }
         } else {
-            for (event, recordable) in output.decoded() {
+            for (event, recordable) in self.flush_output.decoded() {
                 if let Event::Param(plugin_host_api::ParamEvent::SetValue {
                     id,
                     value,
@@ -633,7 +597,7 @@ impl ClapPlugin {
                 }
             }
         }
-        output.clear();
+        self.flush_output.clear();
     }
 }
 
@@ -645,45 +609,45 @@ impl SubPluginMain for ClapPlugin {
     fn refresh_metadata(&mut self) -> Result<plugin_host_api::MetadataUpdate> {
         use plugin_host_api::MetadataUpdate;
         reclaim_main_thread();
-        self.tick();
-        if !self.metadata_dirty {
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
+        let scan = self.rescan;
+        if scan == Rescan::None {
             return Ok(MetadataUpdate::Unchanged);
         }
-        if self.metadata_structural && self.instance.get().active.get() {
+        if scan == Rescan::All && self.instance.get().active.get() {
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
         let plugin = self.instance.get().plugin;
         let params = unsafe { read_params(plugin, self.ext_params) }?;
-        let ext_audio =
-            unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
-        let ext_notes = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
-        let ports = unsafe { read_ports(plugin, ext_audio) }?;
-        let notes = unsafe { read_note_ports(plugin, ext_notes) }?;
         let mapping_changed = params.len() != self.params.len()
             || params.iter().zip(&self.params).any(|(a, b)| {
                 (a.id, a.min, a.max, a.default, a.flags) != (b.id, b.min, b.max, b.default, b.flags)
             });
         if mapping_changed && self.instance.get().active.get() {
-            self.metadata_structural = true;
+            self.rescan = Rescan::All;
             return Ok(MetadataUpdate::NeedsDeactivation);
         }
-        self.metadata_dirty = false;
-        self.metadata_structural = false;
-        let requests = self.instance.get().host.take_requests();
-        self.apply(requests);
-        if self.metadata_dirty {
+        let ports = match scan {
+            Rescan::All => Some(unsafe { read_layout(plugin) }?),
+            Rescan::AudioNames => Some(unsafe { read_ports(plugin, Some(&self.ports)) }?),
+            _ => None,
+        };
+        self.rescan = Rescan::None;
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
+        if self.rescan != Rescan::None {
+            self.rescan = self.rescan.max(scan);
             return Err(HostError::InvalidState(
                 "metadata changed during refresh; retry".into(),
             ));
         }
         self.params = params;
-        self.ports = ports;
-        (
-            self.note_inputs,
-            self.note_outputs,
-            self.note_end_ports,
-            self.note_dialects,
-        ) = notes;
+        if let Some(mut ports) = ports {
+            if scan == Rescan::AudioNames {
+                ports.note_inputs = std::mem::take(&mut self.ports.note_inputs);
+                ports.emits_notes = self.ports.emits_notes;
+            }
+            self.ports = ports;
+        }
         Ok(MetadataUpdate::Refreshed)
     }
 
@@ -691,20 +655,12 @@ impl SubPluginMain for ClapPlugin {
         &self.params
     }
 
-    fn io_layout(&self) -> IoLayout {
+    fn io_layout(&self) -> &IoLayout {
         ClapPlugin::io_layout(self)
     }
 
     fn voice_info(&self) -> Option<VoiceInfo> {
-        self.voices.get()
-    }
-
-    fn note_dialects(&self) -> NoteDialects {
-        self.note_dialects
-    }
-
-    fn note_end_ports(&self) -> Vec<i16> {
-        self.note_end_ports.clone()
+        self.voices
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -715,7 +671,11 @@ impl SubPluginMain for ClapPlugin {
             poly_modulation: any(ParamFlags::POLY_MODULATABLE),
             // CLAP note expressions ride the plugin's note input, and only the
             // CLAP dialect carries them; a MIDI-only port cannot.
-            note_expression: !self.note_end_ports.is_empty(),
+            note_expression: self
+                .ports
+                .note_inputs
+                .iter()
+                .any(NoteInput::reports_note_end),
             // CLAP plugins may add and remove parameters and tell the host
             // through `clap.params`, which `tick` acts on.
             dynamic_params: true,
@@ -842,14 +802,13 @@ impl SubPluginMain for ClapPlugin {
             .ok_or_else(|| HostError::State("the plugin's state extension has no load".into()))?;
         let mut stream = InStream::new(data);
         let raw = stream.as_raw();
-        self.metadata_dirty = true;
-        self.metadata_structural = true;
+        self.rescan = Rescan::All;
         if !unsafe { load(self.instance.get().plugin, raw) } {
             return Err(HostError::State("clap_plugin_state::load failed".into()));
         }
         // The blob is newer than any edit made before it, so nothing may be
         // replayed over the top of it.
-        self.flushed.borrow_mut().clear();
+        self.flushed.clear();
         if let Ok(mut pending) = self.pending_edits.lock() {
             pending.clear();
         }
@@ -858,14 +817,18 @@ impl SubPluginMain for ClapPlugin {
     }
 
     fn latency_samples(&self) -> u32 {
-        self.latency.get()
+        self.latency
     }
 
-    fn activate(&mut self, config: AudioConfig) -> Result<Processor> {
+    fn activate_with_note_inputs(
+        &mut self,
+        config: AudioConfig,
+        ports: Option<&[u16]>,
+    ) -> Result<Processor> {
         config.validate()?;
         reclaim_main_thread();
         self.tick();
-        if self.metadata_dirty {
+        if self.rescan != Rescan::None {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),
             ));
@@ -883,7 +846,7 @@ impl SubPluginMain for ClapPlugin {
             // run, a value that arrived as an ordinary event during `process`
             // is newer than anything flushed before it, and replaying the old
             // one on the next activate would undo the user's last edit.
-            let mut flushed = self.flushed.borrow_mut();
+            let flushed = &mut self.flushed;
             if !flushed.is_empty()
                 && let Ok(mut pending) = self.pending_edits.lock()
             {
@@ -905,13 +868,15 @@ impl SubPluginMain for ClapPlugin {
             }
         }
 
-        let requests = self.instance.get().host.take_requests();
-        self.apply(requests);
-        if self.metadata_dirty {
+        // A callback or flush may have requested a restart. Leave any new
+        // callbacks queued until the next main-thread turn.
+        self.apply_metadata(self.instance.get().host.take_metadata_requests());
+        if self.rescan != Rescan::None {
             return Err(HostError::InvalidState(
                 "refresh metadata before activation".into(),
             ));
         }
+        let note_inputs = NoteInputs::bind(&self.ports.note_inputs, ports)?;
         let plan = bind_ports(&self.ports, &config)?;
         // Before `activate`, which is when CLAP allows it unconditionally.
         self.set_port_activation(&plan);
@@ -942,13 +907,11 @@ impl SubPluginMain for ClapPlugin {
         // Voice counts often are not knowable until the plugin has a patch and
         // a sample rate — Surge XT answers `false` before that — so this is
         // re-read here as well as when the plugin says it changed.
-        self.voices
-            .set(unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) });
+        self.voices = unsafe { read_voice_info(self.instance.get().plugin, self.ext_voice_info) };
 
         // Latency is only meaningful once activated, which is why it is read
         // here rather than at construction.
         let latency = unsafe { read_latency(self.instance.get().plugin, self.ext_latency) };
-        self.latency.set(latency);
 
         let started = match unsafe { (*self.instance.get().plugin).start_processing } {
             Some(start) => {
@@ -970,12 +933,14 @@ impl SubPluginMain for ClapPlugin {
             });
         }
 
+        self.latency = latency;
         self.context.latency_changed(latency);
 
         Ok(Processor::new(ClapProcessor::new(
             self.instance.get().plugin,
             config,
             plan,
+            note_inputs,
             Ranges::of(&self.params),
             Arc::clone(&self.pending_edits),
             Arc::clone(&self.instance),
@@ -985,7 +950,7 @@ impl SubPluginMain for ClapPlugin {
 
 impl Drop for ClapPlugin {
     fn drop(&mut self) {
-        self.editor = None;
+        self.close_editor();
     }
 }
 
@@ -1044,73 +1009,53 @@ struct BindingPlan {
 /// mismatch on a bus the graph actually uses is refused here rather than
 /// papered over. Silently adapting a width is how a compressor ends up ducking
 /// against half a sidechain.
-fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
-    let mut inputs = Vec::with_capacity(ports.inputs.len());
-    let mut silence_channels = 0usize;
+fn bind_ports(ports: &IoLayout, config: &AudioConfig) -> Result<BindingPlan> {
+    let bind = |ports: &[BusInfo], main: u32, aux: plugin_host_api::AuxBuses, direction: &str| {
+        let mut bindings = Vec::with_capacity(ports.len());
+        let mut caller = 0;
+        let mut scratch = 0;
+        let mut widths = std::iter::once(main).chain(aux.iter().map(u32::from));
+        for (index, port) in ports.iter().enumerate() {
+            let wanted = widths.next().unwrap_or(0);
+            // CLAP keeps the full port array even when the graph skips a bus.
+            let binding = if wanted == 0 {
+                let offset = scratch;
+                scratch += usize::from(port.channels);
+                Binding::Scratch(offset)
+            } else if wanted == u32::from(port.channels) {
+                let offset = caller;
+                caller += usize::from(port.channels);
+                Binding::Caller(offset)
+            } else {
+                return Err(HostError::UnsupportedBusConfig(format!(
+                    "{direction} port {index} ({}) is {} channels, not {wanted}",
+                    port.name, port.channels
+                )));
+            };
+            bindings.push((port.channels, binding));
+        }
+        Ok((bindings, scratch))
+    };
 
-    // The caller's input region is the main bus followed by each aux bus, packed,
-    // so the offsets are cumulative in that order.
-    let mut caller_offset = 0usize;
-    let mut aux = config.aux_inputs.iter();
-    for (index, port) in ports.inputs.iter().enumerate() {
-        let wanted = if index == 0 {
-            config.input_channels
-        } else {
-            aux.next().map_or(0, u32::from)
-        };
-        if wanted == 0 {
-            // Nothing wired here. The port still exists and still gets memory.
-            inputs.push((port.channels, Binding::Scratch(silence_channels)));
-            silence_channels += port.channels as usize;
-            continue;
-        }
-        if wanted != u32::from(port.channels) {
-            return Err(HostError::UnsupportedBusConfig(format!(
-                "input port {index} ({}) is {} channels, not {wanted}",
-                port.name, port.channels
-            )));
-        }
-        inputs.push((port.channels, Binding::Caller(caller_offset)));
-        caller_offset += port.channels as usize;
-    }
-    // An aux bus the graph wired but the plugin does not have is a graph the
-    // compiler should never have produced.
-    if aux.next().is_some() {
+    let (inputs, silence_channels) = bind(
+        &ports.inputs,
+        config.input_channels,
+        config.aux_inputs,
+        "input",
+    )?;
+    if config.aux_inputs.len() > ports.inputs.len().saturating_sub(1) {
         return Err(HostError::UnsupportedBusConfig(format!(
             "the graph wired more aux inputs than the plugin's {} input port(s)",
             ports.inputs.len()
         )));
     }
-
-    // The caller's output region is shaped exactly like the input one: main
-    // bus first, then each aux bus the graph asked for, packed. A bus the
-    // graph does not read is written somewhere harmless rather than into the
-    // caller — the plugin still has it, nobody is listening.
-    let mut outputs = Vec::with_capacity(ports.outputs.len());
-    let mut scratch_channels = 0usize;
-    let mut caller_offset = 0usize;
-    let mut aux_out = config.aux_outputs.iter();
-    for (index, port) in ports.outputs.iter().enumerate() {
-        let wanted = if index == 0 {
-            config.output_channels
-        } else {
-            aux_out.next().map_or(0, u32::from)
-        };
-        if wanted == 0 {
-            outputs.push((port.channels, Binding::Scratch(scratch_channels)));
-            scratch_channels += port.channels as usize;
-            continue;
-        }
-        if wanted != u32::from(port.channels) {
-            return Err(HostError::UnsupportedBusConfig(format!(
-                "output port {index} ({}) is {} channels, not {wanted}",
-                port.name, port.channels
-            )));
-        }
-        outputs.push((port.channels, Binding::Caller(caller_offset)));
-        caller_offset += port.channels as usize;
-    }
-    if aux_out.next().is_some() {
+    let (outputs, scratch_channels) = bind(
+        &ports.outputs,
+        config.output_channels,
+        config.aux_outputs,
+        "output",
+    )?;
+    if config.aux_outputs.len() > ports.outputs.len().saturating_sub(1) {
         return Err(HostError::UnsupportedBusConfig(format!(
             "the graph read more output buses than the plugin's {} output port(s)",
             ports.outputs.len()
@@ -1133,28 +1078,64 @@ fn bind_ports(ports: &PortLayout, config: &AudioConfig) -> Result<BindingPlan> {
     })
 }
 
+/// CLAP requires a buffer for every declared port, including unwired ones.
+/// Scratch storage supplies silence on input and discards unused output.
+struct PortBuffers {
+    bindings: Vec<(u16, Binding)>,
+    buffers: Vec<clap_audio_buffer>,
+    pointers: Vec<*mut f32>,
+    scratch: Vec<f32>,
+}
+
+impl PortBuffers {
+    fn new(bindings: Vec<(u16, Binding)>, scratch_channels: usize, frames: usize) -> Self {
+        let channels = bindings.iter().map(|(width, _)| usize::from(*width)).sum();
+        Self {
+            buffers: bindings
+                .iter()
+                .map(|(width, _)| empty_buffer(*width))
+                .collect(),
+            bindings,
+            pointers: vec![std::ptr::null_mut(); channels],
+            scratch: vec![0.0; scratch_channels * frames],
+        }
+    }
+
+    fn attach(&mut self, caller: *mut f32, frames: usize, is_input: bool) {
+        let mut at = 0;
+        for (&(width, binding), buffer) in self.bindings.iter().zip(&mut self.buffers) {
+            let width = usize::from(width);
+            let (base, offset) = match binding {
+                Binding::Caller(offset) => (caller, offset),
+                Binding::Scratch(offset) => (self.scratch.as_mut_ptr(), offset),
+            };
+            let channels = &mut self.pointers[at..at + width];
+            for (channel, pointer) in channels.iter_mut().enumerate() {
+                *pointer = base.wrapping_add((offset + channel) * frames);
+            }
+            buffer.data32 = channels.as_mut_ptr();
+            // Inactive inputs must advertise constant silence. Output masks
+            // belong to the plugin and may still describe the previous block.
+            buffer.constant_mask = if is_input && matches!(binding, Binding::Scratch(_)) {
+                every_channel(width)
+            } else {
+                0
+            };
+            at += width;
+        }
+    }
+}
+
 /// The audio thread only tries to lock the edit queue. Changes in the opposite
 /// direction share one atomic flag with the main thread.
 pub struct ClapProcessor {
     plugin: *const clap_plugin,
     config: AudioConfig,
 
-    /// One entry per declared port, in declaration order — which is what
-    /// `audio_inputs_count` means and what a plugin will read to the end of.
-    in_buffers: Vec<clap_audio_buffer>,
-    out_buffers: Vec<clap_audio_buffer>,
-    in_bindings: Vec<(u16, Binding)>,
-    out_bindings: Vec<(u16, Binding)>,
+    inputs: PortBuffers,
+    outputs: PortBuffers,
 
-    /// Channel pointer arrays, one contiguous run per direction. Sized at
-    /// activate; a block only refreshes the pointers.
-    in_ptrs: Vec<*mut f32>,
-    out_ptrs: Vec<*mut f32>,
-    /// Zeroes for unwired input ports. Never written by anyone.
-    silence: Vec<f32>,
-    /// Somewhere for unused output ports to be written and forgotten.
-    scratch: Vec<f32>,
-
+    note_inputs: NoteInputs,
     in_events: InputEvents,
     out_events: OutputEvents,
     dirty: Arc<AtomicBool>,
@@ -1179,25 +1160,18 @@ impl ClapProcessor {
         plugin: *const clap_plugin,
         config: AudioConfig,
         plan: BindingPlan,
+        note_inputs: NoteInputs,
         ranges: Ranges,
         pending_edits: Arc<Mutex<Vec<(ParamId, f64)>>>,
         instance: Arc<MainThread<ClapInstance>>,
     ) -> ClapProcessor {
         let frames = config.max_block_size as usize;
-        let in_channels: usize = plan.inputs.iter().map(|(c, _)| *c as usize).sum();
-        let out_channels: usize = plan.outputs.iter().map(|(c, _)| *c as usize).sum();
-
         ClapProcessor {
             plugin,
             config,
-            in_buffers: plan.inputs.iter().map(|(c, _)| empty_buffer(*c)).collect(),
-            out_buffers: plan.outputs.iter().map(|(c, _)| empty_buffer(*c)).collect(),
-            in_bindings: plan.inputs,
-            out_bindings: plan.outputs,
-            in_ptrs: vec![std::ptr::null_mut(); in_channels],
-            out_ptrs: vec![std::ptr::null_mut(); out_channels],
-            silence: vec![0.0; plan.silence_channels * frames],
-            scratch: vec![0.0; plan.scratch_channels * frames],
+            note_inputs,
+            inputs: PortBuffers::new(plan.inputs, plan.silence_channels, frames),
+            outputs: PortBuffers::new(plan.outputs, plan.scratch_channels, frames),
             // The caller's stream, and room for the queued edits that go in
             // ahead of it.
             in_events: InputEvents::new(config.max_input_events as usize + MAX_EVENTS_PER_BLOCK),
@@ -1265,18 +1239,11 @@ impl SubPluginProcessor for ClapProcessor {
         context: &TimeContext,
         out_events: &mut EventSink,
     ) -> ProcessStatus {
-        // More events than the caller said it would send would not fit, and
-        // a prefix of them is not what the caller asked for either.
-        if !buffers.matches_config(&self.config)
-            || events.len() > self.config.max_input_events as usize
-        {
-            buffers.clear_output();
-            return ProcessStatus::Error;
-        }
+        let events = match buffers.prepare_input(&self.config, events) {
+            std::ops::ControlFlow::Continue(events) => events.as_slice(),
+            std::ops::ControlFlow::Break(status) => return status,
+        };
         let frames = buffers.frame_count();
-        if frames == 0 {
-            return ProcessStatus::Continue;
-        }
 
         self.in_events.clear();
         self.out_events.clear();
@@ -1307,13 +1274,16 @@ impl SubPluginProcessor for ClapProcessor {
                             }));
                     }
                 }
+                Event::Note(note) => {
+                    if self.note_inputs.push(note, &mut self.in_events).is_err() {
+                        buffers.clear_output();
+                        return ProcessStatus::Error;
+                    }
+                }
                 _ => self.in_events.push(event),
             }
         }
-        if self.in_events.overflowed
-            || !events.is_sorted_by_key(Event::sample_offset)
-            || events.iter().any(|event| event.sample_offset() >= frames)
-        {
+        if self.in_events.overflowed {
             buffers.clear_output();
             return ProcessStatus::Error;
         }
@@ -1323,49 +1293,10 @@ impl SubPluginProcessor for ClapProcessor {
         drop(pending);
 
         let frame_len = frames as usize;
-        let input_base = buffers.raw_input().as_ptr();
-        let silence_base = self.silence.as_mut_ptr();
-        let mut at = 0usize;
-        for (index, (channels, binding)) in self.in_bindings.iter().enumerate() {
-            let width = *channels as usize;
-            let base = match *binding {
-                // Cast away const: CLAP declares input buffers mutable, and the
-                // contract forbids writing them.
-                Binding::Caller(offset) => unsafe { input_base.add(offset * frame_len) }.cast_mut(),
-                Binding::Scratch(offset) => unsafe { silence_base.add(offset * frame_len) },
-            };
-            for channel in 0..width {
-                self.in_ptrs[at + channel] = unsafe { base.add(channel * frame_len) };
-            }
-            let buffer = &mut self.in_buffers[index];
-            buffer.data32 = unsafe { self.in_ptrs.as_mut_ptr().add(at) };
-            // An unwired port reads the silence buffer, which never changes.
-            // Saying so lets a plugin skip it, and a port deactivated through
-            // `set_port_activation` is required to be marked constant.
-            buffer.constant_mask = match binding {
-                Binding::Caller(_) => 0,
-                Binding::Scratch(_) => every_channel(width),
-            };
-            at += width;
-        }
-
-        let output_base = buffers.raw_output_mut().as_mut_ptr();
-        let scratch_base = self.scratch.as_mut_ptr();
-        let mut at = 0usize;
-        for (index, (channels, binding)) in self.out_bindings.iter().enumerate() {
-            let width = *channels as usize;
-            let base = match *binding {
-                Binding::Caller(offset) => unsafe { output_base.add(offset * frame_len) },
-                Binding::Scratch(offset) => unsafe { scratch_base.add(offset * frame_len) },
-            };
-            for channel in 0..width {
-                self.out_ptrs[at + channel] = unsafe { base.add(channel * frame_len) };
-            }
-            let buffer = &mut self.out_buffers[index];
-            buffer.data32 = unsafe { self.out_ptrs.as_mut_ptr().add(at) };
-            buffer.constant_mask = 0;
-            at += width;
-        }
+        self.inputs
+            .attach(buffers.raw_input().as_ptr().cast_mut(), frame_len, true);
+        self.outputs
+            .attach(buffers.raw_output_mut().as_mut_ptr(), frame_len, false);
 
         let transport = to_transport(context, self.config.sample_rate);
         let in_raw = self.in_events.as_raw();
@@ -1374,10 +1305,10 @@ impl SubPluginProcessor for ClapProcessor {
             steady_time: self.steady_time,
             frames_count: frames,
             transport: &transport,
-            audio_inputs: self.in_buffers.as_ptr(),
-            audio_outputs: self.out_buffers.as_mut_ptr(),
-            audio_inputs_count: self.in_buffers.len() as u32,
-            audio_outputs_count: self.out_buffers.len() as u32,
+            audio_inputs: self.inputs.buffers.as_ptr(),
+            audio_outputs: self.outputs.buffers.as_mut_ptr(),
+            audio_inputs_count: self.inputs.buffers.len() as u32,
+            audio_outputs_count: self.outputs.buffers.len() as u32,
             in_events: in_raw,
             out_events: out_raw,
         };
@@ -1626,13 +1557,12 @@ unsafe fn read_params(
 }
 
 /// # Safety
-/// `plugin` must be live; `ext` may be null.
-unsafe fn read_ports(
-    plugin: *const clap_plugin,
-    ext: *const clap_plugin_audio_ports,
-) -> Result<PortLayout> {
+/// `plugin` must be live.
+/// An active plugin permits only name updates on previously scanned ports.
+unsafe fn read_ports(plugin: *const clap_plugin, known: Option<&IoLayout>) -> Result<IoLayout> {
+    let ext = unsafe { extension::<clap_plugin_audio_ports>(plugin, CLAP_EXT_AUDIO_PORTS) };
     if ext.is_null() {
-        return Ok(PortLayout::default());
+        return Ok(IoLayout::default());
     }
     let (Some(count), Some(get)) = (unsafe { ((*ext).count, (*ext).get) }) else {
         return Err(HostError::InvalidState(
@@ -1640,8 +1570,11 @@ unsafe fn read_ports(
         ));
     };
 
-    let side = |is_input: bool| -> Result<Vec<Port>> {
-        let total = unsafe { count(plugin, is_input) };
+    let side = |is_input: bool, existing: Option<&[BusInfo]>| -> Result<Vec<BusInfo>> {
+        let total = existing.map_or_else(
+            || unsafe { count(plugin, is_input) },
+            |ports| ports.len() as u32,
+        );
         (0..total)
             .map(|index| {
                 let mut raw: clap_audio_port_info = unsafe { std::mem::zeroed() };
@@ -1650,74 +1583,190 @@ unsafe fn read_ports(
                         "audio port enumeration failed".into(),
                     ));
                 }
-                Ok(Port {
-                    name: from_char_array(&raw.name[..CLAP_NAME_SIZE]),
+                let name = from_char_array(&raw.name[..CLAP_NAME_SIZE]);
+                if let Some(ports) = existing {
+                    return Ok(BusInfo {
+                        name,
+                        ..ports[index as usize]
+                    });
+                }
+                Ok(BusInfo {
+                    name,
                     channels: raw.channel_count.min(u32::from(u16::MAX)) as u16,
-                    // Port 0 is the main bus by convention even when the flag is
-                    // absent; plugins that only have one often do not set it.
-                    is_main: raw.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 || index == 0,
+                    is_aux: raw.flags & CLAP_AUDIO_PORT_IS_MAIN == 0,
                 })
             })
             .collect()
     };
 
-    Ok(PortLayout {
-        inputs: side(true)?,
-        outputs: side(false)?,
+    Ok(IoLayout {
+        inputs: side(true, known.map(|ports| ports.inputs.as_slice()))?,
+        outputs: side(false, known.map(|ports| ports.outputs.as_slice()))?,
+        ..Default::default()
     })
 }
 
-/// Note port counts, whether the input speaks CLAP's own note dialect, and
-/// which dialects it accepts in total.
-///
 /// # Safety
-/// `plugin` must be live; `ext` may be null.
-unsafe fn read_note_ports(
-    plugin: *const clap_plugin,
-    ext: *const clap_plugin_note_ports,
-) -> Result<(usize, usize, Vec<i16>, NoteDialects)> {
+/// `plugin` must be live and inactive while its input and output lists are queried.
+unsafe fn read_layout(plugin: *const clap_plugin) -> Result<IoLayout> {
+    let mut layout = unsafe { read_ports(plugin, None) }?;
+    let ext = unsafe { extension::<clap_plugin_note_ports>(plugin, CLAP_EXT_NOTE_PORTS) };
     if ext.is_null() {
-        return Ok((0, 0, Vec::new(), NoteDialects::NONE));
+        return Ok(layout);
     }
     let (Some(count), Some(get)) = (unsafe { ((*ext).count, (*ext).get) }) else {
         return Err(HostError::InvalidState(
             "incomplete note port extension".into(),
         ));
     };
-
-    let inputs = unsafe { count(plugin, true) } as usize;
-    let outputs = unsafe { count(plugin, false) } as usize;
-
-    // Unioned across input ports rather than reported per port: the caller is
-    // asking what this plugin can be spoken to in, not which socket does what.
-    let mut dialects = 0u32;
-    let mut note_end_ports = Vec::new();
-    for index in 0..inputs as u32 {
+    layout.emits_notes = unsafe { count(plugin, false) } != 0;
+    for index in 0..unsafe { count(plugin, true) } {
         let mut raw: clap_note_port_info = unsafe { std::mem::zeroed() };
         if !unsafe { get(plugin, index, true, &mut raw) } {
             return Err(HostError::InvalidState(
                 "note port enumeration failed".into(),
             ));
         }
-        dialects |= raw.supported_dialects;
-        if raw.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0
-            && let Ok(port) = i16::try_from(index)
-        {
-            note_end_ports.push(port);
+        let supported = dialects(raw.supported_dialects);
+        let preferred = dialects(raw.preferred_dialect);
+        layout.note_inputs.push(NoteInput {
+            id: Some(raw.id),
+            channels: None,
+            supported,
+            preferred,
+            routable: i16::try_from(index).is_ok()
+                && (supported.contains(NoteDialects::CLAP)
+                    || supported.contains(NoteDialects::MIDI)),
+        });
+    }
+    Ok(layout)
+}
+
+struct NoteInputs {
+    dialects: Vec<NoteDialects>,
+    wildcard_ports: Vec<i16>,
+    midi_only: bool,
+}
+
+impl NoteInputs {
+    fn bind(inputs: &[NoteInput], ports: Option<&[u16]>) -> Result<Self> {
+        let mut dialects = vec![NoteDialects::NONE; inputs.len()];
+        if let Some(ports) = ports {
+            for &port in ports {
+                let index = usize::from(port);
+                let Some(input) = inputs.get(index).filter(|input| input.routable) else {
+                    return Err(HostError::UnsupportedBusConfig(format!(
+                        "unavailable note input {port}"
+                    )));
+                };
+                dialects[index] = input.supported;
+            }
+        } else {
+            for (dialect, input) in dialects.iter_mut().zip(inputs) {
+                if input.routable {
+                    *dialect = input.supported;
+                }
+            }
         }
+
+        // CLAP has no note-port activation command. A native wildcard would
+        // reach deselected ports, so constrain it before entering the plugin.
+        let mut wildcard_ports = Vec::new();
+        let mut midi_only = false;
+        for (index, dialect) in dialects.iter().enumerate() {
+            if dialect.contains(NoteDialects::CLAP) {
+                if ports.is_some() {
+                    wildcard_ports.push(index as i16);
+                } else if wildcard_ports.is_empty() {
+                    wildcard_ports.push(-1);
+                }
+            } else if dialect.contains(NoteDialects::MIDI) {
+                midi_only = true;
+            }
+        }
+        Ok(Self {
+            dialects,
+            wildcard_ports,
+            midi_only,
+        })
     }
 
-    let mut supported = NoteDialects::NONE;
+    fn push(&self, note: NoteEvent, events: &mut InputEvents) -> std::result::Result<(), ()> {
+        if note.port() == -1 {
+            if self.midi_only && matches!(note, NoteEvent::NoteOff { .. }) {
+                return Err(());
+            }
+            if matches!(
+                note,
+                NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+            ) {
+                for &port in &self.wildcard_ports {
+                    events.push(&Event::Note(note.with_port(port)));
+                    if events.overflowed {
+                        return Err(());
+                    }
+                }
+            }
+        } else if let Some(note) = note_for_input(note, &self.dialects)? {
+            events.push(&Event::Note(note));
+        }
+        Ok(())
+    }
+}
+
+// A wildcard release can address several voices. Dropping it strands keys,
+// and masking it into a MIDI address releases a different voice. The caller
+// resets held notes on an error, before accepting another block.
+fn note_for_input(
+    note: NoteEvent,
+    inputs: &[NoteDialects],
+) -> std::result::Result<Option<NoteEvent>, ()> {
+    let port = note.port();
+    let Some(&supported) = inputs.get(port as usize) else {
+        return Ok(None);
+    };
+    if matches!(note, NoteEvent::NoteEnd { .. }) {
+        return Ok(None);
+    }
+    // Native delivery keeps the ID used for expression and voice completion.
+    if supported.contains(NoteDialects::CLAP)
+        && matches!(
+            note,
+            NoteEvent::NoteOn { .. } | NoteEvent::NoteOff { .. } | NoteEvent::Expression { .. }
+        )
+    {
+        return Ok(Some(note));
+    }
+    if !supported.contains(NoteDialects::MIDI) {
+        return Ok(None);
+    }
+    if note.channel().is_some_and(|ch| !(0..16).contains(&ch))
+        || note.key().is_some_and(|key| !(0..128).contains(&key))
+    {
+        return if matches!(note, NoteEvent::NoteOff { .. }) {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    Ok(note.to_midi().map(|data| NoteEvent::Midi {
+        port,
+        data,
+        sample_offset: note.sample_offset(),
+    }))
+}
+
+fn dialects(bits: u32) -> NoteDialects {
+    let mut result = NoteDialects::NONE;
     for (bit, dialect) in [
         (CLAP_NOTE_DIALECT_CLAP, NoteDialects::CLAP),
         (CLAP_NOTE_DIALECT_MIDI, NoteDialects::MIDI),
         (CLAP_NOTE_DIALECT_MIDI_MPE, NoteDialects::MIDI_MPE),
         (CLAP_NOTE_DIALECT_MIDI2, NoteDialects::MIDI2),
     ] {
-        supported.set(dialect, dialects & bit != 0);
+        result.set(dialect, bits & bit != 0);
     }
-
-    Ok((inputs, outputs, note_end_ports, supported))
+    result
 }
 
 #[cfg(test)]
@@ -1725,18 +1774,158 @@ mod tests {
     use super::*;
     use plugin_host_api::AuxBuses;
 
-    fn port(name: &str, channels: u16, is_main: bool) -> Port {
-        Port {
-            name: name.into(),
-            channels,
-            is_main,
+    /// A lost GUI is acknowledged once without hiding it or closing its replacement.
+    #[cfg(windows)]
+    #[test]
+    fn close_notifications_belong_to_one_editor() {
+        use clap_sys::ext::gui::clap_host_gui;
+        use plugin_test_support::{CLAP, library};
+        use std::sync::atomic::AtomicUsize;
+
+        struct Host;
+        impl HostContext for Host {
+            fn host_name(&self) -> &str {
+                "gui test"
+            }
+            fn request_restart(&self, _: RestartReason) {}
+        }
+
+        static HIDES: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn hide(_: *const clap_plugin) -> bool {
+            HIDES.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
+            DESTROYS.fetch_add(1, Ordering::Relaxed);
+            let gui = unsafe { extension::<clap_plugin_gui>(plugin, CLAP_EXT_GUI) };
+            unsafe { (*gui).destroy.unwrap()(plugin) };
+        }
+
+        let module = Module::open(library(CLAP)).unwrap();
+        let instance =
+            ClapPlugin::create(&module, "dev.audio-graph.clap-test-plugin", Arc::new(Host))
+                .unwrap();
+        let gui = clap_plugin_gui {
+            hide: Some(hide),
+            destroy: Some(destroy),
+            ..unsafe { *instance.ext_gui }
+        };
+        // The instrumented vtable must outlive the plugin even on a failed assertion.
+        let mut plugin = instance;
+        plugin.ext_gui = &raw const gui;
+        let host = plugin.instance.get().host.raw();
+        let callbacks = unsafe { (*host).get_extension.unwrap()(host, CLAP_EXT_GUI.as_ptr()) };
+        let callbacks = unsafe { &*callbacks.cast::<clap_host_gui>() };
+        let closed = |destroyed| unsafe { callbacks.closed.unwrap()(host, destroyed) };
+        let owner = std::ptr::null_mut();
+
+        plugin.open_editor(owner).unwrap();
+        let size = plugin.editor_window().unwrap().client_size();
+        unsafe { callbacks.request_resize.unwrap()(host, 640, 480) };
+        closed(true);
+        closed(false);
+        plugin.open_editor(owner).unwrap();
+        plugin.tick();
+        assert_eq!(plugin.editor_window().unwrap().client_size(), size);
+        assert_eq!(HIDES.load(Ordering::Relaxed), 0);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+
+        closed(false);
+        plugin.tick();
+        assert!(!plugin.editor_is_open());
+        assert_eq!(HIDES.load(Ordering::Relaxed), 1);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 2);
+
+        plugin.open_editor(owner).unwrap();
+        closed(true);
+        drop(plugin);
+        assert_eq!(HIDES.load(Ordering::Relaxed), 1);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 3);
+    }
+
+    /// An unavailable port or dialect must never play a key on the first port.
+    #[test]
+    fn midi_conversion_is_scoped_to_the_addressed_input() {
+        let inputs = [NoteDialects::CLAP, NoteDialects::MIDI, NoteDialects::MIDI2];
+        let off = |port, key| NoteEvent::NoteOff {
+            port,
+            key,
+            channel: 4,
+            note_id: Some(6),
+            velocity: 0.,
+            sample_offset: 9,
+        };
+        assert_eq!(note_for_input(off(0, 60), &inputs), Ok(Some(off(0, 60))));
+        assert_eq!(
+            note_for_input(off(1, 60), &inputs),
+            Ok(Some(NoteEvent::Midi {
+                port: 1,
+                data: [0x84, 60, 0],
+                sample_offset: 9
+            }))
+        );
+        assert!(note_for_input(off(1, -1), &inputs).is_err());
+        for note in [off(2, 60), off(3, 60)] {
+            assert_eq!(note_for_input(note, &inputs), Ok(None));
         }
     }
 
-    fn stereo_effect() -> PortLayout {
-        PortLayout {
+    /// A partial selection expands wildcards once per selected CLAP input, within the fixed event capacity.
+    #[test]
+    fn sparse_wildcards_keep_native_port_numbers() {
+        let native = NoteInput {
+            supported: NoteDialects::CLAP,
+            routable: true,
+            ..Default::default()
+        };
+        let midi = NoteInput {
+            supported: NoteDialects::MIDI,
+            routable: true,
+            ..Default::default()
+        };
+        let inputs = [native, midi, native, NoteInput::default()];
+        assert!(NoteInputs::bind(&inputs, Some(&[3])).is_err());
+        let all = NoteInputs::bind(&inputs, None).unwrap();
+        assert_eq!(all.wildcard_ports, [-1]);
+        let release = NoteEvent::NoteOff {
+            note_id: None,
+            port: -1,
+            channel: -1,
+            key: -1,
+            velocity: 0.,
+            sample_offset: 0,
+        };
+        let mut events = InputEvents::new(1);
+        assert!(all.push(release, &mut events).is_err());
+        let sparse = NoteInputs::bind(&inputs, Some(&[2, 0, 2])).unwrap();
+        assert_eq!(sparse.wildcard_ports, [0, 2]);
+        let expression = NoteEvent::Expression {
+            note_id: None,
+            port: -1,
+            channel: -1,
+            key: -1,
+            expression: plugin_host_api::NoteExpression::Volume,
+            value: 0.5,
+            sample_offset: 0,
+        };
+        assert!(sparse.push(expression, &mut events).is_err());
+        assert!(events.overflowed);
+    }
+
+    fn port(name: &str, channels: u16, is_main: bool) -> BusInfo {
+        BusInfo {
+            name: name.into(),
+            channels,
+            is_aux: !is_main,
+        }
+    }
+
+    fn stereo_effect() -> IoLayout {
+        IoLayout {
             inputs: vec![port("Main", 2, true), port("Sidechain", 2, false)],
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         }
     }
 
@@ -1777,10 +1966,9 @@ mod tests {
         assert_eq!(ranges.plain(ParamId(2), f64::NAN), None);
     }
 
+    /// An unwired sidechain still occupies its full width in the process input array.
     #[test]
     fn an_unwired_sidechain_still_gets_memory() {
-        // CLAP has no inactive port: the plugin reads every entry of
-        // `audio_inputs`, so the one nothing is wired to needs real silence.
         let plan = bind_ports(&stereo_effect(), &AudioConfig::default()).expect("bind");
         assert_eq!(plan.inputs[0].1, Binding::Caller(0));
         assert_eq!(plan.inputs[1].1, Binding::Scratch(0));
@@ -1801,11 +1989,62 @@ mod tests {
         assert_eq!(plan.silence_channels, 0);
     }
 
+    /// Unwired ports keep their native indices without consuming caller channels in either direction.
+    #[test]
+    fn scratch_and_caller_offsets_advance_independently() {
+        let ports = vec![
+            port("Main", 2, true),
+            port("Aux", 1, false),
+            port("Unused", 2, false),
+        ];
+        let layout = IoLayout {
+            inputs: ports.clone(),
+            outputs: ports,
+            ..Default::default()
+        };
+        let config = AudioConfig {
+            input_channels: 0,
+            aux_inputs: AuxBuses::new(&[1]),
+            aux_outputs: AuxBuses::new(&[1]),
+            ..AudioConfig::default()
+        };
+        let plan = bind_ports(&layout, &config).unwrap();
+        assert_eq!(plan.inputs[1].1, Binding::Caller(0));
+        assert_eq!(plan.inputs[2].1, Binding::Scratch(2));
+        assert_eq!(plan.outputs[1].1, Binding::Caller(2));
+        assert_eq!(plan.outputs[2].1, Binding::Scratch(0));
+    }
+
+    /// Port pointers follow the current block stride and only silent inputs start out constant.
+    #[test]
+    fn short_blocks_rebind_both_caller_and_scratch_channels() {
+        let mut samples = [0.0; 16];
+        let caller = samples.as_mut_ptr();
+        let mut ports = PortBuffers::new(
+            vec![(2, Binding::Caller(0)), (2, Binding::Scratch(0))],
+            2,
+            8,
+        );
+        for frames in [8, 3] {
+            ports.attach(caller, frames, true);
+            assert_eq!(ports.pointers[1], caller.wrapping_add(frames));
+            assert_eq!(
+                ports.pointers[3],
+                ports.scratch.as_mut_ptr().wrapping_add(frames)
+            );
+            assert_eq!(ports.buffers[0].constant_mask, 0);
+            assert_eq!(ports.buffers[1].constant_mask, 0b11);
+            ports.attach(caller, frames, false);
+            assert_eq!(ports.buffers[1].constant_mask, 0);
+        }
+    }
+
     #[test]
     fn a_width_the_plugin_does_not_have_is_refused() {
-        let mono = PortLayout {
+        let mono = IoLayout {
             inputs: vec![port("Main", 1, true)],
             outputs: vec![port("Main", 1, true)],
+            ..Default::default()
         };
         // Adapting silently is how half a buffer ends up uninitialised; the
         // VST3 backend refuses the same case.
@@ -1815,9 +2054,10 @@ mod tests {
 
     #[test]
     fn an_instrument_with_no_input_port_is_fine() {
-        let instrument = PortLayout {
+        let instrument = IoLayout {
             inputs: Vec::new(),
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         };
         let config = AudioConfig {
             input_channels: 0,
@@ -1830,9 +2070,10 @@ mod tests {
 
     #[test]
     fn extra_output_ports_are_written_somewhere_harmless() {
-        let two_out = PortLayout {
+        let two_out = IoLayout {
             inputs: vec![port("Main", 2, true)],
             outputs: vec![port("Main", 2, true), port("Aux", 2, false)],
+            ..Default::default()
         };
         let plan = bind_ports(&two_out, &AudioConfig::default()).expect("bind");
         assert_eq!(plan.outputs[1].1, Binding::Scratch(0));
@@ -1841,9 +2082,10 @@ mod tests {
 
     #[test]
     fn wiring_an_aux_the_plugin_lacks_is_refused() {
-        let plain = PortLayout {
+        let plain = IoLayout {
             inputs: vec![port("Main", 2, true)],
             outputs: vec![port("Main", 2, true)],
+            ..Default::default()
         };
         let config = AudioConfig {
             aux_inputs: AuxBuses::new(&[2]),
